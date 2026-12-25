@@ -3,13 +3,13 @@
 - 来源计划：[2026-12-25 优化点整体落地计划](../../../docs/plans/2026-12-25-optimization-portfolio-plan.md)
 - 生成日期：2026-12-25
 - 说明：共 22 张主票，按依赖顺序编号；未批准不发布到 GitHub Issues。
-- 当前状态（2026-12-25）：票 01（PR #2）与票 02（PR #1）已合入 `main`；下一批推进票 03、04、12。
+- 当前状态（2026-12-25）：票 01（PR #2）、票 02（PR #1）与票 03（PR #4）已合入 `main`；下一批推进票 04、12。
 
 | # | Ticket | Blocked by | Status |
 | --- | --- | --- | --- |
 | 01 | [01: Day-0 技术体检、工程骨架与 CI 接入](issues/01-day0-spike-and-ci.md) | None (can start immediately) | completed（已合入 main，PR #2） |
 | 02 | [02: 05 P0 调用护栏与异常分层](issues/02-loop-guard-p0.md) | None (can start immediately) | completed（已合入 main，PR #1） |
-| 03 | [03: 05 P1 无进展检测中间件](issues/03-loop-guard-p1.md) | Blocked by: 02 (05 P0 调用护栏与异常分层) | ready-for-agent |
+| 03 | [03: 05 P1 无进展检测中间件](issues/03-loop-guard-p1.md) | Blocked by: 02 (05 P0 调用护栏与异常分层) | completed（已合入 main，PR #4；eval 标定未做） |
 | 04 | [04: 02 M1 脚本存储、meta 校验、run_workflow 内核与前台 /workflow save/run](issues/04-dynamic-workflow-m1.md) | None (can start immediately) | ready-for-agent |
 | 05 | [05: 02 M2 多图注册 B1 + workflow_runner B2 + 后台 run + B3 事件/成本桥](issues/05-dynamic-workflow-m2.md) | Blocked by: 04 (02 M1 脚本存储与 run_workflow 内核) | ready-for-agent |
 | 06 | [06: 02 M3 阶段声明、phase() 校验、面板分组与运行前批准](issues/06-dynamic-workflow-m3.md) | Blocked by: 05 (02 M2 后台 run 与事件成本桥) | ready-for-agent |
