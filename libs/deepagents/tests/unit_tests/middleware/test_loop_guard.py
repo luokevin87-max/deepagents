@@ -273,7 +273,9 @@ async def test_tool_guard_error_raises_before_over_limit_tools_run(
     with pytest.raises(ToolCallLimitExceededError, match="run limit exceeded"):
         await _run(agent, {"messages": [HumanMessage("go")]}, mode)
 
-    assert effects == expected
+    # Parallel calls in one batch run concurrently; assert the exact multiset of
+    # executed calls rather than their nondeterministic completion order.
+    assert sorted(effects) == sorted(expected)
 
 
 async def test_tool_guard_with_tool_name_guards_only_that_tool(mode: str, effects: list[str], noisy_and_quiet: list[BaseTool]) -> None:
@@ -288,7 +290,8 @@ async def test_tool_guard_with_tool_name_guards_only_that_tool(mode: str, effect
         await _run(agent, {"messages": [HumanMessage("go")]}, mode)
 
     # Turn 3's batch is dropped whole: `quiet` hits the cap, so `noisy` in the same batch never runs.
-    assert effects == ["noisy:v1", "quiet:v1", "noisy:v2", "quiet:v2"]
+    # Within each turn `noisy` and `quiet` run concurrently, so compare as multisets.
+    assert sorted(effects) == ["noisy:v1", "noisy:v2", "quiet:v1", "quiet:v2"]
 
 
 async def test_thread_limit_accumulates_across_invocations(mode: str, effects: list[str], noisy: BaseTool) -> None:
