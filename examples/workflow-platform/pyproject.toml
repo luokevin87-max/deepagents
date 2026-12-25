@@ -1,0 +1,106 @@
+[project]
+name = "deepagents-workflow-platform"
+version = "0.1.0"
+description = "Visual workflow orchestration platform backend: IR, compiler, executor, FastAPI server, and storage for deepagents workflows"
+requires-python = ">=3.11,<4.0"
+dependencies = [
+    "deepagents",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    # Aligned with libs/talon (`>=3.3.0,<3.4.0`), which is the version known to
+    # work with `langgraph>=1.3.6`. The sub-plan text (`>=3.1.3,<3.2.0`) is
+    # stale; see docs/day0/02-call-limits-and-subgraph-interrupt.md.
+    "langgraph-checkpoint-postgres>=3.3.0,<3.4.0",
+    # Aligned with libs/talon's postgres extra.
+    "psycopg[binary]>=3.3.9",
+    "jsonschema>=4.23",
+    "langchain>=1.7.1,<2.0.0",
+]
+
+[dependency-groups]
+test = [
+    "pytest",
+    "pytest-asyncio>=1.4.0",
+    "pytest-cov",
+    "pytest-timeout>=2.4.0,<3.0.0",
+    "pytest-socket",
+    "pytest-xdist",
+    "ruff>=0.15.22,<0.16.0",
+    "ty>=0.0.62,<1.0.0",
+    "httpx",
+]
+
+[build-system]
+requires = ["setuptools>=83.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["workflow_platform*"]
+exclude = ["web*", "tests*", "docs*"]
+
+[tool.uv.sources]
+deepagents = { path = "../../libs/deepagents", editable = true }
+
+[tool.ruff]
+line-length = 150
+
+[tool.ruff.format]
+docstring-code-format = true  # Formats code blocks in docstrings
+
+[tool.ruff.lint]
+select = [
+    "ALL" # Enable all rules by default
+]
+ignore = [
+    "COM812",  # Trailing comma missing — conflicts with the ruff formatter
+    "ISC001",  # Implicit string concatenation on one line — conflicts with the ruff formatter
+    "PERF203", # `try`-`except` within a loop — incurs overhead only when exceptions are common
+    "SLF001",  # Access to a private member of an external class
+    "PLR0913", # Too many arguments to function definition
+    "PLC0414", # Import alias does not rename original package — conflicts with type-checker re-export conventions
+]
+unfixable = ["B028"]
+extend-safe-fixes = ["PLR6201"]
+
+[tool.ruff.lint.pyupgrade]
+keep-runtime-typing = true
+
+[tool.ruff.lint.flake8-annotations]
+allow-star-arg-any = true
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[tool.ruff.lint.isort]
+force-single-line = false
+combine-as-imports = true
+known-first-party = ["workflow_platform"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"  # Google-style docstrings
+ignore-var-parameters = true
+
+[tool.ruff.lint.per-file-ignores]
+# Tests: relax annotations, docstrings, magic values, security, and assertion style
+"tests/**" = [
+    "ANN001",  # Missing type annotation for function argument
+    "ANN201",  # Missing return type annotation for public function
+    "ANN202",  # Missing return type annotation for private function
+    "ARG002",  # Unused method argument — common for pytest fixtures
+    "D1",      # Missing docstrings
+    "PLR2004", # Magic value used in comparison — fine in test assertions
+    "PT018",   # Assertion should be broken down into multiple parts
+    "S101",    # Use of `assert` detected
+    "S311",    # Pseudo-random generator not suitable for security — fine in tests
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+# pytest-asyncio >= 1.5 warns (and `filterwarnings = ["error"]` fails the run)
+# when the fixture loop scope is unset; pin it like libs/talon does.
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-m 'not benchmark'"
+filterwarnings = [
+    # Unexpected warnings fail the run; see "Warnings are errors" in AGENTS.md.
+    "error",
+]

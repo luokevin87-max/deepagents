@@ -255,7 +255,12 @@ def test_full_suite_does_not_depend_on_path_selection(event: str) -> None:
     ]
     selected.append("drbench-dataset")
     for name in selected:
-        condition = re.sub(r"needs.changes.outputs.[a-z]+", "'false'", jobs[name]["if"])
+        # `[a-z0-9_-]` so hyphenated output names (e.g. `workflow-platform`)
+        # are replaced whole; a bare `[a-z]+` would stop at the hyphen and
+        # leave a dangling `-platform` that breaks the evaluation below.
+        condition = re.sub(
+            r"needs\.changes\.outputs\.[a-z0-9_-]+", "'false'", jobs[name]["if"]
+        )
         assert _eval_condition(condition, _context(event_name=event)), name
 
 

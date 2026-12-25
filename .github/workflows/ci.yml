@@ -109,6 +109,8 @@ jobs:
       runloop: ${{ steps.curated-apply.outputs.only != 'true' && steps.filter.outputs.runloop == 'true' }}
       vercel: ${{ steps.curated-apply.outputs.only != 'true' && steps.filter.outputs.vercel == 'true' }}
       quickjs: ${{ steps.curated-apply.outputs.only != 'true' && steps.filter.outputs.quickjs == 'true' }}
+      workflow-platform: ${{ steps.curated-apply.outputs.only != 'true' && steps.filter.outputs.workflow-platform == 'true' }}
+      workflow-platform-web: ${{ steps.curated-apply.outputs.only != 'true' && steps.filter.outputs.workflow-platform-web == 'true' }}
       release-scripts: ${{ steps.curated-apply.outputs.only != 'true' && steps.filter.outputs.release-scripts == 'true' }}
       curated-apply-only: ${{ steps.curated-apply.outputs.only || 'false' }}
       curated-apply-parent-conclusion: ${{ steps.curated-apply.outputs.prior-conclusion }}
@@ -286,6 +288,25 @@ jobs:
               - '.github/workflows/_lint.yml'
               - '.github/workflows/_test.yml'
               - '.github/actions/**'
+            # `examples/workflow-platform` is not a released `libs/` package:
+            # its test job is a plain matrix job below, not a `_test.yml` call,
+            # so it carries its own filters. The backend filter intentionally
+            # matches the whole `examples/workflow-platform/**` tree, so a
+            # `web/`-only change also runs the backend lint/test jobs; that
+            # overlap is accepted rather than excluded with a negation pattern
+            # (forbidden here, see the NOTE above).
+            workflow-platform:
+              - 'examples/workflow-platform/**'
+              # The example editable-installs the SDK, so an SDK change must
+              # run its jobs too (same rule as the package filters above).
+              - 'libs/deepagents/**'
+              - '.github/workflows/ci.yml'
+              - '.github/workflows/_lint.yml'
+              - '.github/actions/**'
+            workflow-platform-web:
+              - 'examples/workflow-platform/web/**'
+              - '.github/workflows/ci.yml'
+              - '.github/actions/**'
             # Every repo file the `.github/scripts/tests` suite reads (audited by
             # tracing its file opens): the scripts and the workflows/templates
             # they assert on, the release-please config, package and example
@@ -395,6 +416,15 @@ jobs:
       working-directory: "libs/partners/quickjs"
       python-version: "3.11"
 
+  lint-workflow-platform:
+    name: "🧹 Lint workflow-platform"
+    needs: changes
+    if: needs.changes.outputs.workflow-platform == 'true' || github.event_name == 'push'
+    uses: ./.github/workflows/_lint.yml
+    with:
+      working-directory: "examples/workflow-platform"
+      python-version: "3.12"
+
   # Run unit tests on changed packages
   test-deepagents:
     name: "🧪 Test deepagents"
@@ -491,6 +521,120 @@ jobs:
     with:
       working-directory: "libs/partners/quickjs"
       python-versions: '["3.11", "3.12", "3.13", "3.14"]'
+
+  # `examples/workflow-platform` (backend) and its `web/` frontend are not
+  # released `libs/` packages, so they cannot go through `_test.yml`:
+  # `test_every_discovered_package_is_wired_into_ci` pins the set of
+  # `_test.yml` callers' `working-directory` values to exactly the `libs/`
+  # packages. Plain jobs instead. The backend Python matrix mirrors the
+  # package's `requires-python = ">=3.11,<4.0"`.
+  test-workflow-platform:
+    name: "🧪 Test workflow-platform"
+    needs: changes
+    if: needs.changes.outputs.workflow-platform == 'true' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    # Match the canonical test path (_test.yml): freeze against uv.lock so
+    # `uv sync` errors on a stale lockfile instead of rewriting it (which
+    # would dirty the tree and trip the clean-working-directory check below).
+    env:
+      UV_FROZEN: "true"
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.12', '3.13', '3.14']
+    defaults:
+      run:
+        working-directory: "examples/workflow-platform"
+    steps:
+      - name: "📋 Checkout Code"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: "🐍 Set up Python ${{ matrix.python-version }} + UV"
+        uses: "./.github/actions/uv_setup"
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache-suffix: test-workflow-platform
+          working-directory: "examples/workflow-platform"
+
+      # The workflow env sets `UV_NO_SYNC: "true"`, which only affects
+      # `uv run`; an explicit `uv sync` still installs the test group.
+      - name: "📦 Install Test Dependencies"
+        shell: bash
+        run: uv sync --group test
+
+      # The package Makefile wraps pytest in `uv run --no-sync`; empty
+      # `COV_ARGS` skips coverage and `PYTEST_EXTRA` quiets pytest, matching
+      # the `_test.yml` invocation form.
+      - name: "🧪 Run Tests"
+        shell: bash
+        run: make test COV_ARGS= PYTEST_EXTRA="-q"
+
+      - name: "🧹 Verify Clean Working Directory"
+        shell: bash
+        run: |
+          set -eu
+          STATUS="$(git status)"
+          echo "$STATUS"
+          echo "$STATUS" | grep 'nothing to commit, working tree clean'
+
+  lint-workflow-platform-web:
+    name: "🧹 Lint workflow-platform web"
+    needs: changes
+    if: needs.changes.outputs.workflow-platform-web == 'true' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: "examples/workflow-platform/web"
+    steps:
+      - name: "📋 Checkout Code"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: "🟢 Setup Node"
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
+        with:
+          node-version: "24"
+
+      - name: "📦 Install Dependencies"
+        shell: bash
+        run: npm ci
+
+      - name: "🔍 Typecheck"
+        shell: bash
+        run: npm run typecheck
+
+  test-workflow-platform-web:
+    name: "🧪 Test workflow-platform web"
+    needs: changes
+    if: needs.changes.outputs.workflow-platform-web == 'true' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: "examples/workflow-platform/web"
+    steps:
+      - name: "📋 Checkout Code"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: "🟢 Setup Node"
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
+        with:
+          node-version: "24"
+
+      - name: "📦 Install Dependencies"
+        shell: bash
+        run: npm ci
+
+      - name: "🧪 Run Unit Tests and Build"
+        shell: bash
+        run: npm run test:unit && npm run build
 
   # Catch SDK -> quickjs prompt-snapshot drift: when the deepagents SDK
   # changes but the quickjs partner is untouched, the full test-quickjs suite
@@ -769,6 +913,7 @@ jobs:
       - lint-runloop
       - lint-vercel
       - lint-quickjs
+      - lint-workflow-platform
       - test-deepagents
       - test-code
       - test-talon
@@ -779,6 +924,9 @@ jobs:
       - test-runloop
       - test-vercel
       - test-quickjs
+      - test-workflow-platform
+      - lint-workflow-platform-web
+      - test-workflow-platform-web
       - test-quickjs-sdk-smoke
       - drbench-dataset
       - check-release-options
@@ -908,7 +1056,10 @@ jobs:
           needs = json.loads(os.environ["NEEDS"])
           event = os.environ["EVENT_NAME"]
           selection = json.loads(os.environ["SELECTION"])
-          packages = "deepagents code talon evals acp daytona modal runloop vercel quickjs".split()
+          # The last two are the `examples/workflow-platform` backend and its
+          # `web/` frontend; the `lint-<package>`/`test-<package>` pairs below
+          # name their ci.yml jobs and the keys name their `changes` outputs.
+          packages = "deepagents code talon evals acp daytona modal runloop vercel quickjs workflow-platform workflow-platform-web".split()
           talon_changed = selection.get("talon-src")
           if talon_changed not in {"true", "false"}:
               sys.exit(f"Invalid selection: talon-src={talon_changed!r}")
