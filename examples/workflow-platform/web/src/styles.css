@@ -1,0 +1,76 @@
+:root {
+  font-family: 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
+}
+
+body {
+  margin: 0;
+}
+
+.wf-app {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+}
+
+.wf-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 8px 16px;
+  border-bottom: 1px solid #e5e6eb;
+  background: #fff;
+}
+
+.wf-toolbar-title {
+  font-weight: 600;
+}
+
+.wf-reject-reason {
+  color: #f53f3f;
+  font-size: 13px;
+}
+
+.wf-canvas {
+  flex: 1;
+  position: relative;
+}
+
+.wf-node {
+  background: #fff;
+  border: 1px solid #e5e6eb;
+  border-radius: 8px;
+  padding: 12px;
+  min-width: 180px;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.06);
+}
+
+.wf-node-title {
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+
+.wf-port-labels {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.wf-port-label {
+  font-size: 12px;
+  color: #4e5969;
+  border: 1px solid #e5e6eb;
+  border-radius: 4px;
+  padding: 0 6px;
+}
+
+.wf-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+
+.wf-field-error {
+  color: #f53f3f;
+}
