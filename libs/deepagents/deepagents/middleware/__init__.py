@@ -56,6 +56,7 @@ from deepagents.middleware.fault_tolerance import FAULT_TOLERANCE_GUIDE
 from deepagents.middleware.filesystem import FilesystemMiddleware, FilesystemPermission
 from deepagents.middleware.loop_guard import create_model_call_limit_middleware, create_tool_call_limit_middleware
 from deepagents.middleware.memory import MemoryMiddleware
+from deepagents.middleware.no_progress import NoProgressDetectedError, NoProgressMiddleware
 from deepagents.middleware.rubric import (
     GRADER_SYSTEM_PROMPT,
     RUBRIC_GRADER_MESSAGE_SOURCE,
@@ -99,6 +100,8 @@ __all__ = [
     "GraderResponse",
     "GraderVerdict",
     "MemoryMiddleware",
+    "NoProgressDetectedError",
+    "NoProgressMiddleware",
     "RubricEvaluation",
     "RubricMiddleware",
     "RubricResult",
