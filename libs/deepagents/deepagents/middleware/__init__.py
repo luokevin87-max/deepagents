@@ -53,6 +53,7 @@ from deepagents.middleware.async_subagents import (
     TaskEvent,
 )
 from deepagents.middleware.filesystem import FilesystemMiddleware, FilesystemPermission
+from deepagents.middleware.loop_guard import create_model_call_limit_middleware, create_tool_call_limit_middleware
 from deepagents.middleware.memory import MemoryMiddleware
 from deepagents.middleware.rubric import (
     GRADER_SYSTEM_PROMPT,
@@ -110,5 +111,7 @@ __all__ = [
     "SummarizationToolMiddleware",
     "TaskEvent",
     "UnsupportedContentMiddleware",
+    "create_model_call_limit_middleware",
     "create_summarization_tool_middleware",
+    "create_tool_call_limit_middleware",
 ]
