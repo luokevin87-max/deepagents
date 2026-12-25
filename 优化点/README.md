@@ -18,11 +18,17 @@
 | 编号 | 主题 | 优先级 | 状态 | 核心结论 |
 |---|---|---|---|---|
 | 01 | [记忆系统与离线巩固](01-记忆系统与离线巩固.md) | P0 | 已分析 v3 | deepagents 有两套成熟的**外部知识**整理机制（代码 wiki、文档知识 wiki），但**没有任何一处以业务场景为组织键沉淀智能体自己的运行时经验**。经验三要素（计划/过程/结果）分散三处且都不完整，场景键根本不存在。子项 OP-01.1、01.9 ~ 01.16 |
-| 02 | [动态工作流后台 Run](02-动态工作流后台Run.md) | P1 | 已设计 v3 | 把 Claude Code 式动态工作流落到 deepagents：脚本一等对象 + 独立 thread 后台 run + 阶段契约。三个硬阻塞（多图注册 / `task` 依赖活 `ToolRuntime` / 事件与成本桥）与 M1–M4 落地顺序已定，尚未实现 |
+| 02 | [动态工作流后台 Run](02-动态工作流后台Run.md) | P1 | 已设计 v3（含 §12 最新基线对齐，未实现） | 把 Claude Code 式动态工作流落到 deepagents：脚本一等对象 + 独立 thread 后台 run + 阶段契约。三个硬阻塞（多图注册 / `task` 依赖活 `ToolRuntime` / 事件与成本桥）与 M1–M4 落地顺序已定，尚未实现 |
 | 03 | [Agent Server 层架构设计](03-Agent Server架构设计.html) | — | 背景资料 | 业务智能体平台的 Agent Server 层设计：七职责域、数据面六层、控制面四件；内网私有化、FastAPI + langgraph + checkpoint-postgres、HITL 端到端透传。作为 04 的关联上下文 |
 | 04 | [评测与可观测能力调研](04-评测与可观测能力调研.md) | P1 | 已调研 | `deep` 档一手调研：观测是数据面旁路，评测是控制面第五件；10–15 条 case 的「降幅 ≤5%」在统计上无分辨力；步骤级自动归因准确率仅 14.2%，不应写进设计 |
-| 05 | [死循环与异常拦截](05-死循环与异常拦截.md) | P0/P1 | 已立项 | `deep` 档调研（`docs/research/2026-12-21-...`）支撑：默认 `recursion_limit=9999` 等于无护栏、默认栈无任何调用限制。P0 用现成 Limit middleware 配置级补护栏 + 异常分层文档化；P1 新增无进展检测中间件。挂载位固定用户 `middleware=[...]`，不动核心 |
+| 05 | [死循环与异常拦截](05-死循环与异常拦截.md) | P0/P1 | P0 已实现并合入 main（PR #1），P1 待实现 | `deep` 档调研（`docs/research/2026-12-21-...`）支撑：默认 `recursion_limit=9999` 等于无护栏、默认栈无任何调用限制。P0 用现成 Limit middleware 配置级补护栏 + 异常分层文档化；P1 新增无进展检测中间件。挂载位固定用户 `middleware=[...]`，不动核心 |
 | 06 | [意图识别与约束契约](06-意图识别.md) | P1/P2 | 已设计 v1.1 | 主流 harness 默认路径都不做 LLM 意图分类；deepagents 真正的缺口是约束/契约的跨轮载体（摘要压缩 + 隔离子 Agent 丢约束）。P1 约束账本 + 入口规则层；P2 opt-in `IntentMiddleware`（单次结构化分类 + 校验 + 澄清/拒识）。不进核心默认栈。v1.1 增补 §7 业务型 Agent 单/多 Agent 落地细化 |
+
+### 整体落地计划与纵向切片 Tickets
+
+- [整体落地计划 v0.3](docs/plans/2026-12-25-optimization-portfolio-plan.md)：覆盖 01 记忆、02 动态工作流、03 平台底座、05 护栏与可视化固定工作流（本期明确排除 04 评测观测与 06 意图识别），拆为 Phase 0–4、共 22 张主票。
+- [可视化工作流子计划 v0.3](docs/plans/2026-12-25-visual-workflow-platform-plan.md)：FlowGram 自由布局（pin `1.0.16`）→ 扁平 DAG IR → LangGraph StateGraph，薄 FastAPI + Postgres 底座。
+- [Tickets 索引](tickets/optimization-portfolio/README.md)：22 张票的阻塞关系与实时状态（01、02 已合入 `main`；Day-0 实测报告见 `examples/workflow-platform/docs/day0/`）。
 
 ### 01 的附属文档
 
@@ -37,6 +43,8 @@
 - **目录整理**（2026-12-14）：把 `智能体相关/docs/` 下的架构设计与评测调研并入本目录，统一为 `NN-主题` 命名；01 的两份附属文档改为 `01-附-*`；README 清单补全 02/03/04。源文件备份在 `智能体相关/docs-备份-20261214/`，交叉引用已同步修正。
 - **06 v1**（2026-12-21）：基于 learning-hub 意图识别教程评审（`docs/research/2026-12-21-intent-recognition-article-review.md`）立项；采纳契约/约束/校验/评估，否决三层级联与默认路径分类器；拆 OP-06.1 约束账本（P1）、OP-06.2 入口规则层（P1）、OP-06.3 可选 `IntentMiddleware`（P2）。
 - **06 v1.1**（2026-12-22）：面向业务型 Agent 增补 §7：单 Agent（图内分类）/ 多 Agent（路由层分类，只做一次）两种形态；`awaiting` 与「取第一个 `missing_slots`」的判定顺序、多槽一次填满（抽取器 + 覆盖检查 + 重算 missing）、切换阈值；多意图三类与 `pending_intents` 队列；约束作用域语义与 `key` 覆盖；契约 vs 约束；域规则与多 Agent 路由五条差异。
+
+- **整体落地归档（2026-12-25）**：补入两份 12-25 计划、`tickets/optimization-portfolio/`（22 张主票）与 `02` 的 §12 最新官方源码对齐备注；票 01（PR #2）、票 02（PR #1）已合入 `main`，05 状态更新为「P0 已实现并合入 main，P1 待实现」。
 
 ## 优先级口径
 

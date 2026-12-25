@@ -1,0 +1,31 @@
+# 优化点整体计划 · 本地 Ticket 索引
+
+- 来源计划：[2026-12-25 优化点整体落地计划](../../../docs/plans/2026-12-25-optimization-portfolio-plan.md)
+- 生成日期：2026-12-25
+- 说明：共 22 张主票，按依赖顺序编号；未批准不发布到 GitHub Issues。
+- 当前状态（2026-12-25）：票 01（PR #2）与票 02（PR #1）已合入 `main`；下一批推进票 03、04、12。
+
+| # | Ticket | Blocked by | Status |
+| --- | --- | --- | --- |
+| 01 | [01: Day-0 技术体检、工程骨架与 CI 接入](issues/01-day0-spike-and-ci.md) | None (can start immediately) | completed（已合入 main，PR #2） |
+| 02 | [02: 05 P0 调用护栏与异常分层](issues/02-loop-guard-p0.md) | None (can start immediately) | completed（已合入 main，PR #1） |
+| 03 | [03: 05 P1 无进展检测中间件](issues/03-loop-guard-p1.md) | Blocked by: 02 (05 P0 调用护栏与异常分层) | ready-for-agent |
+| 04 | [04: 02 M1 脚本存储、meta 校验、run_workflow 内核与前台 /workflow save/run](issues/04-dynamic-workflow-m1.md) | None (can start immediately) | ready-for-agent |
+| 05 | [05: 02 M2 多图注册 B1 + workflow_runner B2 + 后台 run + B3 事件/成本桥](issues/05-dynamic-workflow-m2.md) | Blocked by: 04 (02 M1 脚本存储与 run_workflow 内核) | ready-for-agent |
+| 06 | [06: 02 M3 阶段声明、phase() 校验、面板分组与运行前批准](issues/06-dynamic-workflow-m3.md) | Blocked by: 05 (02 M2 后台 run 与事件成本桥) | ready-for-agent |
+| 07 | [07: 02 M4 模型起草主入口（/workflow draft + 名册注入 + 干跑 + 结构化回灌）](issues/07-dynamic-workflow-m4-model-draft.md) | Blocked by: 06 (02 M3 阶段声明与运行前批准) | ready-for-agent |
+| 08 | [08: 01 OP-01.9/01.10 scene_id、计划留痕与结果回执](issues/08-memory-scene-receipt.md) | None (can start immediately) | ready-for-agent |
+| 09 | [09: 01 OP-01.15 提示词 A/B + OP-01.1 预算与索引化注入](issues/09-memory-prompt-budget.md) | None (can start immediately) | ready-for-agent |
+| 10 | [10: 01 OP-01.12 收尾蒸馏（轻/重）+ OP-01.11 场景 playbook 与匹配](issues/10-memory-distill-playbook.md) | Blocked by: 08 (scene_id 与回执), 09 (提示词与预算) | ready-for-agent |
+| 11 | [11: 01 OP-01.13/14/16 幂等/所有权、可观测与 bench-memory 工具债](issues/11-memory-idempotency-observability-debt.md) | Blocked by: 10 (收尾蒸馏与场景 playbook) | ready-for-agent |
+| 12 | [12: 平台薄服务端 + FlowGram 自由布局最小固定工作流端到端](issues/12-platform-free-layout-minimal.md) | Blocked by: 01 (Day-0 与工程骨架/CI) | ready-for-agent |
+| 13 | [13: 条件分支（condition）、变量作用域与防环端到端（自由布局）](issues/13-condition-scope-free-layout.md) | Blocked by: 12 (平台最小固定工作流) | ready-for-agent |
+| 14 | [14: 人工审批、Postgres 持久化与画布待办面板端到端](issues/14-approval-checkpoint-todo.md) | Blocked by: 13 (条件分支与校验) | ready-for-agent |
+| 15 | [15: 并行/汇合、SSE 断线重放与运行取消端到端](issues/15-parallel-sse-cancel.md) | Blocked by: 14 (审批与持久化) | ready-for-agent |
+| 16 | [16: 发布不可变版本 pin、草稿乐观锁与模块接口端到端](issues/16-release-version-pin-modules.md) | Blocked by: 15 (并行与 SSE/取消) | ready-for-agent |
+| 17 | [17: 节点中文配置表单、模板选择与业务防错完善](issues/17-node-forms-guards.md) | Blocked by: 16 (发布与模块接口) | ready-for-agent |
+| 18 | [18: 审批中心独立页、权限隔离与原子恢复加固](issues/18-approval-center-rbac-atomic.md) | Blocked by: 17 (节点表单与防错) | ready-for-agent |
+| 19 | [19: 子流程（subgraph）固定版本引用端到端](issues/19-subgraph-version-pin.md) | Blocked by: 18 (审批中心与权限) | ready-for-agent |
+| 20 | [20: 平台接入动态工作流（模型起草入口 + workflow_runner/Registry/SSE/成本/审批）](issues/20-platform-dynamic-workflow.md) | Blocked by: 07 (模型起草入口), 16 (平台发布/模块接口) | ready-for-agent |
+| 21 | [21: 跨轨集成：01 scene_id/回执/playbook 与 05 护栏注入验收](issues/21-cross-track-integration.md) | Blocked by: 10 (蒸馏与 playbook), 19 (子流程), 20 (平台接入动态工作流) | ready-for-agent |
+| 22 | [22: 生产硬化收尾：审计、负载基线、模板库与 E2E](issues/22-production-hardening.md) | Blocked by: 21 (跨轨集成) | ready-for-agent |
