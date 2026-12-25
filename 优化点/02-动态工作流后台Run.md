@@ -351,3 +351,22 @@ M2 是路线三主体；M1 是它必需的输入契约；M4 是入口增量，�
 
 1. **runner 形态**：单工具 agent（真 `ToolRuntime`，多一次模型调用）vs 合成最小 runtime（省一次调用，依赖内部字段）。默认取前者。
 2. **成本归属**：写回主会话成本桶（用户看到一次总账）vs 只在 `/workflows` 单独展示（不污染主会话数字）。默认取前者 + `/workflows` 显示明细。
+
+
+---
+
+## 12. 最新官方源码对齐备注（2026-12-25，v3 修订参考）
+
+> 本节只记录对照最新官方源码后的勘误与新增能力，不改变上文 v3 设计主体。
+
+- **基线版本**：本文 v3 基于约 deepagents 0.7.46 / langchain-quickjs 0.4.0（章节引用 0.7.8 / 0.3.5）；桌面 worktree 合并 upstream/main 后的 `fad3f748b` 为 **deepagents 0.7.56 / langchain-quickjs 0.4.3 / langgraph>=1.3.6 / langchain>=1.7.1**。实施前先同步到最新基线。
+- **Dynamic Subagents 是现有能力**：`CodeInterpreterMiddleware`（`@beta()`）+ 全局 `task({description, subagentType, responseSchema})` 即 Datawhale 第 16 章所称 Dynamic Subagents；本文不是发明它，而是在其上补脚本资产化、独立 thread 后台执行、阶段契约、运行前批准、成本归集与平台治理。
+- **官方已补齐、无需自造或"待验证"的能力**：
+  1. `_subagent.py` 已 `except GraphInterrupt: raise` 透传子代理中断（CHANGELOG 0.3.3），0.3.8 起"Preserve subagent identity when replaying interrupts"，新增 `test_subagent_replay.py` 覆盖 checkpointed JS fan-out 恢复且不重启已完成工作。**§3.3 / §6 / §8 中"子代理 interrupt_on 冒泡未经实测"不再是未知风险，改为在选定版本上回归确认。**
+  2. `CodeInterpreterMiddleware(max_subagent_concurrency=...)` 可配置并发（CHANGELOG 0.3.9，默认仍 32 排队），不需要改 `_repl.py` 内部信号量。
+  3. `_subagent.py` 已发 `subagent` 自定义流事件（`type/phase=start|complete|error/id/eval_id/label/duration_ms`）并有 `test_subagent_events.py`；B3 事件桥直接消费，不自造子代理事件结构。
+  4. `_js_cost.py` 已有 `CostAwareCodeInterpreterMiddleware` 与 `record_cost_receipt`；B3 只需做跨 thread 归集。
+  5. `max_result_chars` 默认已提高到 40,000（CHANGELOG 0.4.1）；§4 的 4000 截断说明按最新默认更新。
+- **仍未变化、B1–B3 仍需做**：`generate_langgraph_json`（`client/launch/server.py:220-285`）仍只写 `graphs: {"agent": graph_ref}`，且仅 `graph_ref == _DCODE_GRAPH_REF` 才写 `http` 段；最新 `http` 段新增 `disable_mcp: True`，改多图注册时须一并保留。`server_manager.py:116-119` 仍只传 dcode graph。`remote_client.py` 的 `_session_costs` 仍按 thread 分桶，成本跨 thread 回写仍要做。`_repl.py` 中 `task()` 注入逻辑仍在（最新在 425-440 行附近，原 373-377 行号已偏移），`call_subagent_task_tool` 新增 `dispatch_ordinal` 参数。
+- **阶段级续跑仍保留**：官方补的是 QuickJS 子代理级 checkpoint 重放；workflow_runner 仍以 `meta.phases` 为阶段契约做阶段级续跑与事件归集，二者叠加不冲突。
+- 详细对照与修订后的票见 [`docs/plans/2026-12-25-optimization-portfolio-plan.md`](docs/plans/2026-12-25-optimization-portfolio-plan.md) §1.0。
