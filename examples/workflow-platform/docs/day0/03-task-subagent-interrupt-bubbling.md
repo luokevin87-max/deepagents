@@ -3,7 +3,7 @@
 - Worktree：`/Users/mac/orca/workspaces/deepagents/wf-day0-reports`
 - 分支：`luokevin87-max/docs/day0-spike-reports`，HEAD `fad3f748b`
 - 日期：2026-12-25
-- 复跑脚本：`docs/day0-reports/scripts/task_interrupt_spike.py`（随本报告提交）
+- 复跑脚本：`examples/workflow-platform/docs/day0/scripts/task_interrupt_spike.py`（随本报告提交）
 - 结论：**通过**。子代理内部 `interrupt_on` 触发的 HITL 中断完整冒泡为父图
   interrupt（`ainvoke` 结果含 `__interrupt__`、`snapshot.interrupts` 可见、payload 为
   HITLRequest），`Command(resume=...)` 一轮恢复后子代理从 checkpoint 续跑、写副作用
@@ -20,7 +20,7 @@ key、不用 conda。venv 为 `libs/partners/quickjs/.venv`（uv 管理，Python
 | 1 | `uv sync --group test --python 3.12` | 0 | 装入 deepagents 0.7.56（本地 `libs/deepagents`）、langchain-quickjs 0.4.3（本地）、langchain 1.7.1、langchain-core 1.9.6、langgraph 1.3.6 等 101 包 |
 | 2 | `uv run --no-sync pytest -q --disable-socket --allow-unix-socket tests/unit_tests/test_subagent_replay.py tests/unit_tests/test_subagent_events.py` | 0 | `21 passed in 0.26s` |
 | 3 | `uv run --no-sync pytest -q --disable-socket --allow-unix-socket -k "interrupt" tests/unit_tests/` | 0 | `8 passed, 444 deselected in 1.29s`（test_shutdown、test_end_to_end_async、test_slot_cleanup×2、test_eval_content 等 REPL 级中断/恢复测试） |
-| 4 | `uv run --no-sync python ../../../docs/day0-reports/scripts/task_interrupt_spike.py` | 0 | 4 场景全部 PASS（见 §4） |
+| 4 | `uv run --no-sync python ../../../examples/workflow-platform/docs/day0/scripts/task_interrupt_spike.py` | 0 | 4 场景全部 PASS（见 §4） |
 
 注：命令 3 找到的是 REPL/slot 级 interrupt 测试（`test_resume_after_interrupt_keeps_live_slot`、
 `test_ptc_state_updates_apply_once_after_interrupt_and_resume` 等），仓库内**没有**

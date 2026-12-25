@@ -15,7 +15,7 @@ proves the same checkpoint/resume machinery for a `CompiledSubAgent` child.
 Offline only: scripted fake models, in-memory checkpointer, no network, no API
 keys, no conda. Run from `libs/partners/quickjs` (where the test venv lives):
 
-    uv run --no-sync python ../../../docs/day0-reports/scripts/task_interrupt_spike.py
+    uv run --no-sync python ../../../examples/workflow-platform/docs/day0/scripts/task_interrupt_spike.py
 
 Exit code 0 means every scenario met its assertions. Each scenario prints the
 interrupt payload, the checkpoint namespace of the interrupted task, and the
