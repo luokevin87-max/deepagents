@@ -106,7 +106,7 @@ _ALLOWLIST: dict[CallSite, str] = {
         "client/non_interactive.py", "run_non_interactive", "Path.cwd", "164dbd9d", 2
     ): "The headless entrypoint evaluates client-side hook trust.",
     CallSite(
-        "client/non_interactive.py", "run_non_interactive", "Path.cwd", "99c1d085"
+        "client/non_interactive.py", "run_non_interactive", "Path.cwd", "abe30db9"
     ): "The headless client sends its directory in run context.",
     CallSite(
         "config.py", "_dotenv_environment", "Path.cwd", "55cd4e5f"
@@ -185,6 +185,9 @@ _ALLOWLIST: dict[CallSite, str] = {
     CallSite(
         "tool_display.py", "format_tool_display.abbreviate_path", "Path.cwd", "3aa6f3a0"
     ): "Tool result rendering runs in the client process.",
+    CallSite(
+        "tui/widgets/_links.py", "_base_dir", "Path.cwd", "c5238c5c"
+    ): "Link opening runs in the client TUI and prefers `app._cwd`.",
     CallSite(
         "tui/widgets/autocomplete.py",
         "FuzzyFileController.__init__",

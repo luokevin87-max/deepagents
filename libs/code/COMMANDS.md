@@ -8,7 +8,7 @@ Regenerate this file with `make commands-catalog` after changing command names,
 aliases, descriptions, visibility, or hidden-command metadata.
 
 
-## Public (46)
+## Public (47)
 
 | Command | Aliases | Description |
 | --- | --- | --- |
@@ -43,7 +43,7 @@ aliases, descriptions, visibility, or hidden-command metadata.
 | `/quit` | `/q` | Exit app |
 | `/reload` |  | Reload environment and config |
 | `/remember` |  | Save useful context to memory or skills |
-| `/rename` |  | Name this thread or generate a suggested name |
+| `/rename` |  | Rename this thread with a supplied or generated name |
 | `/restart` |  | Restart the agent server |
 | `/rubric` | `/criteria` | Set explicit acceptance criteria for rubric grading |
 | `/scrollbar` |  | Show or hide the chat scrollbar |
@@ -57,6 +57,7 @@ aliases, descriptions, visibility, or hidden-command metadata.
 | `/uninstall` |  | Remove an installed optional extra |
 | `/update` |  | Check for and install updates |
 | `/version` | `/about` | Show version information |
+| `/vim` |  | Toggle Vim keybindings for input prompts |
 | `/yolo` |  | Switch to YOLO approval mode (no review) |
 
 ## Hidden (2)

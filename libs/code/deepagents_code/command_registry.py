@@ -244,7 +244,7 @@ COMMANDS: tuple[SlashCommand, ...] = (
     ),
     SlashCommand(
         name="/rename",
-        description="Name this thread or generate a suggested name",
+        description="Rename this thread with a supplied or generated name",
         bypass_tier=BypassTier.SIDE_EFFECT_FREE,
         hidden_keywords="title name",
         argument_hint="[name]",
@@ -317,6 +317,12 @@ COMMANDS: tuple[SlashCommand, ...] = (
         description="Show or hide line numbers in file diffs",
         bypass_tier=BypassTier.SIDE_EFFECT_FREE,
         hidden_keywords="diff gutter numbers lines",
+    ),
+    SlashCommand(
+        name="/vim",
+        description="Toggle Vim keybindings for input prompts",
+        bypass_tier=BypassTier.SIDE_EFFECT_FREE,
+        hidden_keywords="vi keybindings modal normal insert",
     ),
     SlashCommand(
         name="/update",
