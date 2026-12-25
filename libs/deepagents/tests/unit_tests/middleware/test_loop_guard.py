@@ -9,7 +9,6 @@ human-in-the-loop interrupts surviving the guards.
 
 from __future__ import annotations
 
-import asyncio
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
@@ -21,7 +20,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMe
 from langchain_core.tools import BaseTool, tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.types import Command
+from langgraph.types import Command, interrupt
 
 from deepagents import create_deep_agent, graph as deepagents_graph
 from deepagents.middleware import create_model_call_limit_middleware, create_tool_call_limit_middleware
@@ -129,16 +128,16 @@ def _pair_model() -> GenericFakeChatModel:
     return GenericFakeChatModel(messages=turns())
 
 
-def _run(
+async def _run(
     agent: _Agent,
     payload: dict[str, Any] | Command,
     mode: str,
     config: RunnableConfig | None = None,
 ) -> dict[str, Any]:
-    """Run `agent` through its sync or async entry point."""
+    """Run `agent` through its native sync `invoke` or async `ainvoke` entry point."""
     if mode == "sync":
         return agent.invoke(payload, config)
-    return asyncio.run(agent.ainvoke(payload, config))
+    return await agent.ainvoke(payload, config)
 
 
 def _unanswered_tool_call_ids(messages: list[BaseMessage]) -> set[str]:
@@ -219,7 +218,7 @@ def test_default_stack_is_unchanged_and_guard_free() -> None:
     assert [m.name for m in stack] == _BASELINE_STACK
 
 
-def test_model_guard_end_stops_the_run_cleanly(mode: str, effects: list[str], noisy: BaseTool) -> None:
+async def test_model_guard_end_stops_the_run_cleanly(mode: str, effects: list[str], noisy: BaseTool) -> None:
     """`exit_behavior='end'` ends the run with a limit message; no tool overruns the cap."""
     model = _looping_model()
     agent = create_deep_agent(
@@ -228,7 +227,7 @@ def test_model_guard_end_stops_the_run_cleanly(mode: str, effects: list[str], no
         middleware=[create_model_call_limit_middleware(run_limit=3)],
     )
 
-    result = _run(agent, {"messages": [HumanMessage("go")]}, mode)
+    result = await _run(agent, {"messages": [HumanMessage("go")]}, mode)
 
     assert len(model.call_history) == 3
     assert effects == ["v1-0", "v2-0", "v3-0"]
@@ -238,7 +237,7 @@ def test_model_guard_end_stops_the_run_cleanly(mode: str, effects: list[str], no
     assert "run limit (3/3)" in last.content
 
 
-def test_model_guard_error_raises_limit_exceeded(mode: str, effects: list[str], noisy: BaseTool) -> None:
+async def test_model_guard_error_raises_limit_exceeded(mode: str, effects: list[str], noisy: BaseTool) -> None:
     """`exit_behavior='error'` raises the upstream limit error instead of ending silently."""
     model = _looping_model()
     agent = create_deep_agent(
@@ -248,7 +247,7 @@ def test_model_guard_error_raises_limit_exceeded(mode: str, effects: list[str], 
     )
 
     with pytest.raises(ModelCallLimitExceededError, match="Model call limits exceeded"):
-        _run(agent, {"messages": [HumanMessage("go")]}, mode)
+        await _run(agent, {"messages": [HumanMessage("go")]}, mode)
 
     assert effects == ["v1-0", "v2-0"]
 
@@ -260,7 +259,7 @@ def test_model_guard_error_raises_limit_exceeded(mode: str, effects: list[str], 
         pytest.param(2, ["v1-0", "v1-1"], id="parallel-batch-dropped"),
     ],
 )
-def test_tool_guard_error_raises_before_over_limit_tools_run(
+async def test_tool_guard_error_raises_before_over_limit_tools_run(
     mode: str, effects: list[str], noisy: BaseTool, per_turn: int, expected: list[str]
 ) -> None:
     """Serial and parallel batches raise `ToolCallLimitExceededError` (not `NotImplementedError`); the exceeding batch leaves no trace."""
@@ -272,12 +271,12 @@ def test_tool_guard_error_raises_before_over_limit_tools_run(
     )
 
     with pytest.raises(ToolCallLimitExceededError, match="run limit exceeded"):
-        _run(agent, {"messages": [HumanMessage("go")]}, mode)
+        await _run(agent, {"messages": [HumanMessage("go")]}, mode)
 
     assert effects == expected
 
 
-def test_tool_guard_with_tool_name_guards_only_that_tool(mode: str, effects: list[str], noisy_and_quiet: list[BaseTool]) -> None:
+async def test_tool_guard_with_tool_name_guards_only_that_tool(mode: str, effects: list[str], noisy_and_quiet: list[BaseTool]) -> None:
     """A `tool_name` guard counts only its tool; the other runs unguarded until the raise."""
     agent = create_deep_agent(
         model=_pair_model(),
@@ -286,13 +285,13 @@ def test_tool_guard_with_tool_name_guards_only_that_tool(mode: str, effects: lis
     )
 
     with pytest.raises(ToolCallLimitExceededError):
-        _run(agent, {"messages": [HumanMessage("go")]}, mode)
+        await _run(agent, {"messages": [HumanMessage("go")]}, mode)
 
     # Turn 3's batch is dropped whole: `quiet` hits the cap, so `noisy` in the same batch never runs.
     assert effects == ["noisy:v1", "quiet:v1", "noisy:v2", "quiet:v2"]
 
 
-def test_thread_limit_accumulates_across_invocations(mode: str, effects: list[str], noisy: BaseTool) -> None:
+async def test_thread_limit_accumulates_across_invocations(mode: str, effects: list[str], noisy: BaseTool) -> None:
     """The same `thread_id` exhausts a shared budget; another `thread_id` starts fresh."""
     checkpointer = InMemorySaver()
     same_thread: RunnableConfig = {"configurable": {"thread_id": "budget"}}
@@ -305,21 +304,21 @@ def test_thread_limit_accumulates_across_invocations(mode: str, effects: list[st
         checkpointer=checkpointer,
     )
 
-    first = _run(agent, {"messages": [HumanMessage("a1")]}, mode, same_thread)
+    first = await _run(agent, {"messages": [HumanMessage("a1")]}, mode, same_thread)
     assert len(model.call_history) == 2
     assert effects == ["v1-0", "v2-0"]
     assert "Model call limits exceeded" in first["messages"][-1].content
 
-    second = _run(agent, {"messages": [HumanMessage("a2")]}, mode, same_thread)
+    second = await _run(agent, {"messages": [HumanMessage("a2")]}, mode, same_thread)
     assert len(model.call_history) == 2  # budget exhausted: no further model calls
     assert "Model call limits exceeded" in second["messages"][-1].content
 
-    _run(agent, {"messages": [HumanMessage("b1")]}, mode, other_thread)
+    await _run(agent, {"messages": [HumanMessage("b1")]}, mode, other_thread)
     assert len(model.call_history) == 4  # a new thread gets a fresh budget
     assert effects == ["v1-0", "v2-0", "v3-0", "v4-0"]
 
 
-def test_thread_recovers_after_tool_guard_error(effects: list[str], noisy: BaseTool) -> None:
+async def test_thread_recovers_after_tool_guard_error(effects: list[str], noisy: BaseTool) -> None:
     """After `ToolCallLimitExceededError`, the checkpointed history stays resumable and nothing re-runs."""
     checkpointer = InMemorySaver()
     config: RunnableConfig = {"configurable": {"thread_id": "recover"}}
@@ -331,7 +330,7 @@ def test_thread_recovers_after_tool_guard_error(effects: list[str], noisy: BaseT
     )
 
     with pytest.raises(ToolCallLimitExceededError):
-        _run(failed, {"messages": [HumanMessage("go")]}, "sync", config)
+        await _run(failed, {"messages": [HumanMessage("go")]}, "sync", config)
     assert effects == ["v1-0", "v2-0"]
 
     state = failed.get_state(config)
@@ -348,14 +347,14 @@ def test_thread_recovers_after_tool_guard_error(effects: list[str], noisy: BaseT
         checkpointer=checkpointer,
     )
 
-    result = _run(agent, {"messages": [HumanMessage("continue")]}, "sync", config)
+    result = await _run(agent, {"messages": [HumanMessage("continue")]}, "sync", config)
 
     assert result["messages"][-1].content == "resumed fine"
     assert not _unanswered_tool_call_ids(result["messages"])
     assert effects == ["v1-0", "v2-0"]
 
 
-def test_interrupt_survives_both_guards(mode: str, effects: list[str], noisy: BaseTool) -> None:
+async def test_interrupt_survives_both_guards(mode: str, effects: list[str], noisy: BaseTool) -> None:
     """`interrupt_on` still pauses and resumes with both guards mounted."""
     checkpointer = InMemorySaver()
     config: RunnableConfig = {"configurable": {"thread_id": "hitl"}}
@@ -371,10 +370,54 @@ def test_interrupt_survives_both_guards(mode: str, effects: list[str], noisy: Ba
         checkpointer=checkpointer,
     )
 
-    paused = _run(agent, {"messages": [HumanMessage("go")]}, mode, config)
+    paused = await _run(agent, {"messages": [HumanMessage("go")]}, mode, config)
     assert "__interrupt__" in paused
     assert effects == []  # the tool waits for approval
 
-    resumed = _run(agent, Command(resume={"decisions": [{"type": "approve"}]}), mode, config)
+    resumed = await _run(agent, Command(resume={"decisions": [{"type": "approve"}]}), mode, config)
     assert effects == ["v1-0"]
     assert resumed["messages"][-1].content == "approved and done"
+
+
+async def test_interrupt_inside_tool_survives_both_guards(mode: str, effects: list[str]) -> None:
+    """A bare `interrupt()` called inside a tool still pauses and resumes with guards mounted."""
+
+    @tool
+    def confirm_and_write(text: str) -> str:
+        """Pause for confirmation, then write the confirmed text."""
+        approved = interrupt({"question": f"Write {text}?"})
+        if approved is not True:
+            return "aborted"
+        effects.append(text)
+        return f"wrote {text}"
+
+    checkpointer = InMemorySaver()
+    config: RunnableConfig = {"configurable": {"thread_id": "tool-interrupt"}}
+    model = GenericFakeChatModel(
+        messages=iter(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "confirm_and_write", "args": {"text": "note"}, "id": "call_ti", "type": "tool_call"}],
+                ),
+                AIMessage(content="all done"),
+            ]
+        )
+    )
+    agent = create_deep_agent(
+        model=model,
+        tools=[confirm_and_write],
+        middleware=[
+            create_model_call_limit_middleware(run_limit=5),
+            create_tool_call_limit_middleware(run_limit=5),
+        ],
+        checkpointer=checkpointer,
+    )
+
+    paused = await _run(agent, {"messages": [HumanMessage("go")]}, mode, config)
+    assert "__interrupt__" in paused
+    assert effects == []
+
+    resumed = await _run(agent, Command(resume=True), mode, config)
+    assert effects == ["note"]
+    assert resumed["messages"][-1].content == "all done"

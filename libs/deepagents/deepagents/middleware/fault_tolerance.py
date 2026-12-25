@@ -335,6 +335,14 @@ Call-limit middleware ships upstream; the failure mode is not configuring it:
 {CALL_LIMIT_GUARD_EXAMPLE}
 ```
 
+Deep Agents also ships validated factories in `deepagents.middleware` that
+wrap these two upstream middleware with guardrail-safe defaults and reject
+misconfiguration up front: `create_model_call_limit_middleware` (requires an
+explicit `run_limit` and/or `thread_limit`, `exit_behavior="end"` by default
+or `"error"`, never `"continue"`) and `create_tool_call_limit_middleware`
+(`exit_behavior="error"` only). They add no thresholds of their own and are
+mounted explicitly through `middleware=[...]`.
+
 ## Subagents need their own guardrails
 
 The `task()` tool runs subagents as separate agents, and they do not inherit
