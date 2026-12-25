@@ -361,8 +361,8 @@ M2 是路线三主体；M1 是它必需的输入契约；M4 是入口增量，�
 
 - **基线版本**：本文 v3 基于约 deepagents 0.7.46 / langchain-quickjs 0.4.0（章节引用 0.7.8 / 0.3.5）；桌面 worktree 合并 upstream/main 后的 `fad3f748b` 为 **deepagents 0.7.56 / langchain-quickjs 0.4.3 / langgraph>=1.3.6 / langchain>=1.7.1**。实施前先同步到最新基线。
 - **Dynamic Subagents 是现有能力**：`CodeInterpreterMiddleware`（`@beta()`）+ 全局 `task({description, subagentType, responseSchema})` 即 Datawhale 第 16 章所称 Dynamic Subagents；本文不是发明它，而是在其上补脚本资产化、独立 thread 后台执行、阶段契约、运行前批准、成本归集与平台治理。
-- **官方已补齐、无需自造或“待验证”的能力**：
-  1. `_subagent.py` 已 `except GraphInterrupt: raise` 透传子代理中断（CHANGELOG 0.3.3），0.3.8 起“Preserve subagent identity when replaying interrupts”，新增 `test_subagent_replay.py` 覆盖 checkpointed JS fan-out 恢复且不重启已完成工作。**§3.3 / §6 / §8 中“子代理 interrupt_on 冒泡未经实测”不再是未知风险，改为在选定版本上回归确认。**
+- **官方已补齐、无需自造或"待验证"的能力**：
+  1. `_subagent.py` 已 `except GraphInterrupt: raise` 透传子代理中断（CHANGELOG 0.3.3），0.3.8 起"Preserve subagent identity when replaying interrupts"，新增 `test_subagent_replay.py` 覆盖 checkpointed JS fan-out 恢复且不重启已完成工作。**§3.3 / §6 / §8 中"子代理 interrupt_on 冒泡未经实测"不再是未知风险，改为在选定版本上回归确认。**
   2. `CodeInterpreterMiddleware(max_subagent_concurrency=...)` 可配置并发（CHANGELOG 0.3.9，默认仍 32 排队），不需要改 `_repl.py` 内部信号量。
   3. `_subagent.py` 已发 `subagent` 自定义流事件（`type/phase=start|complete|error/id/eval_id/label/duration_ms`）并有 `test_subagent_events.py`；B3 事件桥直接消费，不自造子代理事件结构。
   4. `_js_cost.py` 已有 `CostAwareCodeInterpreterMiddleware` 与 `record_cost_receipt`；B3 只需做跨 thread 归集。

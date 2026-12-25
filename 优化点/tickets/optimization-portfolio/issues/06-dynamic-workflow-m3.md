@@ -8,5 +8,5 @@
 
 - [ ] meta.phases 展示与运行前一次批准：启动前展示 phases + 子代理名册，批准后才运行；未批准不派发
 - [ ] phase(title) 必须命中 meta.phases 且只能前进不能回退；越界/回退立即报错终止；重复进入视为续跑不重复计数
-- [ ] 面板按 workflow 分组显示阶段进度（含“已声明未开始”）；续跑以阶段为粒度，已完成阶段的 task 派发次数为 0；子代理级中断/checkpoint 重放直接复用最新 `langchain-quickjs 0.4.3` 的 `test_subagent_replay.py` 能力（`_derive_dispatch_id` 稳定 id，已完成工作不重启），不自行实现子代理重放
+- [ ] 面板按 workflow 分组显示阶段进度（含"已声明未开始"）；续跑以阶段为粒度，已完成阶段的 task 派发次数为 0；子代理级中断/checkpoint 重放直接复用最新 `langchain-quickjs 0.4.3` 的 `test_subagent_replay.py` 能力（`_derive_dispatch_id` 稳定 id，已完成工作不重启），不自行实现子代理重放
 - [ ] 验收：阶段事件完整率 100%，阶段序列一致率 100%，失败可定位到 stage+subagent；单测与集成测试覆盖
