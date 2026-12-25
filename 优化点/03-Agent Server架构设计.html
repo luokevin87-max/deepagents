@@ -1,0 +1,1241 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>业务智能体平台 · Agent Server 层架构设计</title>
+<style>
+  :root{
+    --bg:#ffffff; --bg2:#f5f7fa; --bg3:#eef2f7;
+    --ink:#1b1f24; --ink2:#5c6675; --ink3:#8a949f;
+    --line:#d7dde5; --line2:#e8edf3;
+    --accent:#2f6feb; --accent-soft:#e8f0fe;
+    --accent2:#0f8f7e; --accent2-soft:#e6f5f2;
+    --warn:#9a6b12; --warn-soft:#fdf5e3;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#121518; --bg2:#1b1f24; --bg3:#20252b;
+      --ink:#e5e9ee; --ink2:#9aa4b1; --ink3:#6f7883;
+      --line:#2b3138; --line2:#242a30;
+      --accent:#5b93f5; --accent-soft:#1c2836;
+      --accent2:#2fb8a3; --accent2-soft:#152a28;
+      --warn:#d8a648; --warn-soft:#2a2416;
+    }
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0; padding:40px 28px 80px; background:var(--bg); color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",Arial,sans-serif;
+    font-size:14px; line-height:1.68; -webkit-font-smoothing:antialiased;
+  }
+  .wrap{max-width:1040px; margin:0 auto}
+  h1{font-size:24px; font-weight:600; margin:0 0 6px; letter-spacing:-.02em}
+  h2{font-size:17px; font-weight:600; margin:44px 0 14px; padding-bottom:8px; border-bottom:1px solid var(--line)}
+  h3{font-size:14px; font-weight:600; margin:26px 0 10px}
+  p{margin:10px 0}
+  .sub{color:var(--ink2); font-size:13px; margin:0 0 4px}
+  .meta{color:var(--ink3); font-size:12px; margin-top:14px; padding-top:12px; border-top:1px solid var(--line2)}
+  ul{margin:8px 0 8px 20px; padding:0}
+  li{margin:4px 0}
+  code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12.5px;
+       background:var(--bg3); padding:1px 5px; border-radius:4px}
+  table{width:100%; border-collapse:collapse; margin:14px 0; font-size:12.5px}
+  th,td{text-align:left; padding:9px 11px; border-bottom:1px solid var(--line2); vertical-align:top}
+  th{font-weight:600; color:var(--ink2); font-size:11.5px; letter-spacing:.04em; text-transform:uppercase;
+     border-bottom:1px solid var(--line); background:var(--bg2)}
+  tr:last-child td{border-bottom:none}
+  .fig{margin:20px 0 8px; padding:18px 16px; background:var(--bg2); border:1px solid var(--line2); border-radius:12px}
+  .cap{font-size:12px; color:var(--ink3); margin:8px 2px 0}
+  .note{background:var(--warn-soft); border-left:3px solid var(--warn); padding:12px 16px; border-radius:0 8px 8px 0; margin:16px 0; font-size:13px}
+  .tip{background:var(--accent-soft); border-left:3px solid var(--accent); padding:12px 16px; border-radius:0 8px 8px 0; margin:16px 0; font-size:13px}
+  svg{display:block; width:100%; height:auto}
+  svg text{font-family:inherit}
+  .bx{fill:var(--bg); stroke:var(--line); stroke-width:1}
+  .bx2{fill:var(--bg3); stroke:var(--line2); stroke-width:1}
+  .bxa{fill:var(--accent-soft); stroke:var(--accent); stroke-width:1}
+  .bxg{fill:var(--accent2-soft); stroke:var(--accent2); stroke-width:1}
+  .t{fill:var(--ink); font-size:13px}
+  .tb{fill:var(--ink); font-size:13.5px; font-weight:600}
+  .ts{fill:var(--ink2); font-size:11.5px}
+  .tx{fill:var(--ink3); font-size:11px}
+  .ta{fill:var(--accent); font-size:12px; font-weight:600}
+  .tg{fill:var(--accent2); font-size:12px; font-weight:600}
+  .ln{stroke:var(--line); stroke-width:1; fill:none}
+  .ln2{stroke:var(--line2); stroke-width:1; fill:none; stroke-dasharray:4 4}
+  .ar{stroke:var(--ink2); stroke-width:1.2; fill:none; marker-end:url(#ah)}
+  .ar2{stroke:var(--line); stroke-width:1; fill:none; stroke-dasharray:4 4; marker-end:url(#ah)}
+</style>
+</head>
+<body>
+<svg style="position:absolute;width:0;height:0" aria-hidden="true"><defs>
+  <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M2 1L9 5L2 9" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+  </marker>
+</defs></svg>
+
+<div class="wrap">
+
+  <h1>业务智能体平台 · Agent Server 层架构设计</h1>
+  <p class="sub">以「七个职责域」为基线，面向内网私有化、数十个业务智能体、基于 deepagents 的执行层</p>
+  <p class="meta">2026-12-08 ｜ 设计范围：Agent Server 层 + 其上下游衔接面 ｜ 不含具体业务 agent 的 prompt 与工具设计</p>
+
+  <div class="tip">
+    <strong>设计前提</strong>：执行层是 Python，业务 agent 用 <code>create_deep_agent()</code> 产出编译好的图；内网部署，模型走本地 vLLM（OpenAI 兼容接口）；数十个业务 agent 需要独立扩缩容与独立发布；不强依赖商业运行时许可；<b>人工审批必须端到端透传</b>（见第四章）。
+  </div>
+
+  <h3>已锁定的四项决策</h3>
+  <table>
+    <thead><tr><th>决策</th><th>结论</th><th>理由</th></tr></thead>
+    <tbody>
+      <tr><td>执行层运行时</td><td><b>自建薄版</b>：FastAPI + <code>langgraph</code> + <code>checkpoint-postgres</code></td><td>审批要透传，AgentOS 的 <code>LangGraphAgent</code> 适配器不透传 interrupt</td></tr>
+      <tr><td>配置版本化</td><td>用 <code>assistants</code>，但只放运行时字段</td><td>部署自动同步、不漂移；治理字段另存</td></tr>
+      <tr><td>治理目录</td><td>Git 仓库 + CI 闸门 + Postgres 投影</td><td>版本、评审、可执行规则天然具备，成本 2–3 天</td></tr>
+      <tr><td>图执行与快照</td><td>用 MIT 的 <code>langgraph</code> 系列，不自研</td><td>最成熟的一块，自研纯亏</td></tr>
+    </tbody>
+  </table>
+
+  <h2>一、系统总览</h2>
+  <p>把系统分成<b>数据面</b>（一次请求真正经过的路径）和<b>控制面</b>（不参与实时流量、但决定谁能跑什么）。这个划分与 agentmesh、Google Agent Platform、DoorDash 的做法一致，是当前的事实标准。</p>
+
+  <div class="fig">
+    <svg viewBox="0 0 960 560" role="img" aria-label="系统六层数据面与控制面总览">
+      <!-- rows -->
+      <g>
+        <rect class="bx" x="40" y="36" width="700" height="72" rx="10"/>
+        <rect x="40" y="36" width="4" height="72" fill="var(--line)" rx="2"/>
+        <text class="tb" x="62" y="64">接入层</text>
+        <text class="ts" x="62" y="84">入口与协议</text>
+        <rect class="bx2" x="195" y="48" width="168" height="48" rx="8"/>
+        <text class="t" x="279" y="75" text-anchor="middle">Web 工作台</text>
+        <rect class="bx2" x="378" y="48" width="168" height="48" rx="8"/>
+        <text class="t" x="462" y="75" text-anchor="middle">业务系统 API</text>
+        <rect class="bx2" x="561" y="48" width="168" height="48" rx="8"/>
+        <text class="t" x="645" y="75" text-anchor="middle">企微 / 钉钉</text>
+      </g>
+      <g>
+        <rect class="bx" x="40" y="120" width="700" height="72" rx="10"/>
+        <rect x="40" y="120" width="4" height="72" fill="var(--line)" rx="2"/>
+        <text class="tb" x="62" y="148">安全层</text>
+        <text class="ts" x="62" y="168">身份与授权</text>
+        <rect class="bx2" x="195" y="132" width="168" height="48" rx="8"/>
+        <text class="t" x="279" y="159" text-anchor="middle">认证 JWT / OIDC</text>
+        <rect class="bx2" x="378" y="132" width="168" height="48" rx="8"/>
+        <text class="t" x="462" y="159" text-anchor="middle">资源过滤 · 多租户</text>
+        <rect class="bx2" x="561" y="132" width="168" height="48" rx="8"/>
+        <text class="t" x="645" y="159" text-anchor="middle">限流 · 配额</text>
+      </g>
+      <g>
+        <rect class="bx" x="40" y="204" width="700" height="72" rx="10"/>
+        <rect x="40" y="204" width="4" height="72" fill="var(--line)" rx="2"/>
+        <text class="tb" x="62" y="232">路由层</text>
+        <text class="ts" x="62" y="252">两级分发</text>
+        <rect class="bx2" x="195" y="216" width="168" height="48" rx="8"/>
+        <text class="t" x="279" y="243" text-anchor="middle">业务域 5–8 个</text>
+        <rect class="bx2" x="378" y="216" width="168" height="48" rx="8"/>
+        <text class="t" x="462" y="243" text-anchor="middle">域内 agent ≤ 8</text>
+        <rect class="bx2" x="561" y="216" width="168" height="48" rx="8"/>
+        <text class="t" x="645" y="243" text-anchor="middle">意图分类器</text>
+      </g>
+      <g>
+        <rect class="bxa" x="40" y="288" width="700" height="72" rx="10"/>
+        <rect x="40" y="288" width="4" height="72" fill="var(--accent)" rx="2"/>
+        <text class="tb" x="62" y="316">执行层</text>
+        <text class="ts" x="62" y="336">Agent Server 池</text>
+        <rect class="bx" x="195" y="300" width="168" height="48" rx="8"/>
+        <text class="t" x="279" y="327" text-anchor="middle">域 A 池</text>
+        <rect class="bx" x="378" y="300" width="168" height="48" rx="8"/>
+        <text class="t" x="462" y="327" text-anchor="middle">域 B 池</text>
+        <rect class="bx" x="561" y="300" width="168" height="48" rx="8"/>
+        <text class="t" x="645" y="327" text-anchor="middle">隔离池（重任务）</text>
+      </g>
+      <g>
+        <rect class="bx" x="40" y="372" width="700" height="72" rx="10"/>
+        <rect x="40" y="372" width="4" height="72" fill="var(--line)" rx="2"/>
+        <text class="tb" x="62" y="400">能力层</text>
+        <text class="ts" x="62" y="420">公共能力</text>
+        <rect class="bx2" x="195" y="384" width="168" height="48" rx="8"/>
+        <text class="t" x="279" y="411" text-anchor="middle">模型网关</text>
+        <rect class="bx2" x="378" y="384" width="168" height="48" rx="8"/>
+        <text class="t" x="462" y="411" text-anchor="middle">MCP 工具</text>
+        <rect class="bx2" x="561" y="384" width="168" height="48" rx="8"/>
+        <text class="t" x="645" y="411" text-anchor="middle">文件 · 沙箱</text>
+      </g>
+      <g>
+        <rect class="bx" x="40" y="456" width="700" height="72" rx="10"/>
+        <rect x="40" y="456" width="4" height="72" fill="var(--line)" rx="2"/>
+        <text class="tb" x="62" y="484">存储层</text>
+        <text class="ts" x="62" y="504">状态与数据</text>
+        <rect class="bx2" x="195" y="468" width="168" height="48" rx="8"/>
+        <text class="t" x="279" y="495" text-anchor="middle">Postgres</text>
+        <rect class="bx2" x="378" y="468" width="168" height="48" rx="8"/>
+        <text class="t" x="462" y="495" text-anchor="middle">Redis</text>
+        <rect class="bx2" x="561" y="468" width="168" height="48" rx="8"/>
+        <text class="t" x="645" y="495" text-anchor="middle">对象存储</text>
+      </g>
+
+      <!-- control plane -->
+      <rect class="bxg" x="770" y="36" width="150" height="492" rx="12"/>
+      <text class="tg" x="845" y="62" text-anchor="middle">控制面</text>
+      <rect class="bx" x="784" y="76" width="122" height="96" rx="8"/>
+      <text class="t" x="845" y="112" text-anchor="middle">Registry</text>
+      <text class="ts" x="845" y="132" text-anchor="middle">资产 · Owner</text>
+      <rect class="bx" x="784" y="184" width="122" height="96" rx="8"/>
+      <text class="t" x="845" y="220" text-anchor="middle">发布灰度</text>
+      <text class="ts" x="845" y="240" text-anchor="middle">版本 · 放量</text>
+      <rect class="bx" x="784" y="292" width="122" height="96" rx="8"/>
+      <text class="t" x="845" y="328" text-anchor="middle">观测计量</text>
+      <text class="ts" x="845" y="348" text-anchor="middle">trace · 指标</text>
+      <rect class="bx" x="784" y="400" width="122" height="96" rx="8"/>
+      <text class="t" x="845" y="436" text-anchor="middle">成本配额</text>
+      <text class="ts" x="845" y="456" text-anchor="middle">token 预算</text>
+    </svg>
+    <p class="cap">图 1 · 数据面六层与控制面四件。蓝色为本次要建的 Agent Server 层，绿色为不参与实时流量但决定治理的部分。</p>
+  </div>
+
+  <h3>每层职责边界</h3>
+  <table>
+    <thead><tr><th>层</th><th>负责</th><th>明确不负责</th></tr></thead>
+    <tbody>
+      <tr><td>接入层</td><td>协议转换、SSE 透传、把外部身份转成内部身份</td><td>不做业务逻辑、不选 agent</td></tr>
+      <tr><td>安全层</td><td>认证、资源过滤、多租户隔离、限流</td><td>不做工具级授权（那是 Gateway 的事）</td></tr>
+      <tr><td>路由层</td><td>两级分发：域 → agent；意图识别兜底</td><td>不执行、不持有会话状态</td></tr>
+      <tr><td>执行层</td><td>Thread/Run 生命周期、队列、checkpoint、流式、HITL</td><td>不做 agent 决策、不压缩上下文、不执行工具</td></tr>
+      <tr><td>能力层</td><td>模型接入、工具（MCP）、文件、沙箱</td><td>不感知业务语义</td></tr>
+      <tr><td>存储层</td><td>状态持久化、事件广播、产物存储</td><td>不做业务对账</td></tr>
+    </tbody>
+  </table>
+
+  <h2>二、Agent Server 层内部结构</h2>
+  <p>Agent Server 面对的唯一输入是「一个带 <code>invoke/astream</code> 的对象」。它不知道 deepagents 的存在，也不知道图里有什么。这一层由<b>同步路径</b>（收请求、落状态）和<b>异步路径</b>（排队、执行、回推事件）两条链路构成。</p>
+
+  <div class="fig">
+    <svg viewBox="0 0 960 520" role="img" aria-label="Agent Server 内部结构与两条链路">
+      <!-- row 1 sync path -->
+      <rect class="bx" x="40" y="44" width="118" height="72" rx="10"/>
+      <text class="t" x="99" y="76" text-anchor="middle">客户端</text>
+      <text class="ts" x="99" y="96" text-anchor="middle">SSE / SDK</text>
+
+      <path class="ar" d="M162 80 L196 80"/>
+      <circle cx="179" cy="64" r="9" fill="var(--accent)"/>
+      <text x="179" y="68" text-anchor="middle" fill="#fff" font-size="10">1</text>
+
+      <rect class="bxa" x="200" y="44" width="158" height="72" rx="10"/>
+      <text class="t" x="279" y="72" text-anchor="middle">接入 / 鉴权</text>
+      <text class="ts" x="279" y="92" text-anchor="middle">auth handler · 资源过滤</text>
+
+      <path class="ar" d="M362 80 L396 80"/>
+      <circle cx="379" cy="64" r="9" fill="var(--accent)"/>
+      <text x="379" y="68" text-anchor="middle" fill="#fff" font-size="10">2</text>
+
+      <rect class="bxa" x="400" y="44" width="196" height="72" rx="10"/>
+      <text class="t" x="498" y="68" text-anchor="middle">领域服务</text>
+      <text class="ts" x="498" y="88" text-anchor="middle">ThreadService · RunService</text>
+      <text class="ts" x="498" y="104" text-anchor="middle">AssistantService</text>
+
+      <path class="ar" d="M600 80 L638 80"/>
+      <circle cx="619" cy="64" r="9" fill="var(--accent)"/>
+      <text x="619" y="68" text-anchor="middle" fill="#fff" font-size="10">3</text>
+
+      <rect class="bxa" x="642" y="44" width="140" height="72" rx="10"/>
+      <text class="t" x="712" y="72" text-anchor="middle">任务队列</text>
+      <text class="ts" x="712" y="92" text-anchor="middle">PG jobs 表</text>
+
+      <path class="ar" d="M786 80 L820 80"/>
+      <circle cx="803" cy="64" r="9" fill="var(--accent)"/>
+      <text x="803" y="68" text-anchor="middle" fill="#fff" font-size="10">4</text>
+
+      <rect class="bxa" x="824" y="44" width="96" height="72" rx="10"/>
+      <text class="t" x="872" y="76" text-anchor="middle">Worker</text>
+      <text class="ts" x="872" y="96" text-anchor="middle">池</text>
+
+      <!-- worker internals -->
+      <text class="tx" x="824" y="140">Worker 内部</text>
+      <rect class="bx" x="824" y="150" width="96" height="34" rx="6"/>
+      <text class="ts" x="872" y="171" text-anchor="middle">Loader</text>
+      <rect class="bx" x="824" y="192" width="96" height="34" rx="6"/>
+      <text class="ts" x="872" y="213" text-anchor="middle">Checkpointer</text>
+      <rect class="bx" x="824" y="234" width="96" height="34" rx="6"/>
+      <text class="ts" x="872" y="255" text-anchor="middle">graph.astream</text>
+      <path class="ln2" d="M872 116 L872 150"/>
+      <path class="ln2" d="M872 184 L872 192"/>
+      <path class="ln2" d="M872 226 L872 234"/>
+
+      <!-- event loop back -->
+      <rect class="bxa" x="642" y="300" width="140" height="64" rx="10"/>
+      <text class="t" x="712" y="326" text-anchor="middle">Redis pub/sub</text>
+      <text class="ts" x="712" y="346" text-anchor="middle">事件广播</text>
+
+      <path class="ar" d="M820 316 L786 316"/>
+      <circle cx="803" cy="300" r="9" fill="var(--accent)"/>
+      <text x="803" y="304" text-anchor="middle" fill="#fff" font-size="10">6</text>
+
+      <rect class="bxa" x="400" y="300" width="196" height="64" rx="10"/>
+      <text class="t" x="498" y="326" text-anchor="middle">SSE 转发器</text>
+      <text class="ts" x="498" y="346" text-anchor="middle">订阅 → 转客户端事件</text>
+
+      <path class="ar" d="M638 332 L600 332"/>
+      <path class="ar2" d="M396 332 L162 332 L162 116"/>
+
+      <text class="tx" x="824" y="286">⑤ 执行 / 每 superstep 落库</text>
+
+      <!-- storage -->
+      <rect class="bx" x="40" y="400" width="420" height="76" rx="10"/>
+      <text class="t" x="60" y="428">Postgres</text>
+      <text class="ts" x="60" y="448">threads · runs · assistants · checkpoints · store · jobs</text>
+
+      <rect class="bx" x="480" y="400" width="440" height="76" rx="10"/>
+      <text class="t" x="500" y="428">Redis</text>
+      <text class="ts" x="500" y="448">pub/sub（跨进程事件）· 可选：队列缓存 / 限流计数</text>
+
+      <path class="ln2" d="M498 116 L498 400"/>
+      <path class="ln2" d="M712 116 L712 400"/>
+      <path class="ln2" d="M872 268 L872 440 L920 440"/>
+    </svg>
+    <p class="cap">图 2 · 同步路径（1→2→3→4）收请求与落状态；异步路径（4→⑤→6）执行与回推事件。虚线为数据依赖。</p>
+  </div>
+
+  <div class="note">
+    <strong>为什么必须有 Redis</strong>：跑图的进程（Worker）和接客的进程（API）不是同一个。事件必须跨进程广播，客户端才能实时看到 token。这是 Agent Server 与「一个 FastAPI 进程同步返回」最本质的区别。
+  </div>
+
+  <h3>组件职责清单</h3>
+  <table>
+    <thead><tr><th>组件</th><th>职责</th><th>关键点</th></tr></thead>
+    <tbody>
+      <tr><td>接入 / 鉴权</td><td>解析 token → 身份 + 资源过滤条件；SSE 建连</td><td>默认必须显式开启鉴权</td></tr>
+      <tr><td>ThreadService</td><td>会话创建、查询、TTL、删除；线程级锁</td><td>同一 thread 只允许一个活跃 run</td></tr>
+      <tr><td>RunService</td><td>写 run 记录、入队、取消、查状态</td><td>先落库再入队，崩溃不丢</td></tr>
+      <tr><td>AssistantService</td><td><code>graph_id</code> + <code>config</code> 的版本组合</td><td>这是“配置版本化”，不是资产目录</td></tr>
+      <tr><td>任务队列</td><td>exactly-once 领取、并发上限、重试</td><td><code>FOR UPDATE SKIP LOCKED</code> 起步够用</td></tr>
+      <tr><td>Loader</td><td>按 <code>graph_id</code> 取出图对象</td><td>图工厂按配置构造，不要每请求编译</td></tr>
+      <tr><td>Checkpointer</td><td>每个 superstep 落快照</td><td><code>thread_id</code> 是 namespace</td></tr>
+      <tr><td>Executor</td><td>调 <code>graph.astream()</code>，处理 interrupt / resume</td><td>中断后必须能从断点续跑</td></tr>
+      <tr><td>SSE 转发器</td><td>订阅 Redis，转成客户端事件流</td><td>支持断线续读</td></tr>
+      <tr><td>Store</td><td>跨 thread 的 KV（记忆、偏好）</td><td>按 namespace 隔离，别塞进 thread</td></tr>
+    </tbody>
+  </table>
+
+  <h2>三、一次带人工审批的 run · 生命周期</h2>
+  <p>这是 Agent Server 层最需要写对的一条路径。图上 12 步里，第 7、8 步决定“崩了能不能续”，第 10、11 步决定“能不能停下来等人”。</p>
+
+  <div class="fig">
+    <svg viewBox="0 0 960 620" role="img" aria-label="一次带中断的 run 生命周期">
+      <line x1="86" y1="56" x2="86" y2="596" stroke="var(--line)" stroke-width="1.5"/>
+      <!-- steps -->
+      <g>
+        <circle cx="86" cy="72" r="11" fill="var(--accent)"/><text x="86" y="76" text-anchor="middle" fill="#fff" font-size="11">1</text>
+        <text class="ts" x="112" y="76">客户端</text>
+        <text class="t" x="200" y="76">POST /threads</text>
+        <rect class="bx" x="740" y="58" width="180" height="30" rx="6"/><text class="ts" x="830" y="77" text-anchor="middle">thread: idle</text>
+      </g>
+      <g>
+        <circle cx="86" cy="118" r="11" fill="var(--bg3)" stroke="var(--line)"/><text class="t" x="86" y="122" text-anchor="middle" font-size="11">2</text>
+        <text class="ts" x="112" y="122">API</text>
+        <text class="t" x="200" y="122">插入 thread 记录</text>
+        <text class="tx" x="740" y="122">—</text>
+      </g>
+      <g>
+        <circle cx="86" cy="164" r="11" fill="var(--accent)"/><text x="86" y="168" text-anchor="middle" fill="#fff" font-size="11">3</text>
+        <text class="ts" x="112" y="168">客户端</text>
+        <text class="t" x="200" y="168">POST /threads/{id}/runs/stream</text>
+        <rect class="bx" x="740" y="150" width="180" height="30" rx="6"/><text class="ts" x="830" y="169" text-anchor="middle">run: pending</text>
+      </g>
+      <g>
+        <circle cx="86" cy="210" r="11" fill="var(--accent)"/><text x="86" y="214" text-anchor="middle" fill="#fff" font-size="11">4</text>
+        <text class="ts" x="112" y="214">API</text>
+        <text class="t" x="200" y="214">写 run 记录 + 入队（同一事务）</text>
+        <rect class="bx" x="740" y="196" width="180" height="30" rx="6"/><text class="ts" x="830" y="215" text-anchor="middle">run: queued</text>
+      </g>
+      <g>
+        <circle cx="86" cy="256" r="11" fill="var(--bg3)" stroke="var(--line)"/><text class="t" x="86" y="260" text-anchor="middle" font-size="11">5</text>
+        <text class="ts" x="112" y="260">API</text>
+        <text class="t" x="200" y="260">建立 SSE，返回流句柄</text>
+        <text class="tx" x="740" y="260">—</text>
+      </g>
+      <g>
+        <circle cx="86" cy="302" r="11" fill="var(--accent2)"/><text x="86" y="306" text-anchor="middle" fill="#fff" font-size="11">6</text>
+        <text class="ts" x="112" y="306">Worker</text>
+        <text class="t" x="200" y="306">领任务（SKIP LOCKED），标记 running</text>
+        <rect class="bx" x="740" y="288" width="180" height="30" rx="6"/><text class="ts" x="830" y="307" text-anchor="middle">run: running</text>
+      </g>
+      <g>
+        <circle cx="86" cy="348" r="11" fill="var(--accent2)"/><text x="86" y="352" text-anchor="middle" fill="#fff" font-size="11">7</text>
+        <text class="ts" x="112" y="352">Worker</text>
+        <text class="t" x="200" y="352">按 thread_id 取最新 checkpoint，恢复 state</text>
+        <text class="tx" x="740" y="352">断点续跑的关键</text>
+      </g>
+      <g>
+        <circle cx="86" cy="394" r="11" fill="var(--accent2)"/><text x="86" y="398" text-anchor="middle" fill="#fff" font-size="11">8</text>
+        <text class="ts" x="112" y="398">Worker</text>
+        <text class="t" x="200" y="398">graph.astream()，每个 superstep 落库</text>
+        <text class="tx" x="740" y="398">事件发布到 Redis</text>
+      </g>
+      <g>
+        <circle cx="86" cy="440" r="11" fill="var(--accent)"/><text x="86" y="444" text-anchor="middle" fill="#fff" font-size="11">9</text>
+        <text class="ts" x="112" y="440">API</text>
+        <text class="t" x="200" y="440">订阅 Redis → 转 SSE 推给客户端</text>
+        <text class="tx" x="740" y="440">逐 token 流式</text>
+      </g>
+      <g>
+        <circle cx="86" cy="486" r="11" fill="var(--warn)"/><text x="86" y="490" text-anchor="middle" fill="#fff" font-size="11">10</text>
+        <text class="ts" x="112" y="486">Worker</text>
+        <text class="t" x="200" y="486">图抛 interrupt，推“等待输入”事件</text>
+        <rect x="740" y="472" width="180" height="30" rx="6" fill="var(--warn-soft)" stroke="var(--warn)"/>
+        <text x="830" y="491" text-anchor="middle" font-size="11.5" fill="var(--warn)">run: interrupted</text>
+      </g>
+      <g>
+        <circle cx="86" cy="532" r="11" fill="var(--accent)"/><text x="86" y="536" text-anchor="middle" fill="#fff" font-size="11">11</text>
+        <text class="ts" x="112" y="532">客户端</text>
+        <text class="t" x="200" y="532">POST 到同 thread，带 resume 值</text>
+        <rect class="bx" x="740" y="518" width="180" height="30" rx="6"/><text class="ts" x="830" y="537" text-anchor="middle">run: running</text>
+      </g>
+      <g>
+        <circle cx="86" cy="578" r="11" fill="var(--accent2)"/><text x="86" y="582" text-anchor="middle" fill="#fff" font-size="11">12</text>
+        <text class="ts" x="112" y="578">Worker</text>
+        <text class="t" x="200" y="578">从断点继续 → 结束，落最终 state</text>
+        <rect class="bx" x="740" y="564" width="180" height="30" rx="6"/><text class="ts" x="830" y="583" text-anchor="middle">run: success</text>
+      </g>
+    </svg>
+    <p class="cap">图 3 · 蓝色为 API 侧动作，绿色为 Worker 侧动作，橙色为中断点。第 4 步的「同一事务」是 exactly-once 的前提。</p>
+  </div>
+
+  <h3>最小接口清单</h3>
+  <table>
+    <thead><tr><th>方法</th><th>路径</th><th>用途</th></tr></thead>
+    <tbody>
+      <tr><td>POST</td><td><code>/threads</code></td><td>建会话，返回 <code>thread_id</code></td></tr>
+      <tr><td>GET</td><td><code>/threads/{id}</code></td><td>查状态与元数据</td></tr>
+      <tr><td>GET</td><td><code>/threads/{id}/state</code></td><td>查当前 state 与最新 checkpoint</td></tr>
+      <tr><td>POST</td><td><code>/threads/{id}/runs/stream</code></td><td>起 run，返回 SSE</td></tr>
+      <tr><td>POST</td><td><code>/threads/{id}/runs</code></td><td>起 run 或 resume（带 <code>command</code>）</td></tr>
+      <tr><td>POST</td><td><code>/runs/{id}/cancel</code></td><td>取消</td></tr>
+      <tr><td>GET</td><td><code>/assistants</code></td><td>列 graph_id + config 组合</td></tr>
+      <tr><td>GET / PUT</td><td><code>/store/{namespace}</code></td><td>跨会话 KV 读写</td></tr>
+    </tbody>
+  </table>
+
+  <h2>四、审批链路透传的落地方案</h2>
+  <p>审批要求「端到端透传」，这条直接锁死了运行时选型：必须在<b>图的原语层面</b>中断与恢复（<code>interrupt()</code> / <code>Command(resume=...)</code>），而不是在工具层做一个确认弹窗。所以走自建薄版，不走 Agno AgentOS 的适配器路线。</p>
+
+  <h3>四样东西要建，全部在 BFF 层</h3>
+  <table>
+    <thead><tr><th>要建</th><th>作用</th><th>关键字段 / 机制</th></tr></thead>
+    <tbody>
+      <tr><td><b>审批待办表</b></td><td>支撑跨小时、跨天的等待。人不在你的前端里，审批走 OA</td><td><code>run_id</code> · <code>thread_id</code> · <code>interrupt_id</code> · payload · 状态 · 过期时间 · 业务单号</td></tr>
+      <tr><td><b>外部回调入口</b></td><td>OA 审批完成后回调你的 webhook → 查待办 → 发 resume</td><td>带签名校验，防伪造回调</td></tr>
+      <tr><td><b>业务键幂等</b></td><td>一张审批单只能 resume 一次，防重复执行</td><td>业务单号唯一索引；resume 前校验 run 状态必须是 <code>interrupted</code></td></tr>
+      <tr><td><b>超时与撤回</b></td><td>审批超时自动取消或转人工，不能永久占住线程</td><td>定时扫描待办表；超时后 <code>cancel</code> 并释放 thread 锁</td></tr>
+    </tbody>
+  </table>
+
+  <h3>三个必须提前处理的细节</h3>
+  <ul>
+    <li><b>interrupt 的值会写进 checkpoint</b>，只能是可序列化数据。不要把 ORM 对象、文件句柄、数据库连接塞进去——写入时会炸，或者更糟：写进去但恢复时反序列化失败。</li>
+    <li><b>子 agent 的 <code>interrupt_on</code> 是否冒泡成父图的 interrupt，未经实测。</b>deepagents 的子 agent 是同一张图的子图，理论上中断会落到父图的同一 thread 上；但这属于实现细节，没有文档承诺，上线前必须跑一遍验证。</li>
+    <li><b>一个 run 可能同时有多个待审批项</b>（并行节点各自要审批）。待办表不能假设“一次只有一个”，<code>interrupt_id</code> 才是主键，不是 <code>run_id</code>。</li>
+  </ul>
+
+  <div class="note">
+    <strong>为什么这条排除了 AgentOS 混血</strong>：它的 HITL 是工具级（<code>requires_confirmation=True</code> + <code>continue_run</code>），而 deepagents 用的是图级 <code>interrupt</code>。适配器是否翻译这两者，官方没有任何说明。审批一旦丢了，是合规问题不是体验问题——这种风险不值得用两周工期去换。
+  </div>
+
+  <h2>五、Registry 载体决策</h2>
+  <p>结论：<b>Git 仓库是唯一写入口，Postgres 是只读投影</b>，中间加 CI 闸门。选它不是为了省事，是因为「高级」在 Registry 这件事上就等于三样东西——<b>版本可追溯、变更要评审、规则能强制</b>——而这三样 Git 天生就有，数据库表要自己补。</p>
+
+  <div class="fig">
+    <svg viewBox="0 0 960 350" role="img" aria-label="Registry 的写入与读取路径">
+      <rect class="bx" x="270" y="26" width="420" height="50" rx="10"/>
+      <text class="tb" x="480" y="51" text-anchor="middle">Git 仓库 · agents/&lt;id&gt;.yaml</text>
+
+      <path class="ar" d="M480 76 L480 96"/>
+
+      <rect class="bxa" x="270" y="96" width="420" height="76" rx="10"/>
+      <text class="tb" x="480" y="119" text-anchor="middle">CI 校验闸门</text>
+      <text class="ts" x="480" y="141" text-anchor="middle">schema · Owner 可解析 · 风险与评测匹配</text>
+      <text class="ts" x="480" y="159" text-anchor="middle">graph_id 存在性 · CODEOWNERS 审批</text>
+
+      <text class="ts" x="710" y="112">不通过就合不进去</text>
+      <text class="ts" x="710" y="134">规则可执行，不靠自觉</text>
+      <text class="ts" x="710" y="156">diff / blame 天然有</text>
+
+      <path class="ar" d="M480 172 L480 192"/>
+
+      <rect class="bx" x="270" y="192" width="420" height="50" rx="10"/>
+      <text class="tb" x="480" y="217" text-anchor="middle">Postgres 投影表（只读）</text>
+
+      <path class="ar" d="M480 242 L480 264"/>
+
+      <rect class="bx2" x="180" y="264" width="600" height="60" rx="10"/>
+      <text class="ts" x="480" y="294" text-anchor="middle">消费者：路由层 · 网关 · 审计与看板 · 成本归因</text>
+    </svg>
+    <p class="cap">图 6 · 写路径走 PR（有评审、有版本、有校验），读路径走 Postgres（快、可查、可 join）。</p>
+  </div>
+
+  <h3>一个 agent 一个文件</h3>
+  <pre style="background:var(--bg3);padding:14px 16px;border-radius:8px;overflow-x:auto;font-size:12.5px;line-height:1.6"><code>registry/
+├── agents/
+│   ├── contract-reviewer.yaml
+│   ├── research-analyst.yaml
+│   └── ticket-triage.yaml
+├── schema/agent.schema.json
+├── CODEOWNERS
+└── .github/workflows/validate.yml</code></pre>
+
+  <pre style="background:var(--bg3);padding:14px 16px;border-radius:8px;overflow-x:auto;font-size:12.5px;line-height:1.6"><code>agent_id: contract-reviewer
+domain: legal
+business_owner: 法务部/张伟
+tech_owner: 平台组/李强
+risk_level: high                 # low | medium | high
+approval_required: true
+data_scope: [contract_kb, clause_index]
+model: qwen2.5-72b-instruct
+graph_id: contract_graph
+config_ref: configs/contract-reviewer/v3.yaml
+slo: { p95_latency_s: 90, success_rate: 0.98 }
+eval_status: { result: passed, at: 2026-12-01 }
+status: production               # draft | staging | production | deprecated
+routing:
+  keywords: [合同, 条款, 审查, 违约]
+  candidates: [contract-reviewer, clause-search]</code></pre>
+
+  <h3>六条 CI 闸门（「高级」的真正来源）</h3>
+  <table>
+    <thead><tr><th>规则</th><th>作用</th></tr></thead>
+    <tbody>
+      <tr><td>JSON Schema 校验</td><td>字段缺失、类型错，合不进去</td></tr>
+      <tr><td><code>business_owner</code> / <code>tech_owner</code> 必须能在组织架构里解析到人</td><td>堵住“写个名字但不存在的空壳”</td></tr>
+      <tr><td><code>risk_level: high</code> → <code>eval_status</code> 必须存在且未过期</td><td>高风险 agent 没有评测不许上线</td></tr>
+      <tr><td><code>status: production</code> → 必须有 owner，且 <code>approval_required</code> 已声明</td><td>“没有 Owner 不许进生产”的可执行版本</td></tr>
+      <tr><td><code>graph_id</code> 必须在 <code>langgraph.json</code> 里存在</td><td><b>防 Registry 与部署漂移</b>（合入时校验）</td></tr>
+      <tr><td>CODEOWNERS 要求对应 owner approve</td><td>变更必须经本人同意</td></tr>
+    </tbody>
+  </table>
+
+  <div class="tip">
+    <strong>这六条的价值在于：规则是代码，不是制度。</strong>靠人自觉的规范会在半年后失效，CI 里拦的规则会一直生效。
+  </div>
+
+  <h3>不混合 assistants 后，如何防漂移</h3>
+  <p>治理字段不写进 assistant 的 <code>metadata</code>，那就要处理“Registry 说存在、部署里没有”的问题。用<b>双向对账</b>，三个时点各查一次：</p>
+  <table>
+    <thead><tr><th>时点</th><th>检查</th><th>不通过的动作</th></tr></thead>
+    <tbody>
+      <tr><td>合入时</td><td>Registry 的 <code>graph_id</code> 在 <code>langgraph.json</code> 里存在</td><td>CI 拒绝合并</td></tr>
+      <tr><td>部署时</td><td>部署里的每个 <code>graph_id</code> 在 Registry 有记录</td><td><b>该 agent 不对外暴露</b> + 告警</td></tr>
+      <tr><td>每日巡检</td><td>Registry ↔ 各部署实际 graph 列表做 diff</td><td>告警（不自动修复）</td></tr>
+    </tbody>
+  </table>
+
+  <h3>升级路径与成本对比</h3>
+  <table>
+    <thead><tr><th>规模 / 需求</th><th>做法</th></tr></thead>
+    <tbody>
+      <tr><td>10 个以内</td><td>单文件 + 一个 CI job</td></tr>
+      <tr><td>10–40 个</td><td>每 agent 一个文件 + CODEOWNERS 按域分组 + 投影表</td></tr>
+      <tr><td>40+ 个或需要管理界面</td><td>加只读 API 层 + 简单表单页，<b>写入口仍然是 Git（PR）</b></td></tr>
+      <tr><td>多环境</td><td>目录分层或 overlay（<code>agents/base/</code> + <code>agents/prod/</code>）</td></tr>
+      <tr><td>要展示能力依赖</td><td>加一张关系表，不要上图数据库</td></tr>
+    </tbody>
+  </table>
+
+  <table>
+    <thead><tr><th></th><th>Git + CI + 投影表</th><th>自建 Registry 服务</th></tr></thead>
+    <tbody>
+      <tr><td>工程量</td><td>1 仓库 + 1 CI job + 1 同步脚本，约 2–3 天</td><td>2–4 周</td></tr>
+      <tr><td>版本追溯</td><td>commit / diff / blame 自带</td><td>要自己设计版本表</td></tr>
+      <tr><td>审批流</td><td>就是 PR review</td><td>要自己做审批状态机</td></tr>
+      <tr><td>规则强制</td><td>CI 拦截</td><td>要写校验服务</td></tr>
+      <tr><td>回滚</td><td><code>git revert</code></td><td>要自己做回滚</td></tr>
+    </tbody>
+  </table>
+
+  <div class="note">
+    <strong>唯一的反模式</strong>：让管理界面直接写数据库。那样绕过了 CI，等于把“没版本、没评审”的老问题保留了下来，还多添一套要维护的界面。写入口永远是 PR。
+  </div>
+
+  <h2>六、数据模型</h2>
+
+  <div class="fig">
+    <svg viewBox="0 0 960 300" role="img" aria-label="Thread Run Checkpoint 数据模型">
+      <rect class="bxa" x="40" y="60" width="180" height="86" rx="10"/>
+      <text class="tb" x="130" y="88" text-anchor="middle">Assistant</text>
+      <text class="ts" x="130" y="110" text-anchor="middle">graph_id + config</text>
+      <text class="ts" x="130" y="128" text-anchor="middle">可多份 = 配置版本</text>
+
+      <path class="ar" d="M222 103 L266 103"/>
+      <text class="tx" x="244" y="94" text-anchor="middle">1:N</text>
+
+      <rect class="bx" x="268" y="60" width="170" height="86" rx="10"/>
+      <text class="tb" x="353" y="88" text-anchor="middle">Thread</text>
+      <text class="ts" x="353" y="110" text-anchor="middle">status · metadata · TTL</text>
+      <text class="ts" x="353" y="128" text-anchor="middle">user_id · tenant</text>
+
+      <path class="ar" d="M440 103 L484 103"/>
+      <text class="tx" x="462" y="94" text-anchor="middle">1:N</text>
+
+      <rect class="bx" x="486" y="60" width="170" height="86" rx="10"/>
+      <text class="tb" x="571" y="88" text-anchor="middle">Run</text>
+      <text class="ts" x="571" y="110" text-anchor="middle">status · input · output</text>
+      <text class="ts" x="571" y="128" text-anchor="middle">同一时刻仅一个活跃</text>
+
+      <path class="ar" d="M658 103 L702 103"/>
+      <text class="tx" x="680" y="94" text-anchor="middle">1:N</text>
+
+      <rect class="bx" x="704" y="60" width="216" height="86" rx="10"/>
+      <text class="tb" x="812" y="88" text-anchor="middle">Checkpoint</text>
+      <text class="ts" x="812" y="110" text-anchor="middle">每个 superstep 一条</text>
+      <text class="ts" x="812" y="128" text-anchor="middle">含 node_id · next_node</text>
+
+      <rect class="bxg" x="268" y="190" width="170" height="76" rx="10"/>
+      <text class="tb" x="353" y="216" text-anchor="middle">Store</text>
+      <text class="ts" x="353" y="238" text-anchor="middle">跨 Thread KV</text>
+      <text class="ts" x="353" y="256" text-anchor="middle">namespace 隔离</text>
+
+      <path class="ln2" d="M353 146 L353 190"/>
+      <text class="tx" x="386" y="172">不继承，独立命名空间</text>
+
+      <text class="ts" x="40" y="216">记忆作用域三级：</text>
+      <text class="tx" x="40" y="238">会话级 → Thread</text>
+      <text class="tx" x="40" y="256">个人级 → Store(user_id)</text>
+      <text class="tx" x="40" y="274">共享级 → Store(business)</text>
+    </svg>
+    <p class="cap">图 4 · 三层容器关系。Store 与 Thread 平行，不继承——这是「聊天记录没串、用户画像串了」的根因。</p>
+  </div>
+
+  <div class="note">
+    <strong>两个容易做错的地方</strong>：① 把业务单号当 <code>thread_id</code> 无限复用，导致 checkpoint 无限增长；② 把个人长期记忆塞进 Thread，导致换会话就丢。业务实体级的东西放 Store 或外部系统，不放 Thread。
+  </div>
+
+  <h2>七、演进路径</h2>
+
+  <div class="fig">
+    <svg viewBox="0 0 960 250" role="img" aria-label="三阶段演进路径">
+      <rect class="bxa" x="40" y="40" width="270" height="170" rx="12"/>
+      <text class="ta" x="60" y="68">阶段一 · 跑通闭环</text>
+      <text class="ts" x="60" y="94">接入 + 执行 + 存储</text>
+      <text class="ts" x="60" y="118">· 3 个 deepagents 图</text>
+      <text class="ts" x="60" y="138">· FastAPI + PG + 同步执行</text>
+      <text class="ts" x="60" y="158">· SSE + interrupt 透传</text>
+      <text class="tx" x="60" y="186">验收：真实任务端到端跑通</text>
+
+      <path class="ar" d="M316 125 L346 125"/>
+
+      <rect class="bx" x="350" y="40" width="270" height="170" rx="12"/>
+      <text class="t" x="370" y="68" font-weight="600">阶段二 · 可治理</text>
+      <text class="ts" x="370" y="94">Registry + 路由 + 队列</text>
+      <text class="ts" x="370" y="118">· Git 仓库 + CI 闸门（Owner/风险）</text>
+      <text class="ts" x="370" y="138">· 两级路由，候选 ≤ 8</text>
+      <text class="ts" x="370" y="158">· 队列 + worker 池</text>
+      <text class="tx" x="370" y="186">验收：新增 agent = 填表，不改代码</text>
+
+      <path class="ar" d="M626 125 L656 125"/>
+
+      <rect class="bx" x="660" y="40" width="260" height="170" rx="12"/>
+      <text class="t" x="680" y="68" font-weight="600">阶段三 · 多域规模化</text>
+      <text class="ts" x="680" y="94">按域分池 + 控制面</text>
+      <text class="ts" x="680" y="118">· 按域独立部署与扩缩容</text>
+      <text class="ts" x="680" y="138">· 灰度 / 观测 / 成本配额</text>
+      <text class="ts" x="680" y="158">· 沙箱 · 模型网关</text>
+      <text class="tx" x="680" y="186">验收：单域故障不波及其他域</text>
+    </svg>
+    <p class="cap">图 5 · 三阶段。阶段二的验收标准是这套架构能否成立的分水岭：加 agent 是否只是填表。</p>
+  </div>
+
+  <div class="tip">
+    <strong>顺序不能反</strong>：阶段三的控制面（灰度、观测、配额）看起来最“企业级”，但它的设计依赖阶段二的 Registry 与路由形态。先把控制面建漂亮，后面发现路由设计错了，整层要重做。
+  </div>
+
+  <h2>八、实现选型：自建还是拿现成</h2>
+  <table>
+    <thead><tr><th>模块</th><th>建议</th><th>理由</th></tr></thead>
+    <tbody>
+      <tr><td>图执行 + checkpoint</td><td><b>用现成</b>：<code>langgraph</code> + <code>langgraph-checkpoint-postgres</code>（MIT）</td><td>这块最成熟，自研纯亏</td></tr>
+      <tr><td>Thread / Run / 队列 / SSE / 鉴权</td><td><b>自建薄版</b>（2–3 周）</td><td>审批必须端到端透传，AgentOS 适配器不透传 interrupt（见第四章）</td></tr>
+      <tr><td>Registry + 两级路由</td><td><b>必须自建</b></td><td>开源侧无成熟实现，且高度贴合业务</td></tr>
+      <tr><td>观测 / 评测</td><td><b>用现成</b>：Opik 或 Langfuse 自托管</td><td>内网可用，license 干净</td></tr>
+      <tr><td>沙箱</td><td>先不做；需要时用 <code>kubernetes-sigs/agent-sandbox</code> 或 E2B</td><td>只跑文档类任务时不需要</td></tr>
+      <tr><td>模型接入</td><td><b>必建一层薄网关</b></td><td>配额、审计、切模型都在这里</td></tr>
+      <tr><td>MCP / A2A 端点</td><td>延后，<code>fastmcp</code> 几十行可补</td><td>只在跨组织时才有价值</td></tr>
+    </tbody>
+  </table>
+
+  <h3>内网必须替换的六项</h3>
+  <table>
+    <thead><tr><th>项</th><th>公网默认</th><th>内网替代</th></tr></thead>
+    <tbody>
+      <tr><td>模型</td><td>OpenAI / Anthropic API</td><td>vLLM / Ollama 托管本地模型，OpenAI 兼容接口</td></tr>
+      <tr><td>Python 依赖</td><td>公网 PyPI</td><td>私有 PyPI（<code>pip download</code> + <code>--no-index</code>），锁死版本</td></tr>
+      <tr><td>镜像</td><td>Docker Hub / ghcr</td><td>私有 harbor（<code>docker save/load</code>）</td></tr>
+      <tr><td>观测</td><td>LangSmith</td><td>Opik 或 Langfuse 自托管</td></tr>
+      <tr><td>许可校验</td><td>联网</td><td>若用商业运行时，需 air-gapped 或白名单</td></tr>
+      <tr><td>运行时环境</td><td>—</td><td><code>HF_HUB_OFFLINE=1</code>、<code>TRANSFORMERS_OFFLINE=1</code>、<code>LANGSMITH_TRACING=false</code></td></tr>
+    </tbody>
+  </table>
+
+  <h2>九、这层不做什么（边界纪律）</h2>
+  <table>
+    <thead><tr><th>不做</th><th>因为</th></tr></thead>
+    <tbody>
+      <tr><td>不做 agent 决策</td><td>那是图里模型的事</td></tr>
+      <tr><td>不压缩 / 裁剪上下文</td><td>那是 harness 中间件（如 deepagents Summarization）的事</td></tr>
+      <tr><td>不执行工具</td><td>工具在 worker 进程、图的节点里跑</td></tr>
+      <tr><td>不管模型额度</td><td>那是模型网关的事</td></tr>
+      <tr><td>不管几十个 agent 选哪个</td><td>那是路由层的事</td></tr>
+      <tr><td>不管 Owner / 风险 / SLO</td><td>那是 Registry 的事</td></tr>
+    </tbody>
+  </table>
+
+  <h2>十、L2 / L3 缺口补齐路线</h2>
+  <p>前面九章解决的是「骨架」。要真正落地到企业级平台，还需要按能力层级补齐。先明确分层，避免把 L3 的事提前做。</p>
+
+  <table>
+    <thead><tr><th>层级</th><th>意味着</th><th>现状</th></tr></thead>
+    <tbody>
+      <tr><td><b>L1 能跑</b></td><td>一条业务闭环端到端跑通，有人用</td><td>✅ 阶段一即可达到</td></tr>
+      <tr><td><b>L2 能管</b></td><td>几十个 agent、有 Owner、有审批、改动能回归、能追责</td><td>⚠️ 差三块硬缺口</td></tr>
+      <tr><td><b>L3 能运营</b></td><td>多租户、成本可归因、SLA、可对外开放</td><td>❌ 未开始，且不该现在做</td></tr>
+    </tbody>
+  </table>
+
+  <div class="fig">
+    <svg viewBox="0 0 960 300" role="img" aria-label="L2 与 L3 的补齐顺序">
+      <rect class="bxa" x="40" y="56" width="150" height="64" rx="10"/>
+      <text class="tb" x="115" y="82" text-anchor="middle">Registry</text>
+      <text class="ts" x="115" y="102" text-anchor="middle">agent_id 贯穿键</text>
+
+      <path class="ar" d="M192 88 L216 88"/>
+      <rect class="bxa" x="218" y="56" width="150" height="64" rx="10"/>
+      <text class="tb" x="293" y="82" text-anchor="middle">评测门禁</text>
+      <text class="ts" x="293" y="102" text-anchor="middle">基线比较</text>
+
+      <path class="ar" d="M370 88 L394 88"/>
+      <rect class="bxa" x="396" y="56" width="150" height="64" rx="10"/>
+      <text class="tb" x="471" y="82" text-anchor="middle">成本归因</text>
+      <text class="ts" x="471" y="102" text-anchor="middle">token 明细</text>
+
+      <path class="ar" d="M548 88 L572 88"/>
+      <rect class="bxa" x="574" y="56" width="150" height="64" rx="10"/>
+      <text class="tb" x="649" y="82" text-anchor="middle">工具面治理</text>
+      <text class="ts" x="649" y="102" text-anchor="middle">egress 网关</text>
+      <text class="tx" x="649" y="136" text-anchor="middle">可与评测 / 成本并行</text>
+
+      <path class="ar" d="M726 88 L750 88"/>
+      <rect class="bxa" x="752" y="56" width="150" height="64" rx="10"/>
+      <text class="tb" x="827" y="82" text-anchor="middle">流程与值班</text>
+      <text class="ts" x="827" y="102" text-anchor="middle">分级审批 · 告警</text>
+
+      <line x1="40" y1="164" x2="902" y2="164" stroke="var(--line)" stroke-width="1" stroke-dasharray="6 6"/>
+      <text class="tx" x="471" y="182" text-anchor="middle">L2 完成 · 暂停</text>
+
+      <rect class="bx" x="40" y="200" width="240" height="64" rx="10"/>
+      <text class="tb" x="160" y="226" text-anchor="middle">多租户隔离</text>
+      <text class="ts" x="160" y="246" text-anchor="middle">行级 tenant_id + RLS</text>
+
+      <path class="ar" d="M282 232 L306 232"/>
+      <rect class="bx" x="308" y="200" width="240" height="64" rx="10"/>
+      <text class="tb" x="428" y="226" text-anchor="middle">基线压测</text>
+      <text class="ts" x="428" y="246" text-anchor="middle">先测再承诺 SLA</text>
+
+      <path class="ar" d="M550 232 L574 232"/>
+      <rect class="bx" x="576" y="200" width="240" height="64" rx="10"/>
+      <text class="tb" x="696" y="226" text-anchor="middle">对外协议</text>
+      <text class="ts" x="696" y="246" text-anchor="middle">A2A · 配额计费</text>
+    </svg>
+    <p class="cap">图 7 · L2 内部有依赖：Registry 必须先落（2、3 都靠 <code>agent_id</code>）。L3 三道门有严格顺序，且要在 L2 完成之后。</p>
+  </div>
+
+  <h3>L2 · 硬缺口一：评测门禁</h3>
+  <p>没有它，改一次 prompt 或换一次模型，你不知道 40 个 agent 里哪个变差了——每次变更都是赌博。</p>
+  <table>
+    <thead><tr><th>设计要点</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td>回归集每 agent 10–20 条</td><td>200 条没人维护等于零。先覆盖主路径 + 三个已知失败场景；这个规模只够拦截大回归，判不了 5% 的小改进</td></tr>
+      <tr><td>三类断言混用</td><td>硬断言（字段齐、必含引用）· 语义断言（LLM-as-judge 按 rubric 打分）· 工具断言（该调的调了没有）</td></tr>
+      <tr><td>逐题配对，不比总通过率</td><td>同一 case 从 pass→fail 即阻断；≥6 条同向翻转判系统性退化。聚合比例的阈值在小样本下没有分辨力——n=15 时最小可检测效应约 36 个百分点</td></tr>
+      <tr><td>只跑受影响的 agent</td><td>改哪个跑哪个，全量跑成本扛不住</td></tr>
+      <tr><td>结果写回 Registry</td><td>CI 把 <code>eval_status</code> 写进这次 commit，<code>status: production</code> 的闸门才成立</td></tr>
+    </tbody>
+  </table>
+  <p>选型已定：<b>Langfuse</b>（观测与标注）+ <b>OpenJudge</b>（轨迹评分）+ 自建 Postgres 主数据表。三者的职责边界、接入方式与门禁细则统一收在<b>第十一章</b>。工程量约 2–3 周，其中大半花在写 case 上——工具只占三成。</p>
+
+  <div class="note">
+    <strong>一个现在就要改的点</strong>：Registry 里的 <code>eval_status</code> 目前是人填的，这跟「把 owner 塞进 metadata」是同一类问题——看起来有、其实不可信。必须改成<b>由评测流水线写入</b>，否则第十章的闸门形同虚设。
+  </div>
+
+  <h3>L2 · 硬缺口二：工具面治理</h3>
+  <p>原则只有一条：<b>凭据不进 agent 进程</b>。</p>
+  <pre style="background:var(--bg3);padding:14px 16px;border-radius:8px;overflow-x:auto;font-size:12.5px;line-height:1.6"><code>agent ──短时 token──▶ egress 网关 ──真实凭据──▶ 外部 API / MCP</code></pre>
+  <table>
+    <thead><tr><th>要做</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td>egress 网关</td><td>所有外部调用必经；网关持有 vendor key，agent 只拿 5 分钟有效的下游 token</td></tr>
+      <tr><td>按 agent 授权</td><td>能不能调某个工具，读 Registry 的 <code>tools[]</code></td></tr>
+      <tr><td>结构化审计</td><td>每次调用记录：谁、哪个 agent、哪个工具、成败、耗时</td></tr>
+    </tbody>
+  </table>
+  <p><b>最小可行</b>：几百行的 egress proxy（白名单 + 凭据替换 + 审计日志）。要完整版再换 <code>agentgateway</code> 或 <code>mcp-context-forge</code>。工程量 1–2 周。<b>验收：代码里 grep 不到任何 api_key。</b></p>
+
+  <h3>L2 · 硬缺口三：成本归因</h3>
+  <table>
+    <thead><tr><th>层</th><th>内容</th></tr></thead>
+    <tbody>
+      <tr><td>明细</td><td>模型网关记每次调用：<code>agent_id</code> · model · prompt/completion tokens · <code>run_id</code> · <code>user_id</code> · 时间</td></tr>
+      <tr><td>聚合</td><td>按 <code>agent_id</code> / <code>domain</code> / <code>business_owner</code> 日汇总</td></tr>
+      <tr><td>配额</td><td>Registry 加 <code>budget: { monthly_tokens: N }</code>，网关超限告警或拒绝</td></tr>
+    </tbody>
+  </table>
+  <p>关键点：<b>子 agent 的调用怎么归到父 agent？</b>用 <code>run_id</code>——deepagents 的子 agent 跑在同一 run 里，按 run 聚合就自然归到了入口 agent。工程量 1–2 周。</p>
+
+  <h3>L2 · 两块软的</h3>
+  <table>
+    <thead><tr><th>缺口</th><th>怎么补</th></tr></thead>
+    <tbody>
+      <tr><td><b>上线流程</b></td><td>按 <code>risk_level</code> 分级：low = tech_owner 批；medium = 加域负责人；high = 加安全合规。全部走 Registry 的 PR，CODEOWNERS 天然实现</td></tr>
+      <tr><td><b>值班</b></td><td>告警四项：错误率、p95 延迟、token 突增、审批积压。关键是 <b>trace → agent_id → owner</b> 这条链要通——这正是 Registry 的价值</td></tr>
+    </tbody>
+  </table>
+
+  <h3>L3 · 三块，别提前做</h3>
+  <table>
+    <thead><tr><th>缺口</th><th>怎么做</th><th>什么时候才做</th></tr></thead>
+    <tbody>
+      <tr><td>多租户隔离</td><td>内部用行级 <code>tenant_id</code> + Postgres RLS；对外才上库级隔离</td><td>真有外部租户时</td></tr>
+      <tr><td>SLA 与容量</td><td><b>先测基线</b>（并发 run vs p95 延迟），再定承诺</td><td>有明确的服务对象时</td></tr>
+      <tr><td>对外开放</td><td>A2A + agent card + OAuth 委派链 + 配额计费</td><td>要给别的组织调用时</td></tr>
+    </tbody>
+  </table>
+
+  <div class="note">
+    <strong>L3 最大的坑</strong>：在没有基线的情况下承诺 SLA。多 agent 场景延迟方差极大（一个请求 200ms，另一个 20 分钟），没测过就写 SLA 是给自己挖坑。压测基线永远是第一步。
+  </div>
+
+  <div class="tip">
+    <strong>结论</strong>：L2 的本质是把「能跑」变成「能管」，核心是三个挂在 <code>agent_id</code> 上的数据流——<b>评测分、调用审计、token 明细</b>。L3 的本质是把「能管」变成「能卖」，没到那一步就不要做。三个数据流打通了，这套设计才配叫平台。
+  </div>
+
+  <h2>十一、测评面：观测与评估</h2>
+
+  <p>前九章解决「跑起来」，第十章解决「管起来」。这一章只回答一个问题：<b>改一次 prompt、换一次模型、动一个工具之后，你怎么知道它是变好了还是变差了。</b>没有这一层，四十个 agent 的每次变更都是赌博。</p>
+
+  <div class="tip">
+    <strong>定位：一条横向旁路，不是第十层架构。</strong>它从执行面旁边取数，不参与执行路径的判定，也不改任何 API 契约。把这一整层删掉，业务 run 的行为一条都不会变——这是它能后置、能分期、能失败的前提。
+  </div>
+
+  <h3>11.1 三个「不进」</h3>
+  <table>
+    <thead><tr><th>边界</th><th>含义</th><th>违反后的后果</th></tr></thead>
+    <tbody>
+      <tr><td>不进执行路径</td><td>采集是旁路，任何异常必须吞掉，不允许影响 run</td><td>观测挂了连带业务挂，比没有观测更糟</td></tr>
+      <tr><td>不进数据面契约</td><td>不改 API、不改图代码、不改 checkpoint 语义</td><td>接入成本从「30 行」涨到「重跑全部回归」，反而拖死主线</td></tr>
+      <tr><td>不进 L2 主依赖链</td><td>Registry 先落，测评面随后；它故障时门禁降级为告警，不阻塞发布</td><td>把可选能力写成硬依赖，阶段二会被这一块拖住</td></tr>
+    </tbody>
+  </table>
+
+  <h3>11.2 整体形态：一条采集旁路 + 两条回路</h3>
+
+  <div class="fig">
+    <svg viewBox="0 0 960 444" role="img" aria-label="测评面整体结构">
+      <rect class="bx" x="88" y="48" width="240" height="64" rx="10"/>
+      <text class="tb" x="208" y="76" text-anchor="middle">执行路径</text>
+      <text class="ts" x="208" y="96" text-anchor="middle">LLM · 工具 · 节点事件</text>
+
+      <rect class="bx" x="360" y="48" width="240" height="64" rx="10"/>
+      <text class="tb" x="480" y="76" text-anchor="middle">工具与 MCP</text>
+      <text class="ts" x="480" y="96" text-anchor="middle">结构化审计字段</text>
+
+      <rect class="bx" x="632" y="48" width="240" height="64" rx="10"/>
+      <text class="tb" x="752" y="76" text-anchor="middle">审批与 checkpoint</text>
+      <text class="ts" x="752" y="96" text-anchor="middle">驳回理由 · messages</text>
+
+      <path class="ar" d="M208 114 L208 148"/>
+      <path class="ar" d="M480 114 L480 148"/>
+      <path class="ar" d="M752 114 L752 148"/>
+
+      <rect class="bxa" x="88" y="152" width="784" height="64" rx="10"/>
+      <text class="tb" x="480" y="180" text-anchor="middle">Sink 多播 → spans 表（自建 Postgres，主数据）</text>
+      <text class="ts" x="480" y="200" text-anchor="middle">异步批量 upsert · 按 span_id 幂等 · 正文只存 checkpoint 引用</text>
+
+      <path class="ar" d="M208 218 L208 252"/>
+      <path class="ar" d="M480 218 L480 252"/>
+      <path class="ar" d="M752 218 L752 252"/>
+
+      <rect class="bxg" x="88" y="256" width="240" height="64" rx="10"/>
+      <text class="tb" x="208" y="284" text-anchor="middle">Langfuse</text>
+      <text class="ts" x="208" y="304" text-anchor="middle">轨迹树 · 会话 · 标注队列</text>
+
+      <rect class="bxg" x="360" y="256" width="240" height="64" rx="10"/>
+      <text class="tb" x="480" y="284" text-anchor="middle">OpenJudge</text>
+      <text class="ts" x="480" y="304" text-anchor="middle">grader 评分 · score + reason</text>
+
+      <rect class="bxg" x="632" y="256" width="240" height="64" rx="10"/>
+      <text class="tb" x="752" y="284" text-anchor="middle">SQL 视图</text>
+      <text class="ts" x="752" y="304" text-anchor="middle">质量代理指标</text>
+
+      <path class="ar" d="M480 322 L480 356"/>
+
+      <rect class="bxa" x="280" y="360" width="400" height="64" rx="10"/>
+      <text class="tb" x="480" y="388" text-anchor="middle">三档门禁 → 回写 Registry.eval_status</text>
+      <text class="ts" x="480" y="408" text-anchor="middle">硬断言零容忍 · 回归集逐题阻断 · 能力集只告警</text>
+    </svg>
+    <p class="cap">图 8 · 蓝色为本次要建的主数据与门禁，绿色为旁路消费端。三条源流汇入同一张 <code>spans</code> 表，再分给两个消费者承担「看」与「量」。<b>只有 OpenJudge 的结论进门禁</b>，Langfuse 与 SQL 指标是告警源，不阻断发布。</p>
+  </div>
+
+  <table>
+    <thead><tr><th>数据流</th><th>内容</th><th>主键</th><th>消费者</th></tr></thead>
+    <tbody>
+      <tr><td><b>度量流</b></td><td>span：耗时、token、工具名、参数指纹、状态</td><td><code>trace_id</code> = <code>run_id</code></td><td><code>spans</code> 表 → Langfuse / SQL 指标</td></tr>
+      <tr><td><b>结构流</b></td><td>checkpoint：superstep 快照、messages、子图 namespace</td><td><code>(thread_id, checkpoint_ns, checkpoint_id)</code></td><td>轨迹语义评分、断点续跑</td></tr>
+      <tr><td><b>评分流</b></td><td>score + reason + 命中的 grader / span</td><td><code>(eval_run_id, item_id, grader)</code></td><td>门禁、Registry</td></tr>
+      <tr><td><b>标注流</b></td><td>人写的 reference、期望工具序列、驳回理由</td><td><code>item_id</code></td><td>数据集版本</td></tr>
+    </tbody>
+  </table>
+
+  <div class="note">
+    <strong>「两套真相」必须在这里消解</strong>：checkpoint 与 span 不是冗余，是<b>结构</b>与<b>度量</b>的分工。checkpoint 存「状态是什么」，span 存「花了多久、几个 token、调了什么」。二者用 <code>run_id</code> + <code>checkpoint_ns</code> 双向引用，<b>绝不互相存对方的 messages</b>。试图从 span 反推业务状态是错的——span 里没有 channel values；反过来从 checkpoint 反推耗时也做不到——快照里没有时间戳和 usage。
+  </div>
+
+  <h3>11.3 采集层</h3>
+
+  <table>
+    <thead><tr><th>源</th><th>拿什么</th><th>怎么拿</th></tr></thead>
+    <tbody>
+      <tr><td>LangChain callback</td><td>LLM 调用、工具调用、节点进出、token usage、错误</td><td><code>AsyncCallbackHandler</code> 挂进 <code>config.callbacks</code></td></tr>
+      <tr><td>egress 网关审计</td><td>外部调用明细：谁、哪个工具、成败、耗时、目标地址</td><td>第十章硬缺口二已在建，按 <code>tool_call_id</code> 对齐，不重造</td></tr>
+      <tr><td>审批事件</td><td>interrupt 触发、通过 / 驳回、驳回理由</td><td>第四章的审批待办表</td></tr>
+    </tbody>
+  </table>
+
+  <p>五个必须一次做对的决策，第 1 条和第 2 条事后无法补救：</p>
+  <table>
+    <thead><tr><th>#</th><th>决策</th><th>为什么</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td><code>parent_span_id</code> = LangChain <code>parent_run_id</code>，一个都不能丢</td><td>这是调用树的<b>唯一</b>结构来源。并行节点、子 agent 全靠它，丢了没法重建</td></tr>
+      <tr><td>2</td><td>业务关联键（<code>message_id</code> / 业务单号）必须透传到<b>根</b> span</td><td>用户点踩要能跳到 trace。根 span 在业务 handler 之前创建，普通 context 覆盖不到，得用 baggage 单独传</td></tr>
+      <tr><td>3</td><td>正文不进 span 表，只存 <code>checkpoint_id</code> 引用</td><td>合规只要一份（已在 checkpoint 里）；存两份等于把风险面和体积都翻倍</td></tr>
+      <tr><td>4</td><td>回调只入内存队列，后台批量 <code>upsert</code></td><td>回调里同步写库 = 每步一次网络往返，直接拖慢 run；采集不许成为长尾来源</td></tr>
+      <tr><td>5</td><td>关掉 token 级 span，只留 <code>usage</code> 汇总</td><td><code>on_llm_new_token</code> 每 token 一条，一次长 run 就能写爆表</td></tr>
+    </tbody>
+  </table>
+
+  <pre style="background:var(--bg3);padding:14px 16px;border-radius:8px;overflow-x:auto;font-size:12.5px;line-height:1.6"><code>CREATE TABLE spans (
+  span_id         uuid PRIMARY KEY,
+  trace_id        text NOT NULL,            -- = run_id
+  parent_span_id  uuid,                     -- 建树唯一来源
+  thread_id       text NOT NULL,
+  agent_id        text NOT NULL,            -- 低基数业务域名，禁用框架默认名
+  release_id      text,                     -- 对应 Registry 版本
+  kind            text NOT NULL,            -- llm | tool | chain
+  name            text NOT NULL,
+  node            text,                     -- langgraph_node
+  checkpoint_id   text,                     -- 与 checkpoints 对齐
+  status          text NOT NULL,            -- ok | error | cancelled
+  error_type      text,
+  start_at        timestamptz NOT NULL,
+  duration_ms     int,
+  input_tokens    int,
+  output_tokens   int,
+  model           text,
+  tool_name       text,
+  args_hash       text,                     -- 同参数重复检测（循环）
+  attrs           jsonb NOT NULL DEFAULT '{}'::jsonb
+);
+CREATE INDEX ON spans (trace_id, start_at);
+CREATE INDEX ON spans (agent_id, start_at DESC);
+CREATE INDEX ON spans (tool_name) WHERE kind = 'tool';</code></pre>
+
+  <pre style="background:var(--bg3);padding:14px 16px;border-radius:8px;overflow-x:auto;font-size:12.5px;line-height:1.6"><code>class SpanCollector(AsyncCallbackHandler):
+    """旁路采集：只产出 dict，不写库；任何异常都吞掉。"""
+
+    def __init__(self, sink, *, trace_id, agent_id, release_id):
+        self.sink, self.trace_id = sink, trace_id
+        self.ctx = {"agent_id": agent_id, "release_id": release_id}
+        self.open: dict[UUID, dict] = {}
+
+    def _begin(self, kind, name, run_id, parent_run_id, meta, **attrs):
+        self.open[run_id] = {
+            "span_id": run_id, "parent_span_id": parent_run_id,
+            "trace_id": self.trace_id, "kind": kind, "name": name,
+            "node": (meta or {}).get("langgraph_node"),
+            "checkpoint_ns": (meta or {}).get("langgraph_checkpoint_ns"),
+            "start_at": now(), **self.ctx, **attrs,
+        }
+
+    def _end(self, run_id, status="ok", **attrs):
+        span = self.open.pop(run_id, None)
+        if span is None:
+            return                    # 孤儿 span 直接丢，绝不抛
+        span.update(end_at=now(), status=status, **attrs)
+        self.sink.add(span)           # 只进队列，由后台批量落库</code></pre>
+
+  <div class="note">
+    <strong>两个必踩的坑</strong>：① <b><code>resume</code> 路径也要传 <code>callbacks</code></b>——HITL 恢复是第二次 <code>astream</code>，漏了就会出现「一半 run 有轨迹、一半空白」；② <b>子 agent 不用单独塞 handler</b>，LangChain 的 callback 会沿 run 树自动继承，subagent、子图、并行节点都会自己流到同一个 handler。多智能体因此<b>不需要第二套采集</b>。
+  </div>
+
+  <p><b>体量</b>：一个 10 步 run 约 20–30 个 span；日一千次 run 约三万行，Postgres 毫无压力。日 run 到万级、或单表过亿行时再引入 OTel Collector 做 tail sampling（错误 run 与长尾 100% 保留，head sampling 会直接丢错误样本），PG 只留近 30 天——迁移路径是通的，不必现在决定。</p>
+
+  <h3>11.4 观测层：Langfuse 的定位与边界</h3>
+
+  <table>
+    <thead><tr><th>Langfuse 负责</th><th>不负责（必须自建或别处解决）</th></tr></thead>
+    <tbody>
+      <tr><td>trace 树、会话视图、单步详情、成本展示</td><td><b>不是评测主库</b>：score 落在它的 ClickHouse，与 Registry / 成本表 join 要走 API</td></tr>
+      <tr><td>人工标注队列（case 排队、权限、进度）</td><td><b>judge 不能调工具</b>：官方仍是单次渲染单次调用</td></tr>
+      <tr><td>trace → dataset 的入口、人工打分回填</td><td><b>审计日志在 <code>ee/</code> 商业版</b>，MIT 版拿不到；本项目审计走第十章 egress 网关</td></tr>
+      <tr><td>prompt 版本与标签（本项目不用，已由第五章 Registry 承担）</td><td>不做业务状态，不替代 checkpoint</td></tr>
+    </tbody>
+  </table>
+
+  <p>接入形态是<b>双写，且有主副之分</b>：<code>SpanCollector</code> 产出的同一批 span，一路进自建 <code>spans</code> 表（<b>主</b>，一切 join 与门禁以它为准），一路经 OTLP 进 Langfuse（<b>副</b>，只做观测与标注）。Langfuse 挂掉不影响主数据，摘掉它也不用改采集代码——因为它只是 sink 的一个消费者。</p>
+
+  <div class="tip">
+    <strong>这个顺序不能反。</strong>反过来（Langfuse 当主库）就是数据孤岛：评测分和 agent 版本分居两库，「这一版在合同审查上掉了 3 条、同时每 run 贵了 12%」这句话就永远说不出来——而这句话正是整套体系的价值所在。
+  </div>
+
+  <table>
+    <thead><tr><th>项</th><th>实情</th></tr></thead>
+    <tbody>
+      <tr><td>组件</td><td>web / worker / ClickHouse / MinIO / Redis / Postgres 六类</td></tr>
+      <tr><td>资源</td><td>官方称 compose 仅供单机测试，生产上 Helm / K8s；最低 4C 16G、100G 盘</td></tr>
+      <tr><td>写入链路</td><td>OTLP → 对象存储 → Redis 队列 → Worker → ClickHouse，写放大 3–10 倍</td></tr>
+      <tr><td>许可</td><td>根 <code>LICENSE</code> 为 MIT；<code>ee/</code> 走商业许可（RBAC、SSO、审计、保留策略）。<b>纯观测用途不踩这条边界</b></td></tr>
+      <tr><td>内网</td><td>六个镜像要同步进私有 harbor，升级是整栈同步——这是长期成本的主要来源</td></tr>
+    </tbody>
+  </table>
+
+  <div class="note">
+    <strong>别把它当「采集器」。</strong>装上它，你得到的不只是一个看 trace 的界面，而是一条带对象存储和 ClickHouse 的数据管道。它真正的不可替代价值是<b>那个 trace 树的交互体验和标注队列</b>——自己写能做到功能对等，做不到体验对等。所以决策问题应该是「这个体验值不值得六个容器」，而不是「要不要一个采集器」。
+  </div>
+
+  <h3>11.5 评测层：OpenJudge 的定位与边界</h3>
+
+  <p>先消一个误读：OpenJudge 的 grader 分类里有 <code>Agent</code> 一组（Tool Selection / Plan / Memory / Trajectory），<b>这里的 Agent 指「被评对象是 agent」，不是「评测器本身是 agent」</b>。全部 grader 只有两类：</p>
+
+  <table>
+    <thead><tr><th>类型</th><th>机制</th><th>代表</th></tr></thead>
+    <tbody>
+      <tr><td><b>LLM-Based</b></td><td>一次模型调用：rubric 提示词 + 数据 → score 与 reason</td><td><code>ToolSelectionGrader</code>、<code>TrajectoryAccuracyGrader</code>、<code>HallucinationGrader</code>、<code>PlanFeasibilityGrader</code></td></tr>
+      <tr><td><b>Code-Based</b></td><td>纯代码比对，零 token、零漂移</td><td><code>ToolCallStepSequenceMatchGrader</code>、<code>ToolCallPrecisionRecallMatchGrader</code>、<code>ActionLoopDetectionGrader</code></td></tr>
+    </tbody>
+  </table>
+
+  <p>它<b>没有</b>开箱的 Agent-as-a-Judge（评测器自己调工具查证）。这不是缺陷：评审器一旦自己跑五步，一次打分就是数倍 token 和几十倍延迟，批量跑批直接失效；而公开实测也支持这个取舍——AgentRewardBench 里 12 个 judge 没有一个 precision 过 70%，而规则法做到 83.8%。<b>准而弱，赢过强而不准。</b>真要「judge 查库核对」，得自己写一个 grader 类内部起 agent，OpenJudge 允许但不提供。</p>
+
+  <div class="fig">
+    <svg viewBox="0 0 960 284" role="img" aria-label="一次 run 的三种评法">
+      <rect class="bx" x="40" y="118" width="160" height="64" rx="10"/>
+      <text class="tb" x="120" y="146" text-anchor="middle">一次 run</text>
+      <text class="ts" x="120" y="166" text-anchor="middle">trace_id = run_id</text>
+
+      <path class="ar" d="M202 150 L496 68"/>
+      <path class="ar" d="M202 150 L496 150"/>
+      <path class="ar" d="M202 150 L496 232"/>
+
+      <rect class="bxa" x="500" y="40" width="420" height="56" rx="10"/>
+      <text class="tb" x="518" y="60">① 轨迹语义评分</text>
+      <text class="ts" x="518" y="80">checkpoint.messages → TrajectoryAccuracyGrader · 单次 judge</text>
+
+      <rect class="bxg" x="500" y="122" width="420" height="56" rx="10"/>
+      <text class="tb" x="518" y="142">② 工具行为评分</text>
+      <text class="ts" x="518" y="162">spans 折叠 tool_calls → ToolSelectionGrader · 单次 judge</text>
+
+      <rect class="bxg" x="500" y="204" width="420" height="56" rx="10"/>
+      <text class="tb" x="518" y="224">③ 规则指标</text>
+      <text class="ts" x="518" y="244">spans + 一条 SQL · 循环 / 越界 / 步数 · 零 token</text>
+    </svg>
+    <p class="cap">图 9 · 同一次 run 的三种取数口径。蓝色走<b>结构流</b>（checkpoint 里的 messages 现成可用，不必从 span 重建轨迹）；绿色走<b>度量流</b>。<b>能用 ③ 判的不要用 ②，能用 ② 判的不要用 ①</b>——每上一层，成本和方差都上一个量级。</p>
+  </div>
+
+  <table>
+    <thead><tr><th>评什么</th><th>用什么</th><th>类型</th><th>适用域</th></tr></thead>
+    <tbody>
+      <tr><td>结论是否命中关键条款</td><td>自写 CodeGrader（字段 / 编号比对）</td><td>Code</td><td>合同审查</td></tr>
+      <tr><td>工具是否越界、顺序是否合规</td><td><code>ToolCallStepSequenceMatchGrader</code></td><td>Code</td><td>合规型 agent</td></tr>
+      <tr><td>循环 / 重复调用</td><td><code>ActionLoopDetectionGrader</code>，或直接一条 SQL</td><td>Code</td><td>所有</td></tr>
+      <tr><td>参数正确性</td><td>自写校验（官方 LLM 版在 API-Bank 上仅 75%）</td><td>Code</td><td>所有</td></tr>
+      <tr><td>工具选得对不对</td><td><code>ToolSelectionGrader</code></td><td>LLM</td><td>工单分诊</td></tr>
+      <tr><td>轨迹是否绕路、步数是否经济</td><td><code>TrajectoryAccuracyGrader</code></td><td>LLM</td><td>研究分析</td></tr>
+      <tr><td>结论是否超出检索到的证据</td><td><code>HallucinationGrader</code></td><td>LLM</td><td>所有</td></tr>
+    </tbody>
+  </table>
+
+  <p><b>Judge 模型的三条硬要求</b>（这条决定分数可不可信）：</p>
+  <table>
+    <thead><tr><th>#</th><th>要求</th><th>依据</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td>独立部署，不与业务模型同源同家族</td><td>同源会系统性虚高：实测中出现过 judge 60/60 全判 PASS、人工只认 18% 的案例</td></tr>
+      <tr><td>2</td><td>temperature=0，prompt 版本固定，<b>judge 版本与 score 一起入库</b></td><td>否则同一批分数跨版本不可比，「变好了」可能只是换了把尺子</td></tr>
+      <tr><td>3</td><td>上线前用 60 条人工标注校准，算 judge-human 一致率</td><td>低于 80% 就只许告警、不许进门禁</td></tr>
+    </tbody>
+  </table>
+
+  <pre style="background:var(--bg3);padding:14px 16px;border-radius:8px;overflow-x:auto;font-size:12.5px;line-height:1.6"><code>CREATE TABLE datasets (                 -- 每 agent 一个活跃集 + 历史版本
+  dataset_id  text PRIMARY KEY,
+  agent_id    text NOT NULL,
+  version     text NOT NULL,            -- prod-2026-w49，实验只引用固定版本
+  kind        text NOT NULL             -- regression | capability | hard
+);
+
+CREATE TABLE dataset_items (
+  item_id        uuid PRIMARY KEY,
+  dataset_id     text NOT NULL REFERENCES datasets,
+  source_run_id  text,                  -- 从哪条 trace 来的，可回溯
+  input          jsonb NOT NULL,
+  reference      text,                  -- 参考答案，只能人工写
+  expected_tools text[],                -- 期望工具序列
+  label_score    int,                   -- 人工标分，可用于反推 rubric
+  approved_by    text,                  -- 谁定的标
+  approved_at    timestamptz
+);
+
+CREATE TABLE eval_runs (
+  eval_run_id uuid PRIMARY KEY,
+  dataset_id  text NOT NULL,
+  release_id  text NOT NULL,            -- 评的是哪个 Registry 版本
+  judge_model text NOT NULL,
+  grader_ver  text NOT NULL,
+  started_at  timestamptz, finished_at timestamptz
+);
+
+CREATE TABLE eval_scores (
+  eval_run_id uuid NOT NULL REFERENCES eval_runs,
+  item_id     uuid NOT NULL REFERENCES dataset_items,
+  grader      text NOT NULL,            -- tool_selection / clause_hit / ...
+  score       numeric,
+  passed      boolean,
+  reason      text,
+  evidence    jsonb,                    -- 命中的 span_id 列表，归因的起点
+  PRIMARY KEY (eval_run_id, item_id, grader)
+);</code></pre>
+
+  <div class="tip">
+    <code>evidence</code> 这个字段不要省。它记录「这条分数是由哪几个 span 判出来的」，是 11.8 归因漏斗的唯一入口——没有它，某条 case 挂了之后只能从头重看一遍轨迹。
+  </div>
+
+  <h3>11.6 数据集回路：trace → dataset</h3>
+
+  <p>工具是次要的，case 是主要的。触发条件在本系统里现成，不需要额外埋点：</p>
+  <table>
+    <thead><tr><th>触发</th><th>说明</th><th>进哪张集</th></tr></thead>
+    <tbody>
+      <tr><td><b>审批被驳回</b></td><td>带驳回理由，天然带「哪一步 / 哪个工具」的位置标注</td><td>回归集，<b>优先级最高</b></td></tr>
+      <tr><td>用户负反馈</td><td>点踩 / 转人工</td><td>回归集候选</td></tr>
+      <tr><td>run 报错</td><td><code>status = error</code></td><td>回归集候选</td></tr>
+      <tr><td>judge 低分</td><td>自动打分低于阈值</td><td>能力集候选</td></tr>
+      <tr><td>同参重复 / 超步数</td><td>循环信号，规则可判</td><td>回归集候选</td></tr>
+    </tbody>
+  </table>
+
+  <p>第一条是本项目最被低估的资产：业界要靠 automation rule 去凑「带位置标注的专家级失败样本」，而你的 HITL 审批流<b>每天都在自然产生</b>。前提是驳回理由必须结构化落库，否则它只是一句自由文本。</p>
+
+  <table>
+    <thead><tr><th>#</th><th>纪律</th><th>原因</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td>参考答案只能人工写</td><td>抄模型输出 = 把当前错误固化成标准，之后每版都「通过」</td></tr>
+      <tr><td>2</td><td>按意图分层混入正常样本</td><td>否则数据集退化成「难题集」，每一版看起来都像回归</td></tr>
+      <tr><td>3</td><td>只存 <code>source_run_id</code> + 脱敏最小状态</td><td>合规与体积；正文留在 checkpoint，不复制对话</td></tr>
+      <tr><td>4</td><td>按 <code>prod-2026-w49</code> 打 tag，实验只引用固定版本</td><td>否则「变好了」可能只是换了题</td></tr>
+      <tr><td>5</td><td>在线自动分只进候选池，最终 label 必须人审</td><td>抽 10–20% 算 judge-human 一致率，否则是用不可信的尺子量东西</td></tr>
+    </tbody>
+  </table>
+
+  <p><b>起步规模</b>：从 20–50 条真实失败开始，不要从零设计一个大而全的测试集。好 case 的判据只有一条——<b>两个领域专家独立判断会得到同一个 pass / fail</b>。做不到，说明 case 本身写模糊了，先改 case。</p>
+
+  <h3>11.7 门禁：三档</h3>
+
+  <table>
+    <thead><tr><th>档</th><th>内容</th><th>判定</th><th>是否阻断</th></tr></thead>
+    <tbody>
+      <tr><td>硬断言</td><td>字段齐全、必含引用、JSON 可解析、工具白名单、参数合法</td><td>确定性，全绿才过</td><td><b>阻断，零容忍</b></td></tr>
+      <tr><td>回归集</td><td>每 agent 10–20 条，逐题对比上一个 production 版本</td><td>任一 case 从 pass→fail 即阻断；≥6 条同向翻转判定系统性退化</td><td><b>阻断</b></td></tr>
+      <tr><td>能力集</td><td>每 agent 30–50 条 + 跨 agent 共享集凑到 100+</td><td>报 Wilson 下界与 pass^k（k=3），只告警</td><td>不阻断</td></tr>
+    </tbody>
+  </table>
+
+  <div class="note">
+    <strong>为什么不用「比基线降幅 ≤ 5%」</strong>：这个规则在小样本上数学不成立。n=15 时的最小可检测效应约 36 个百分点，15/15 全过的 95% 区间是 [80%, 100%]，14/15 是 [70%, 99%]，两者<b>不可区分</b>；要稳定检出 5 个百分点需要约 770 条 / 组。所以门禁只能看<b>逐题配对翻转</b>，不能看聚合比例。比例类指标一律降级为告警。
+  </div>
+
+  <p>三类断言的分工要说死：<b>硬断言用代码，工具断言用 span 上的结构化字段，语义断言才用 judge。</b>不要再让 judge 去判断「有没有调某个工具」——那是 <code>spans</code> 表一条 SQL 的事，用 judge 等于把确定性问题变成概率问题。</p>
+
+  <h3>11.8 归因：四级漏斗</h3>
+
+  <p>从「这个 agent 的分数掉了」到「问题出在第三段 prompt」，成本递增，可靠性递减。按顺序走，不要直接跳到第四级。</p>
+
+  <table>
+    <thead><tr><th>级</th><th>做法</th><th>成本</th><th>可靠性</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td>span 级指标下钻：按 <code>tool_name</code> / <code>node</code> 聚合失败率与耗时分位</td><td>一条 SQL</td><td>高，确定性</td></tr>
+      <tr><td>2</td><td>与同意图的最近成功 trace 做结构 diff：少了哪个工具、多绕了几步</td><td>一条 SQL + join</td><td>高</td></tr>
+      <tr><td>3</td><td>单变量消融重放：从某个 superstep 用 checkpoint fork 重跑 N 次，只改一个变量</td><td>重跑成本，贵</td><td><b>最高，唯一因果可靠</b></td></tr>
+      <tr><td>4</td><td>judge 先打失败类型标签，再按标签聚类（裸 embedding 聚类不可信）</td><td>每条约一次 judge</td><td>中，<b>只当假设源</b></td></tr>
+    </tbody>
+  </table>
+
+  <div class="note">
+    <strong>步骤级全自动归因不要写进设计承诺。</strong>Who&amp;When（ICML'25）在 127 个多 agent 失败日志上实测：最好的自动化方法 agent 级 53.5%、<b>步骤级仅 14.2%</b>，部分方法低于随机，换更大的模型也没有改善。所以第 4 级只能产出假设，结论必须由第 3 级的消融来确认。
+  </div>
+
+  <h3>11.9 实验与回测</h3>
+
+  <table>
+    <thead><tr><th>项</th><th>结论</th><th>原因</th></tr></thead>
+    <tbody>
+      <tr><td>分流单位</td><td><code>thread_id</code> 或 <code>user_id</code> 的确定性哈希</td><td>按 request 分流会让同一会话混版本，checkpoint 与记忆互相污染，直接违反 SUTVA</td></tr>
+      <tr><td>缓存</td><td>按 <code>release_id</code> 隔离</td><td>不分隔离时 A 版命中 B 版缓存 = 假阴性</td></tr>
+      <tr><td>回测形态</td><td>checkpoint + fork 的<b>近似</b>重放</td><td>不是确定性重放（见下）</td></tr>
+      <tr><td>写类工具</td><td>必须 mock 或 dry-run</td><td>读类工具可重放，写外部系统的工具重放会产生真实副作用</td></tr>
+      <tr><td>判据</td><td>优先用轨迹属性断言（工具越界、调用序、重试次数、副作用一致性）</td><td>比重跑 judge 便宜且稳定</td></tr>
+    </tbody>
+  </table>
+
+  <div class="note">
+    <strong><code>temperature=0</code> 也复现不了。</strong>批次组成、kernel 与并行归约的微小差异会让输出漂移。所以「录制 - 回放」在 agent 场景没有严格意义，可落地的只有 checkpoint + fork 的分叉实验，以及把写操作隔离掉之后的属性比对。任何声称「能确定重放 agent 轨迹」的方案，都值得怀疑。
+  </div>
+
+  <h3>11.10 与既有章节的衔接</h3>
+
+  <table>
+    <thead><tr><th>章节</th><th>衔接点</th><th>本章要求它改什么</th></tr></thead>
+    <tbody>
+      <tr><td>五、Registry</td><td><code>eval_status</code> 由流水线写入；数据集版本与 release 绑定</td><td><b>必须改</b>：目前人填的 <code>eval_status</code> 不可信，等于第十章的闸门不存在</td></tr>
+      <tr><td>六、数据模型</td><td>五张新表挂同一个 Postgres，用 <code>run_id</code> / <code>release_id</code> 外键</td><td>不改 Thread / Run / Checkpoint 三表结构</td></tr>
+      <tr><td>四、审批链路</td><td>驳回理由 = 带位置标注的失败样本</td><td>驳回理由结构化落库，直接进候选池</td></tr>
+      <tr><td>十、硬缺口一</td><td>本章替换该缺口的设计部分</td><td>第十章保留路线位置，细节以本章为准</td></tr>
+      <tr><td>十、硬缺口二</td><td>egress 审计按 <code>tool_call_id</code> 与 <code>spans</code> 对齐</td><td>不重造审计表，只做键对齐</td></tr>
+    </tbody>
+  </table>
+
+  <h3>11.11 分期</h3>
+
+  <table>
+    <thead><tr><th>期</th><th>交付</th><th>验收标准</th></tr></thead>
+    <tbody>
+      <tr><td><b>P1</b><br>与 Registry 同期</td><td><code>SpanCollector</code> + <code>spans</code> 表 + 关联键透传 + Langfuse 双写 + 规则指标 SQL</td><td>能用 <code>parent_span_id</code> 拼出与肉眼一致的调用树，且与 <code>checkpoint_ns</code> 对齐；业务方能在 Langfuse 里点开一条 run</td></tr>
+      <tr><td><b>P2</b><br>阶段二末</td><td><code>datasets</code> / <code>eval_runs</code> / <code>eval_scores</code> + OpenJudge + 三档门禁 + 回写 Registry</td><td>任一次 prompt 变更被自动阻断或放行，<code>eval_status</code> 由流水线写，人不参与判定</td></tr>
+      <tr><td><b>P3</b><br>阶段三</td><td>实验分流 + 归因四级漏斗 + 标注队列</td><td>灰度实验有确定性分流与回滚；扣分 case 能定位到具体 span</td></tr>
+    </tbody>
+  </table>
+
+  <p>Langfuse 放在 P1 而不是推后，理由是它<b>消费的是同一批 span</b>，边际成本只有一条 OTLP sink；而观测先能用，才知道该补哪些 case——顺序反了会变成盲写测试集。但主数据始终在 PG，这个原则不随分期改变。</p>
+
+  <h3>11.12 不承诺清单</h3>
+
+  <table>
+    <thead><tr><th>事项</th><th>为什么不做承诺</th></tr></thead>
+    <tbody>
+      <tr><td>步骤级自动归因</td><td>公开最好结果 14.2%。做到可用之前，只承诺「定位到 agent 级 + 人工下钻」</td></tr>
+      <tr><td>确定性重放</td><td>技术上不成立。只承诺 checkpoint + fork 的近似重放，写类工具隔离</td></tr>
+      <tr><td>自动 prompt 优化上生产</td><td>小样本必过拟合：DSPy 官方示例实测 train 90→95、held-out 95→85；另一案例里两个「基线失败」其实是 scorer bug。<b>先修 metric，再谈优化器</b></td></tr>
+    </tbody>
+  </table>
+
+  <div class="tip">
+    <strong>本章要守住的底线</strong>：先测再承诺。这套体系最容易的失败方式不是技术选错，而是<b>在还没有可信 case 和可信 judge 的时候，就对外宣布「我们有评测门禁了」</b>——那只是把第十章的 <code>eval_status</code> 从人填换成了脚本填，可信度没有提升，反而更难被发现。
+  </div>
+
+  <p class="meta">本设计与 agentmesh（Java 自建）、LangGraph Agent Server、Agno AgentOS、Mastra 的职责划分对照后收敛而来。差异点：执行层用 Python 原生图；控制面后置；Registry 与路由优先于控制面建设。已锁定决策：执行层自建薄版（因审批需透传）、配置版本化用 assistants 且不混治理字段、治理目录用 Git + CI + Postgres 投影、图执行与快照用 MIT 的 langgraph 系列、测评面用 callback 旁路采集（主数据在自建 PG，Langfuse 作观测副本，OpenJudge 作评分器）。</p>
+
+</div>
+</body>
+</html>
