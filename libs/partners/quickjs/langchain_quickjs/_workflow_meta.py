@@ -995,14 +995,11 @@ def _check_phase_calls(tokens: list[_Token], phases: list[str]) -> None:
         highest = max(highest, idx)
 
 
-def _check_subagent_literals(
-    tokens: list[_Token], allowed_subagents: Collection[str] | None
-) -> None:
-    if allowed_subagents is None:
-        return
-    allowed = set(allowed_subagents)
-    for i, t in enumerate(tokens):
-        if t.kind != "ident" or t.value != "subagentType":
+def _subagent_literal_entries(tokens: list[_Token]) -> list[_Token]:
+    """Return string literal tokens for unqualified `subagentType:` keys."""
+    found: list[_Token] = []
+    for i, tok in enumerate(tokens):
+        if tok.kind != "ident" or tok.value != "subagentType":
             continue
         prev = tokens[i - 1] if i > 0 else None
         if prev is not None and prev.kind == "punct" and prev.value in (".", "?."):
@@ -1014,14 +1011,50 @@ def _check_subagent_literals(
             and colon.value == ":"
             and val is not None
             and val.kind == "string"
-            and val.value not in allowed
         ):
+            found.append(val)
+    return found
+
+
+def _check_subagent_literals(
+    tokens: list[_Token], allowed_subagents: Collection[str] | None
+) -> None:
+    if allowed_subagents is None:
+        return
+    allowed = set(allowed_subagents)
+    for val in _subagent_literal_entries(tokens):
+        if val.value not in allowed:
             _raise_token_error(
                 f"subagentType {val.value!r} is not in the allowed subagent roster",
                 val,
                 rule="unregistered_subagent",
                 expected=sorted(allowed),
             )
+
+
+def extract_workflow_subagent_types(script: str) -> list[str]:
+    """Extract literal `subagentType` names referenced by a workflow script.
+
+    Uses the static tokenizer only (never executes JavaScript), so strings and
+    comments mentioning `subagentType` are ignored. Useful for pre-run approval
+    summaries and prompt roster previews.
+
+    Args:
+        script: JavaScript source starting with `const meta = {...}`.
+
+    Returns:
+        Unique literal subagent type names in first-appearance order.
+
+    Raises:
+        WorkflowValidationError: If `meta` itself cannot be parsed.
+    """
+    tokens = _Lexer(script).run()
+    _, after_meta = _find_meta_decl(tokens)
+    names: list[str] = []
+    for val in _subagent_literal_entries(tokens[after_meta:]):
+        if val.value not in names:
+            names.append(val.value)
+    return names
 
 
 def validate_workflow_script(

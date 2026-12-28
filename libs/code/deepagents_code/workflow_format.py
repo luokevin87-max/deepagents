@@ -91,11 +91,78 @@ def format_workflow_outcome(name: str, outcome: Mapping[str, Any]) -> str:
             detail = f"{detail} (rule: {rule})"
     if error_type == "WorkflowCancelled":
         return f"Workflow '{name}' cancelled.\nPhases: {phase_line}{cost_line}{id_line}"
+    failed_stage = (
+        error.get("stage") if isinstance(error, Mapping) else None
+    ) or outcome.get("failed_phase")
+    sub_type = error.get("subagent_type") if isinstance(error, Mapping) else None
+    loc_parts: list[str] = []
+    if failed_stage:
+        loc_parts.append(f"\nStage: {failed_stage}")
+    if sub_type:
+        loc_parts.append(f"\nSubagent: {sub_type}")
     return (
         f"Workflow '{name}' failed ({error_type}).\n"
         f"Phases: {phase_line}{cost_line}{id_line}\n"
-        f"Error: {detail}"
+        f"Error: {detail}{''.join(loc_parts)}"
     )
+
+
+def _stage_progress_tags(item: Mapping[str, Any]) -> str:
+    """Render declared phases with per-stage done/running/failed/not-started tags.
+
+    Returns:
+        Arrow-separated per-stage status tags.
+    """
+    raw_declared = item.get("declared_phases") or item.get("phases") or []
+    entered = list(item.get("phases") or [])
+    raw_result = item.get("result")
+    result = raw_result if isinstance(raw_result, Mapping) else {}
+    raw_error = result.get("error")
+    error = raw_error if isinstance(raw_error, Mapping) else {}
+    failed_phase = result.get("failed_phase") or error.get("stage")
+    completed = result.get("completed_phases")
+    completed_set = set(completed) if isinstance(completed, list) else set()
+    terminal = item.get("status") in {
+        "success",
+        "error",
+        "interrupted",
+        "timeout",
+        "cancelled",
+    }
+    current = item.get("current_phase")
+    tags: list[str] = []
+    for phase in raw_declared:
+        title = str(phase)
+        if title == failed_phase:
+            tag = "failed"
+        elif title in completed_set or (
+            item.get("status") == "success" and title in entered
+        ):
+            tag = "done"
+        elif title in entered and (not terminal or title == current):
+            tag = "running" if not terminal else "done"
+        else:
+            tag = "not started"
+        tags.append(f"{title}: {tag}")
+    return " → ".join(tags) or "-"
+
+
+def _run_metrics_text(item: Mapping[str, Any]) -> str:
+    """Format stage event completeness and sequence consistency for one run.
+
+    Returns:
+        Compact metrics line text, or empty string when no phases declared.
+    """
+    from deepagents_code.workflow_plan import workflow_phase_metrics
+
+    declared = item.get("declared_phases") or []
+    entered = item.get("phases") or []
+    if not declared:
+        return ""
+    metrics = workflow_phase_metrics(declared, entered)
+    completeness = metrics["phase_event_completeness"]
+    seq_rate = 1.0 if metrics["phase_sequence_consistent"] else 0.0
+    return f"stage events={float(completeness):.0%} sequence match={seq_rate:.0%}"
 
 
 def format_workflow_runs(runs: Sequence[Mapping[str, Any]]) -> str:
@@ -117,9 +184,17 @@ def format_workflow_runs(runs: Sequence[Mapping[str, Any]]) -> str:
         )
         phases = " → ".join(str(p) for p in (item.get("phases") or [])) or "-"
         current = item.get("current_phase") or "-"
-        lines.append(
-            f"  {item.get('workflow_name')} [{item.get('status')}] "
-            f"run_id={item.get('run_id')} phase={current} "
-            f"cost={cost_text} phases={phases}"
+        lines.extend(
+            [
+                (
+                    f"  {item.get('workflow_name')} [{item.get('status')}] "
+                    f"run_id={item.get('run_id')} phase={current} "
+                    f"cost={cost_text} phases={phases}"
+                ),
+                f"    Stages: {_stage_progress_tags(item)}",
+            ]
         )
+        metrics_text = _run_metrics_text(item)
+        if metrics_text:
+            lines.append(f"    Metrics: {metrics_text}")
     return "\n".join(lines)

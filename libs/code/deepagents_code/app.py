@@ -19071,7 +19071,7 @@ class DeepAgentsApp(App):
             )
 
     async def _handle_workflow_command(self, command: str) -> None:
-        """Handle `/workflow` subcommands: list, validate, save, run, cancel.
+        """Handle `/workflow` subcommands: list, validate, save, run, resume, cancel.
 
         Args:
             command: The raw slash command text.
@@ -19082,7 +19082,10 @@ class DeepAgentsApp(App):
         from deepagents_code.project_utils import ProjectContext
 
         await self._mount_message(UserMessage(command))
-        subcommand, name, rest = self._parse_workflow_command(command)
+        assume_yes = "--yes" in command.split()[1:]
+        clean_parts = [p for p in command.strip().split(maxsplit=3) if p != "--yes"]
+        clean_cmd = " ".join(clean_parts)
+        subcommand, name, rest = self._parse_workflow_command(clean_cmd)
         context = ProjectContext.from_user_cwd(self._cwd)
         root = context.project_root or context.user_cwd
         try:
@@ -19093,20 +19096,24 @@ class DeepAgentsApp(App):
             elif subcommand == "save":
                 await self._workflow_save(root, context, name, rest)
             elif subcommand == "run":
-                await self._workflow_run(root, name)
+                await self._workflow_run(root, name, assume_yes=assume_yes)
+            elif subcommand == "resume":
+                await self._workflow_resume(name, assume_yes=assume_yes)
             elif subcommand == "cancel":
                 await self._workflow_cancel(name)
             else:
                 await self._mount_message(
                     ErrorMessage(
                         "Usage: /workflow [list | validate <name> | "
-                        "save <name> [file] | run <name> | cancel <name|run_id>]"
+                        "save <name> [file] | run <name> [--yes] | "
+                        "resume <name|run_id> [--yes] | cancel <name|run_id>]"
                     )
                 )
         except (
             WorkflowValidationError,
             workflow_store.WorkflowStoreError,
             RuntimeError,
+            ValueError,
             TypeError,
         ) as exc:
             await self._mount_message(ErrorMessage(str(exc)))
@@ -19192,53 +19199,371 @@ class DeepAgentsApp(App):
             AppMessage(f"Saved workflow '{meta['name']}' to {path}\nPhases: {phases}")
         )
 
-    async def _workflow_run(self, root: Path, name: str) -> None:
-        """Start a saved workflow script as a background run."""
+    @staticmethod
+    def _plan_phases(plan: Mapping[str, Any]) -> list[str]:
+        """Extract declared phase strings from a launch plan mapping.
+
+        Returns:
+            List of declared phase titles (empty when absent).
+        """
+        raw = plan.get("phases")
+        if not isinstance(raw, list):
+            return []
+        return [p for p in raw if isinstance(p, str)]
+
+    @staticmethod
+    def _plan_subagent_scope(plan: Mapping[str, Any]) -> list[str] | None:
+        """Extract optional approved subagent list from a launch plan.
+
+        Returns:
+            Approved subagent names, or `None` when unconstrained.
+        """
+        raw = plan.get("approved_subagents")
+        if not isinstance(raw, list):
+            return None
+        return [s for s in raw if isinstance(s, str)]
+
+    def _local_workflow_roster(self) -> list[dict[str, str]]:
+        """Return registered subagent roster when bound to a local graph."""
+        from langchain_quickjs import extract_workflow_subagent_roster
+
+        from deepagents_code.workflow_runner import collect_agent_tools
+
+        if self._remote_agent() is not None or self._agent is None:
+            return []
+        return extract_workflow_subagent_roster(collect_agent_tools(self._agent))
+
+    async def _workflow_run(
+        self, root: Path, name: str, *, assume_yes: bool = False
+    ) -> None:
+        """Validate, show phases+roster, obtain one approval, then start run."""
         from langchain_quickjs import validate_workflow_script
 
         from deepagents_code import workflow_store
+        from deepagents_code.workflow_plan import (
+            build_workflow_launch_plan,
+            format_workflow_plan,
+        )
 
         if not name:
-            await self._mount_message(AppMessage("Usage: /workflow run <name>"))
+            await self._mount_message(AppMessage("Usage: /workflow run <name> [--yes]"))
             return
         script = workflow_store.read_workflow(root, name)
-        validate_workflow_script(script, expected_name=name)
+        roster = self._local_workflow_roster()
+        roster_names = [r["name"] for r in roster]
+        validate_workflow_script(
+            script,
+            expected_name=name,
+            allowed_subagents=roster_names or None,
+        )
+        plan = build_workflow_launch_plan(script, name, roster=roster)
+        await self._mount_message(AppMessage(format_workflow_plan(plan)))
         thread_id = self._lc_thread_id
-        if not thread_id or self._connecting or self._thread_switching:
+        if (
+            not thread_id
+            or self._agent is None
+            or self._connecting
+            or self._thread_switching
+        ):
             await self._mount_message(
                 AppMessage("Connect to a dcode session before running workflows.")
             )
             return
         config: RunnableConfig = {"configurable": {"thread_id": thread_id}}
+        await self._request_workflow_approval(
+            name=name,
+            script=script,
+            config=config,
+            plan=plan,
+            assume_yes=assume_yes,
+            resume_target=None,
+        )
+
+    async def _workflow_resume(self, target: str, *, assume_yes: bool = False) -> None:
+        """Resume a failed workflow at its next stage after one approval."""
+        from deepagents_code.workflow_plan import (
+            build_workflow_launch_plan,
+            format_workflow_plan,
+        )
+
+        if not target:
+            await self._mount_message(
+                AppMessage("Usage: /workflow resume <name|run_id> [--yes]")
+            )
+            return
         remote = self._remote_agent()
+        if remote is None:
+            await self._mount_message(
+                AppMessage("Connect to a dcode session to resume workflows.")
+            )
+            return
+        info = await remote.aget_workflow_launch_info(target)
+        if info is None:
+            await self._mount_message(
+                AppMessage(f"No tracked workflow matching '{target}'. Use /workflows.")
+            )
+            return
+        script = str(info.get("script") or "")
+        wf_name = str(info.get("workflow_name") or target)
+        from langchain_quickjs import validate_workflow_script
+
+        validate_workflow_script(script, expected_name=wf_name or None)
+        plan = build_workflow_launch_plan(
+            script, wf_name, roster=self._local_workflow_roster()
+        )
+        completed = info.get("resume_completed_phases")
+        plan["resume_completed_phases"] = (
+            completed if isinstance(completed, list) else []
+        )
+        failed_phase = info.get("failed_phase")
+        declared = self._plan_phases(plan)
+        remaining = [
+            p for p in declared if p not in set(plan["resume_completed_phases"])
+        ]
+        plan["resume_from_phase"] = failed_phase or (
+            remaining[0] if remaining else None
+        )
+        heading = f"Workflow resume plan: {wf_name} (prior run {info['run_id']})"
+        await self._mount_message(
+            AppMessage(format_workflow_plan(plan, heading=heading))
+        )
+        parent_thread = str(info.get("parent_thread_id") or self._lc_thread_id or "")
+        if not parent_thread:
+            await self._mount_message(
+                AppMessage("Connect to a dcode session before resuming workflows.")
+            )
+            return
+        config: RunnableConfig = {"configurable": {"thread_id": parent_thread}}
+        if not plan.get("roster") and info.get("approved_subagents") is not None:
+            sub_scope = info["approved_subagents"]
+            plan["approved_subagents"] = (
+                [s for s in sub_scope if isinstance(s, str)]
+                if isinstance(sub_scope, list)
+                else None
+            )
+        await self._request_workflow_approval(
+            name=wf_name,
+            script=script,
+            config=config,
+            plan=plan,
+            assume_yes=assume_yes,
+            resume_target=str(info["run_id"]),
+        )
+
+    def _can_prompt_workflow_modal(self) -> bool:
+        """Whether an interactive TUI modal can be shown for approval.
+
+        Returns:
+            `True` only when the TUI app is actively running.
+        """
+        return bool(self.is_running)
+
+    async def _confirm_workflow_plan(
+        self, plan: Mapping[str, Any], *, heading: str | None = None
+    ) -> bool:
+        """Push the pre-run approval modal and return the user's decision.
+
+        Returns:
+            `True` if the user approved, `False` on cancel or timeout.
+        """
+        from deepagents_code.tui.widgets.workflow_confirm import (
+            WorkflowLaunchConfirmScreen,
+        )
+
+        try:
+            confirmed = await asyncio.wait_for(
+                self._push_screen_wait(
+                    WorkflowLaunchConfirmScreen(plan, heading=heading)
+                ),
+                timeout=_MODAL_WATCHDOG_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            return False
+        return confirmed is True
+
+    async def _request_workflow_approval(
+        self,
+        *,
+        name: str,
+        script: str,
+        config: RunnableConfig,
+        plan: Mapping[str, Any],
+        assume_yes: bool,
+        resume_target: str | None,
+    ) -> None:
+        """Route an approved plan straight to launch, else ask once or refuse."""
+        if assume_yes:
+            await self._start_approved_workflow(
+                name, script, config, plan, resume_target=resume_target
+            )
+            return
+        if self._can_prompt_workflow_modal():
+            self._schedule_off_message_pump(
+                self._confirm_then_launch_workflow(
+                    name=name,
+                    script=script,
+                    config=config,
+                    plan=plan,
+                    resume_target=resume_target,
+                ),
+                context=f"workflow-launch:{name}",
+            )
+            return
+        await self._mount_message(
+            AppMessage(
+                f"Workflow '{name}' not run (approval required; 0 dispatches). "
+                f"Re-run with `{self._workflow_yes_hint(name, resume_target)}` "
+                "to explicitly approve phases and subagents."
+            )
+        )
+
+    @staticmethod
+    def _workflow_yes_hint(name: str, resume_target: str | None) -> str:
+        """Return the `--yes` command hint for a launch or resume target."""
+        if resume_target is not None:
+            return f"/workflow resume {resume_target} --yes"
+        return f"/workflow run {name} --yes"
+
+    async def _confirm_then_launch_workflow(
+        self,
+        *,
+        name: str,
+        script: str,
+        config: RunnableConfig,
+        plan: Mapping[str, Any],
+        resume_target: str | None,
+    ) -> None:
+        """Off-pump continuation that asks once and only launches on approval.
+
+        Raises:
+            asyncio.CancelledError: Propagated on task/app cancellation.
+        """
+        from langchain_quickjs import WorkflowValidationError
+
+        from deepagents_code import workflow_store
+
+        heading = (
+            f"Resume plan: {name} (completed stages run 0 tasks)"
+            if resume_target is not None
+            else None
+        )
+        try:
+            approved = await self._confirm_workflow_plan(plan, heading=heading)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Workflow approval modal failed", exc_info=True)
+            with suppress(Exception):
+                await self._mount_message(
+                    ErrorMessage(f"Could not show workflow approval prompt: {exc}")
+                )
+            return
+        if not approved:
+            with suppress(Exception):
+                await self._mount_message(
+                    AppMessage(
+                        f"Workflow '{name}' was not approved; no subagents dispatched."
+                    )
+                )
+            return
+        try:
+            await self._start_approved_workflow(
+                name, script, config, plan, resume_target=resume_target
+            )
+        except asyncio.CancelledError:
+            raise
+        except (
+            WorkflowValidationError,
+            workflow_store.WorkflowStoreError,
+            RuntimeError,
+            ValueError,
+        ) as exc:
+            with suppress(Exception):
+                await self._mount_message(ErrorMessage(str(exc)))
+
+    async def _start_approved_workflow(
+        self,
+        name: str,
+        script: str,
+        config: RunnableConfig,
+        plan: Mapping[str, Any],
+        *,
+        resume_target: str | None = None,
+    ) -> None:
+        """Launch a background or local workflow after explicit user approval."""
+        remote = self._remote_agent()
+        sub_scope = self._plan_subagent_scope(plan)
+        declared_phases = self._plan_phases(plan)
         if remote is not None:
             from deepagents_code.workflow_format import declared_workflow_phases
 
-            handle = await remote.astart_workflow(
-                script, workflow_name=name, config=config
+            if resume_target is not None:
+                handle = await remote.aresume_workflow(
+                    resume_target,
+                    approved=True,
+                    approved_subagents=sub_scope,
+                )
+            else:
+                handle = await remote.astart_workflow(
+                    script,
+                    workflow_name=name,
+                    config=config,
+                    approved=True,
+                    approved_subagents=sub_scope,
+                )
+            declared_phases = declared_phases or list(
+                handle.get("declared_phases") or []
             )
+            self._register_workflow_on_panel(handle, declared_phases)
             self._spawn_workflow_watcher(remote, handle)
             run_id = handle["run_id"]
+            if resume_target is not None:
+                first_line = (
+                    f"Resumed workflow '{name}' in the background (from stage cache)."
+                )
+            else:
+                first_line = f"Started workflow '{name}' in the background."
+            phase_line = declared_workflow_phases(script)
             await self._mount_message(
                 AppMessage(
-                    f"Started workflow '{name}' in the background.\n"
+                    f"{first_line}\n"
                     f"Run ID: {run_id}\n"
                     f"Thread ID: {handle['thread_id']}\n"
-                    f"Phases: {declared_workflow_phases(script)}\n"
+                    f"Phases: {phase_line}\n"
                     "Use /workflows for progress or "
                     f"/workflow cancel {name} to cancel."
                 )
             )
             return
-        await self._run_local_workflow_foreground(name, script, config)
+        await self._run_local_workflow_foreground(
+            name, script, config, allowed_subagents=sub_scope
+        )
+
+    def _register_workflow_on_panel(
+        self, handle: Mapping[str, Any], declared_phases: list[str]
+    ) -> None:
+        """Pre-populate declared phases on the parent conversation's panel."""
+        parent_thread = str(handle.get("parent_thread_id") or "")
+        if parent_thread and self._lc_thread_id != parent_thread:
+            return
+        panel = self._get_subagent_panel()
+        if panel is None:
+            return
+        panel.register_workflow_group(
+            workflow_id=str(handle["thread_id"]),
+            workflow_name=str(handle.get("workflow_name") or "workflow"),
+            declared_phases=declared_phases,
+        )
 
     async def _run_local_workflow_foreground(
         self,
         name: str,
         script: str,
         config: RunnableConfig,
+        *,
+        allowed_subagents: list[str] | None = None,
     ) -> None:
-        """Fallback for in-process (non-server) local agents."""
+        """Fallback for in-process (non-server) local agents after approval."""
         from deepagents_code.workflow_runner import run_workflow_for_agent
 
         if self._agent is None:
@@ -19254,6 +19579,8 @@ class DeepAgentsApp(App):
             workflow_name=name,
             state=state,
             config=config,
+            approved=True,
+            allowed_subagents=allowed_subagents,
         )
         await self._mount_message(
             AppMessage(self._format_workflow_outcome(name, outcome))
@@ -19293,6 +19620,9 @@ class DeepAgentsApp(App):
         thread_id = str(handle["thread_id"])
         parent_thread_id = str(handle.get("parent_thread_id") or "")
         open_subagents: set[str] = set()
+        self._register_workflow_on_panel(
+            handle, list(handle.get("declared_phases") or [])
+        )
 
         def on_subagent_event(event: dict[str, Any]) -> None:
             sid = event.get("id")
@@ -19305,15 +19635,44 @@ class DeepAgentsApp(App):
             # Only feed the active thread's panel; switching threads must not
             # leak old workflow rows into a different conversation's panel.
             if parent_thread_id and self._lc_thread_id == parent_thread_id:
-                self._on_subagent_event(event)
+                panel = self._get_subagent_panel()
+                if panel is not None:
+                    panel.set_workflow_event_context(thread_id, name)
+                try:
+                    self._on_subagent_event(event)
+                finally:
+                    if panel is not None:
+                        panel.set_workflow_event_context(None, None)
+
+        def on_phase_event(event: dict[str, Any]) -> None:
+            if parent_thread_id and self._lc_thread_id == parent_thread_id:
+                panel = self._get_subagent_panel()
+                if panel is not None:
+                    panel.on_workflow_phase_event(event)
 
         try:
             outcome = await remote.awatch_workflow(
                 run_id,
                 thread_id=thread_id,
                 on_subagent_event=on_subagent_event,
+                on_phase_event=on_phase_event,
             )
             self._refresh_workflow_session_cost(remote, parent_thread_id)
+            if self._lc_thread_id == parent_thread_id:
+                with suppress(Exception):
+                    panel = self._get_subagent_panel()
+                    if panel is not None:
+                        raw_err = outcome.get("error")
+                        err_msg = (
+                            str(raw_err.get("message"))
+                            if isinstance(raw_err, Mapping)
+                            else None
+                        )
+                        panel.finalize_workflow_group(
+                            thread_id,
+                            outcome=str(outcome.get("outcome") or "error"),
+                            error=err_msg,
+                        )
             with suppress(Exception):
                 await self._mount_message(
                     AppMessage(self._format_workflow_outcome(name, outcome))
@@ -19321,6 +19680,13 @@ class DeepAgentsApp(App):
         except Exception as exc:
             logger.warning("Background workflow %s watch failed", run_id, exc_info=True)
             detail = str(exc) or type(exc).__name__
+            if self._lc_thread_id == parent_thread_id:
+                with suppress(Exception):
+                    panel = self._get_subagent_panel()
+                    if panel is not None:
+                        panel.finalize_workflow_group(
+                            thread_id, outcome="error", error=detail
+                        )
             with suppress(Exception):
                 await self._mount_message(
                     ErrorMessage(f"Workflow '{name}' background watch: {detail}")
