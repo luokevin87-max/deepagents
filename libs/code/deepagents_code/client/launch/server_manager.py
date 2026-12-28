@@ -117,6 +117,7 @@ def _scaffold_workspace(work_dir: Path) -> None:
         work_dir,
         graph_ref="deepagents_code.server_graph:make_graph",
         checkpointer_path="./checkpointer.py:create_checkpointer",
+        extra_graphs={"workflow_runner": "deepagents_code.workflow_runner:make_graph"},
     )
 
 

@@ -694,3 +694,98 @@ class TestServerSession:
 
 class TestPreflightValidateMCPConfig:
     """Pre-flight validation of `--mcp-config` raises an actionable error."""
+
+
+class TestMultiGraphLanggraphJson:
+    def test_extra_graphs_merge_and_keep_http_with_disable_mcp(
+        self, tmp_path: Path
+    ) -> None:
+        import json
+
+        from deepagents_code.client.launch.server import generate_langgraph_json
+
+        generate_langgraph_json(
+            tmp_path,
+            extra_graphs={
+                "workflow_runner": "deepagents_code.workflow_runner:make_graph"
+            },
+        )
+        config = json.loads((tmp_path / "langgraph.json").read_text())
+        assert config["graphs"] == {
+            "agent": "deepagents_code.server_graph:make_graph",
+            "workflow_runner": "deepagents_code.workflow_runner:make_graph",
+        }
+        assert config["http"] == {
+            "app": "deepagents_code.offload_api:app",
+            "enable_custom_route_auth": True,
+            "disable_mcp": True,
+        }
+
+    def test_http_gate_uses_graph_set_not_primary_graph_ref(
+        self, tmp_path: Path
+    ) -> None:
+        import json
+
+        from deepagents_code.client.launch.server import generate_langgraph_json
+
+        generate_langgraph_json(
+            tmp_path,
+            graph_ref="custom_pkg.graphs:custom_agent",
+            extra_graphs={"dcode": "deepagents_code.server_graph:make_graph"},
+        )
+        config = json.loads((tmp_path / "langgraph.json").read_text())
+        assert config["http"]["app"] == "deepagents_code.offload_api:app"
+        assert config["http"]["disable_mcp"] is True
+
+        (tmp_path / "langgraph.json").unlink()
+        generate_langgraph_json(
+            tmp_path,
+            graph_ref="custom_pkg.graphs:custom_agent",
+            extra_graphs={"other": "custom_pkg.graphs:other_agent"},
+        )
+        config = json.loads((tmp_path / "langgraph.json").read_text())
+        assert "http" not in config
+
+    def test_extra_graphs_rejects_reserved_or_empty_entries(
+        self, tmp_path: Path
+    ) -> None:
+        from deepagents_code.client.launch.server import generate_langgraph_json
+
+        with pytest.raises(ValueError, match="agent"):
+            generate_langgraph_json(tmp_path, extra_graphs={"agent": "pkg:x"})
+        with pytest.raises(ValueError, match="non-empty"):
+            generate_langgraph_json(tmp_path, extra_graphs={"bad": "  "})
+
+    def test_scaffold_workspace_registers_both_graphs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import json
+
+        from deepagents_code._env_vars import SERVER_ENV_PREFIX
+        from deepagents_code.client.launch.server_manager import _scaffold_workspace
+        from deepagents_code.thread_ownership import OWNER_KEY
+
+        db_path = tmp_path / "sessions.db"
+        monkeypatch.setenv(f"{SERVER_ENV_PREFIX}DB_PATH", str(db_path))
+        _scaffold_workspace(tmp_path)
+
+        config = json.loads((tmp_path / "langgraph.json").read_text())
+        assert config["graphs"] == {
+            "agent": "deepagents_code.server_graph:make_graph",
+            "workflow_runner": "deepagents_code.workflow_runner:make_graph",
+        }
+        assert config["http"]["disable_mcp"] is True
+        assert OWNER_KEY in config["http"]["configurable_headers"]["include"]
+
+    def test_server_cmd_enables_concurrent_run_slots(self, tmp_path: Path) -> None:
+        from deepagents_code.client.launch.server import (
+            _DEFAULT_N_JOBS_PER_WORKER,
+            _build_server_cmd,
+        )
+
+        cmd = _build_server_cmd(
+            tmp_path / "langgraph.json", host="127.0.0.1", port=1234
+        )
+        index = cmd.index("--n-jobs-per-worker")
+        assert int(cmd[index + 1]) >= 2
+        assert int(cmd[index + 1]) == _DEFAULT_N_JOBS_PER_WORKER

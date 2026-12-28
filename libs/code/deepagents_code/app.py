@@ -4326,6 +4326,9 @@ class DeepAgentsApp(App):
         (The initial boot is cleaned up by `run_textual_app` instead.)
         """
 
+        self._workflow_watch_tasks: dict[str, asyncio.Task[None]] = {}
+        """Background watchers for dynamic workflow runs started from this app."""
+
         self._modal_command_tasks: dict[str, asyncio.Task[None]] = {}
         """Detached continuations that drive a confirmation modal.
 
@@ -19068,7 +19071,7 @@ class DeepAgentsApp(App):
             )
 
     async def _handle_workflow_command(self, command: str) -> None:
-        """Handle `/workflow` subcommands: list, validate, save, run.
+        """Handle `/workflow` subcommands: list, validate, save, run, cancel.
 
         Args:
             command: The raw slash command text.
@@ -19091,11 +19094,13 @@ class DeepAgentsApp(App):
                 await self._workflow_save(root, context, name, rest)
             elif subcommand == "run":
                 await self._workflow_run(root, name)
+            elif subcommand == "cancel":
+                await self._workflow_cancel(name)
             else:
                 await self._mount_message(
                     ErrorMessage(
                         "Usage: /workflow [list | validate <name> | "
-                        "save <name> [file] | run <name>]"
+                        "save <name> [file] | run <name> | cancel <name|run_id>]"
                     )
                 )
         except (
@@ -19188,11 +19193,10 @@ class DeepAgentsApp(App):
         )
 
     async def _workflow_run(self, root: Path, name: str) -> None:
-        """Run a saved workflow script in the foreground."""
+        """Start a saved workflow script as a background run."""
         from langchain_quickjs import validate_workflow_script
 
         from deepagents_code import workflow_store
-        from deepagents_code.workflow_runner import run_workflow_for_agent
 
         if not name:
             await self._mount_message(AppMessage("Usage: /workflow run <name>"))
@@ -19208,58 +19212,213 @@ class DeepAgentsApp(App):
         config: RunnableConfig = {"configurable": {"thread_id": thread_id}}
         remote = self._remote_agent()
         if remote is not None:
-            outcome = await remote.arun_workflow(
+            from deepagents_code.workflow_format import declared_workflow_phases
+
+            handle = await remote.astart_workflow(
                 script, workflow_name=name, config=config
             )
-        elif self._agent is not None:
-            snapshot = await self._agent.aget_state(config)
-            state = dict(snapshot.values) if snapshot is not None else {}
-            outcome = await run_workflow_for_agent(
-                self._agent,
-                script,
-                workflow_name=name,
-                state=state,
-                config=config,
+            self._spawn_workflow_watcher(remote, handle)
+            run_id = handle["run_id"]
+            await self._mount_message(
+                AppMessage(
+                    f"Started workflow '{name}' in the background.\n"
+                    f"Run ID: {run_id}\n"
+                    f"Thread ID: {handle['thread_id']}\n"
+                    f"Phases: {declared_workflow_phases(script)}\n"
+                    "Use /workflows for progress or "
+                    f"/workflow cancel {name} to cancel."
+                )
             )
-        else:
+            return
+        await self._run_local_workflow_foreground(name, script, config)
+
+    async def _run_local_workflow_foreground(
+        self,
+        name: str,
+        script: str,
+        config: RunnableConfig,
+    ) -> None:
+        """Fallback for in-process (non-server) local agents."""
+        from deepagents_code.workflow_runner import run_workflow_for_agent
+
+        if self._agent is None:
             await self._mount_message(
                 AppMessage("Connect to a dcode session before running workflows.")
             )
             return
+        snapshot = await self._agent.aget_state(config)
+        state = dict(snapshot.values) if snapshot is not None else {}
+        outcome = await run_workflow_for_agent(
+            self._agent,
+            script,
+            workflow_name=name,
+            state=state,
+            config=config,
+        )
         await self._mount_message(
             AppMessage(self._format_workflow_outcome(name, outcome))
         )
+
+    def _spawn_workflow_watcher(
+        self,
+        remote: RemoteAgent,
+        handle: Mapping[str, Any],
+    ) -> asyncio.Task[None]:
+        """Track one background workflow run in a detached watcher task.
+
+        Uses a plain task rather than `_schedule_off_message_pump` so a
+        long-running workflow neither blocks the message pump nor holds the
+        global modal-command slot. Cancelling the local watcher on app exit
+        never cancels the server-side run.
+
+        Returns:
+            The created watcher task (also stored in `_workflow_watch_tasks`).
+        """
+        run_id = str(handle["run_id"])
+        task = asyncio.create_task(
+            self._watch_background_workflow(remote, dict(handle)),
+            name=f"workflow-watch:{run_id}",
+        )
+        self._workflow_watch_tasks[run_id] = task
+        return task
+
+    async def _watch_background_workflow(
+        self,
+        remote: RemoteAgent,
+        handle: Mapping[str, Any],
+    ) -> None:
+        """Await one background workflow's terminal result and report it."""
+        run_id = str(handle["run_id"])
+        name = str(handle.get("workflow_name") or run_id)
+        thread_id = str(handle["thread_id"])
+        parent_thread_id = str(handle.get("parent_thread_id") or "")
+        open_subagents: set[str] = set()
+
+        def on_subagent_event(event: dict[str, Any]) -> None:
+            sid = event.get("id")
+            phase = event.get("phase")
+            if isinstance(sid, str):
+                if phase == "start":
+                    open_subagents.add(sid)
+                elif phase in {"complete", "error"}:
+                    open_subagents.discard(sid)
+            # Only feed the active thread's panel; switching threads must not
+            # leak old workflow rows into a different conversation's panel.
+            if parent_thread_id and self._lc_thread_id == parent_thread_id:
+                self._on_subagent_event(event)
+
+        try:
+            outcome = await remote.awatch_workflow(
+                run_id,
+                thread_id=thread_id,
+                on_subagent_event=on_subagent_event,
+            )
+            self._refresh_workflow_session_cost(remote, parent_thread_id)
+            with suppress(Exception):
+                await self._mount_message(
+                    AppMessage(self._format_workflow_outcome(name, outcome))
+                )
+        except Exception as exc:
+            logger.warning("Background workflow %s watch failed", run_id, exc_info=True)
+            detail = str(exc) or type(exc).__name__
+            with suppress(Exception):
+                await self._mount_message(
+                    ErrorMessage(f"Workflow '{name}' background watch: {detail}")
+                )
+        finally:
+            # Upstream QuickJS task() emits no terminal event on cancellation;
+            # close only this workflow's still-open rows so panel timers stop.
+            if open_subagents and self._lc_thread_id == parent_thread_id:
+                with suppress(Exception):
+                    panel = self._get_subagent_panel()
+                    if panel is not None:
+                        panel.finalize_running(ids=open_subagents)
+            if self._workflow_watch_tasks.get(run_id) is asyncio.current_task():
+                self._workflow_watch_tasks.pop(run_id, None)
+
+    def _refresh_workflow_session_cost(
+        self,
+        remote: RemoteAgent,
+        parent_thread_id: str,
+    ) -> None:
+        """Push combined session cost (including workflow runs) to the status bar."""
+        if not parent_thread_id or self._lc_thread_id != parent_thread_id:
+            return
+        snapshot = remote.get_cached_session_cost(
+            {"configurable": {"thread_id": parent_thread_id}}
+        )
+        if snapshot is not None:
+            self._set_session_cost(
+                snapshot["total"],
+                thread_id=parent_thread_id,
+                breakdown=snapshot.get("breakdown"),
+            )
+
+    async def _workflow_cancel(self, target: str) -> None:
+        """Cancel one tracked background workflow by name or run id."""
+        if not target:
+            await self._mount_message(
+                AppMessage("Usage: /workflow cancel <name|run_id>")
+            )
+            return
+        remote = self._remote_agent()
+        if remote is None:
+            await self._mount_message(
+                AppMessage("Connect to a dcode session to cancel workflows.")
+            )
+            return
+        from deepagents_code.workflow_format import find_tracked_workflow
+
+        match = find_tracked_workflow(remote.get_workflow_runs(), target)
+        if match is None:
+            await self._mount_message(
+                AppMessage(
+                    f"No tracked background workflow matching '{target}'. "
+                    "Use /workflows to list active runs."
+                )
+            )
+            return
+        result = await remote.acancel_workflow(
+            str(match["run_id"]), thread_id=str(match["thread_id"])
+        )
+        name = match.get("workflow_name") or match["run_id"]
+        status = result.get("status") or "unknown"
+        if result.get("cancelled"):
+            text = f"Cancellation confirmed for workflow '{name}' (status: {status})."
+        else:
+            text = (
+                f"Cancellation requested for workflow '{name}', "
+                f"still converging (status: {status})."
+            )
+        await self._mount_message(AppMessage(text))
+
+    async def _handle_workflows_command(self, command: str) -> None:
+        """Render tracked background workflow runs and their costs."""
+        from deepagents_code.workflow_format import format_workflow_runs
+
+        await self._mount_message(UserMessage(command))
+        remote = self._remote_agent()
+        runs = remote.get_workflow_runs() if remote is not None else []
+        if not runs:
+            await self._mount_message(
+                AppMessage(
+                    "No background workflow runs in this session. "
+                    "Start one with /workflow run <name>."
+                )
+            )
+            return
+        await self._mount_message(AppMessage(format_workflow_runs(runs)))
 
     @staticmethod
     def _format_workflow_outcome(name: str, outcome: Mapping[str, Any]) -> str:
         """Render a workflow result envelope as chat text.
 
         Returns:
-            A multi-line summary with phases, result, or error details.
+            A multi-line summary from `workflow_format.format_workflow_outcome`.
         """
-        phases = outcome.get("phases") or []
-        phase_line = " → ".join(str(phase) for phase in phases) or "(none)"
-        if outcome.get("outcome") == "success":
-            rendered = json.dumps(outcome.get("result"), ensure_ascii=False)
-            return (
-                f"Workflow '{name}' completed.\n"
-                f"Phases: {phase_line}\n"
-                f"Result: {rendered}"
-            )
-        error = outcome.get("error")
-        error_type = "Error"
-        detail = str(error)
-        if isinstance(error, Mapping):
-            error_type = str(error.get("type") or "Error")
-            detail = str(error.get("message") or "")
-            rule = error.get("rule")
-            if rule:
-                detail = f"{detail} (rule: {rule})"
-        return (
-            f"Workflow '{name}' failed ({error_type}).\n"
-            f"Phases: {phase_line}\n"
-            f"Error: {detail}"
-        )
+        from deepagents_code.workflow_format import format_workflow_outcome
+
+        return format_workflow_outcome(name, outcome)
 
     async def _handle_command(self, command: str) -> None:
         """Handle a slash command.
@@ -19387,6 +19546,8 @@ class DeepAgentsApp(App):
             await self._handle_rubric_command(command)
         elif cmd == "/workflow" or cmd.startswith("/workflow "):
             await self._handle_workflow_command(command)
+        elif cmd == "/workflows":
+            await self._handle_workflows_command(command)
         elif cmd in {"/clear", "/force-clear"}:
             from deepagents_code.hooks.models.domain import (
                 SessionEndCause,
@@ -21358,7 +21519,9 @@ class DeepAgentsApp(App):
 
     async def on_unmount(self) -> None:
         """Allow bounded background cleanup and restore the terminal title."""
-        tasks = list(self._thread_name_tasks.values())
+        tasks = list(self._thread_name_tasks.values()) + list(
+            self._workflow_watch_tasks.values()
+        )
         for task in tasks:
             task.cancel()
         self._terminal_title.restore()

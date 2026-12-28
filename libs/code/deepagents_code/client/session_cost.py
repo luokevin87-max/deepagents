@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
 
 if TYPE_CHECKING:
@@ -36,6 +36,11 @@ class SessionCostTracker:
 
     side_breakdown: CostBreakdown | None = None
     """Newest cumulative side-question usage and costs, if reported."""
+
+    workflow_costs: dict[str, tuple[float, CostBreakdown | None]] = field(
+        default_factory=dict
+    )
+    """Background workflow spend keyed by run_id so each run counts once."""
 
     def update_graph(self, total: object, breakdown: object) -> bool:
         """Adopt a main-task total without replacing newer streamed usage.
@@ -76,6 +81,38 @@ class SessionCostTracker:
         ):
             self.side_breakdown = incoming
 
+    def record_workflow_cost(
+        self,
+        run_id: str,
+        total: object,
+        breakdown: object = None,
+    ) -> bool:
+        """Record cumulative background-workflow spend for one run idempotently.
+
+        Later reports for the same `run_id` replace (rather than add to) earlier
+        provisional totals, so streaming updates plus a final reconciliation
+        contribute each workflow run's spend exactly once.
+
+        Args:
+            run_id: Background workflow run identifier.
+            total: Cumulative USD spend attributed to that run so far.
+            breakdown: Optional structured usage reported with that total.
+
+        Returns:
+            Whether the report was valid and recorded.
+        """
+        if not run_id or isinstance(total, bool) or not isinstance(total, int | float):
+            return False
+        if not math.isfinite(total) or total < 0:
+            return False
+        self.workflow_costs[run_id] = (
+            float(total),
+            cast("CostBreakdown", breakdown)
+            if isinstance(breakdown, Mapping)
+            else None,
+        )
+        return True
+
     def snapshot(self, *, cached: bool = False) -> SessionCost | None:
         """Combine subtotals only when producing a presentation value.
 
@@ -83,20 +120,31 @@ class SessionCostTracker:
             cached: Preserve provisional usage because graph state was unavailable.
 
         Returns:
-            Display totals, or `None` when neither source has reported usage.
+            Display totals, or `None` when no source has reported usage.
         """
         from deepagents_code.cost_tracking import _merge_cost_breakdowns
 
-        if self.graph_total is None and self.side_breakdown is None:
+        if (
+            self.graph_total is None
+            and self.side_breakdown is None
+            and not self.workflow_costs
+        ):
             return None
         side = self.side_breakdown
+        breakdown = (
+            _merge_cost_breakdowns(self.graph_breakdown, side)
+            if side is not None
+            else self.graph_breakdown
+        )
+        workflow_total = 0.0
+        for amount, item_breakdown in self.workflow_costs.values():
+            workflow_total += amount
+            if item_breakdown is not None:
+                breakdown = _merge_cost_breakdowns(breakdown, item_breakdown)
         return {
             "total": (self.graph_total or 0.0)
-            + (side["total_cost_usd"] if side else 0),
-            "breakdown": (
-                _merge_cost_breakdowns(self.graph_breakdown, side)
-                if side is not None
-                else self.graph_breakdown
-            ),
+            + (side["total_cost_usd"] if side else 0)
+            + workflow_total,
+            "breakdown": breakdown,
             "cached": cached,
         }

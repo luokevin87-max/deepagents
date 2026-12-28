@@ -21,6 +21,9 @@ WORKFLOWS_DIRNAME = "workflows"
 WORKFLOW_SUFFIX = ".js"
 """File extension of workflow scripts."""
 
+WORKFLOW_RUNNER_GRAPH_ID = "workflow_runner"
+"""Registered graph id that executes workflow scripts in background runs."""
+
 _MAX_NAME_LENGTH = 64
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
