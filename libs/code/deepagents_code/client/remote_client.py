@@ -619,6 +619,53 @@ class RemoteAgent:
         msg = "Side-question stream ended before the answer was complete."
         raise RuntimeError(msg)
 
+    async def arun_workflow(
+        self,
+        script: str,
+        *,
+        workflow_name: str,
+        config: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Run a workflow script in the foreground on the server.
+
+        Args:
+            script: Full JavaScript workflow script text.
+            workflow_name: Workflow name; must match `meta.name` in the script.
+            config: Configuration identifying the main conversation thread.
+
+        Returns:
+            The workflow result envelope (`outcome`, `result`, `phases`,
+            `error`, ...).
+
+        Raises:
+            RuntimeError: If the server does not support `/workflow` or rejects
+                the run.
+            TypeError: If the response is malformed.
+        """
+        from langgraph_sdk.errors import NotFoundError
+
+        thread_id = _require_thread_id(config)
+        workspace = await self._workspace_for_thread(config)
+        await self.aensure_thread(dict(config))
+        payload: dict[str, object] = {
+            "script": script,
+            "workflow_name": workflow_name,
+            "workspace": workspace,
+        }
+        path = f"/dcode/threads/{thread_id}/workflows/run"
+        try:
+            response = await self._get_graph().client.http.post(path, json=payload)
+        except NotFoundError as exc:
+            msg = (
+                "This server does not support /workflow. "
+                "Update the built-in dcode server."
+            )
+            raise RuntimeError(msg) from exc
+        if not isinstance(response, dict):
+            msg = "Invalid workflow response from the server."
+            raise TypeError(msg)
+        return response
+
     def _cost_tracker(self, thread_id: str) -> SessionCostTracker:
         return self._session_costs.setdefault(thread_id, SessionCostTracker())
 
