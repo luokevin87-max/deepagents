@@ -245,6 +245,26 @@ class TestReset:
             assert rec_a.status == "done"  # already finished — untouched
             assert rec_b.status == "cancelled"  # in-flight — cancelled
 
+    async def test_finalize_running_ids_scopes_cancellation(self) -> None:
+        """Only rows in `ids` are cancelled; other running rows keep ticking."""
+        async with PanelApp().run_test() as pilot:
+            panel = pilot.app.query_one(SubagentPanel)
+            panel.on_subagent_event(_start("wf-a", "e1"))
+            panel.on_subagent_event(_start("main-b", "e2"))
+            await pilot.pause()
+
+            panel.finalize_running(ids={"wf-a"})
+
+            assert panel._phases["e1"].records["wf-a"].status == "cancelled"
+            assert panel._phases["e2"].records["main-b"].status == "running"
+            assert panel._any_running()
+
+            panel.finalize_running(ids={"wf-a"})
+            assert panel._phases["e2"].records["main-b"].status == "running"
+
+            panel.finalize_running()
+            assert not panel._any_running()
+
     async def test_prepare_turn_clears_stuck_running_rows(self) -> None:
         async with PanelApp().run_test() as pilot:
             panel = pilot.app.query_one("#panel", SubagentPanel)

@@ -47,7 +47,6 @@ from deepagents_code.server_graph import (
     _validate_workspace_runtime,
     _workspace_runtime as get_server_runtime,
 )
-from deepagents_code.workflow_api import workflow_run
 from deepagents_code.workspace import (
     WorkspaceConflictError,
     bind_thread_workspace,
@@ -1490,12 +1489,6 @@ app = Starlette(
         Route(
             "/dcode/threads/{thread_id:str}/btw",
             btw,
-            methods=["POST"],
-            include_in_schema=False,
-        ),
-        Route(
-            "/dcode/threads/{thread_id:str}/workflows/run",
-            workflow_run,
             methods=["POST"],
             include_in_schema=False,
         ),

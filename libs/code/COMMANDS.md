@@ -8,7 +8,7 @@ Regenerate this file with `make commands-catalog` after changing command names,
 aliases, descriptions, visibility, or hidden-command metadata.
 
 
-## Public (48)
+## Public (49)
 
 | Command | Aliases | Description |
 | --- | --- | --- |
@@ -58,7 +58,8 @@ aliases, descriptions, visibility, or hidden-command metadata.
 | `/update` |  | Check for and install updates |
 | `/version` | `/about` | Show version information |
 | `/vim` |  | Toggle Vim keybindings for input prompts |
-| `/workflow` |  | Save, validate, and run JavaScript workflow scripts |
+| `/workflow` |  | Save, validate, run, and cancel JavaScript workflow scripts |
+| `/workflows` |  | List background workflow runs, phases, and costs |
 | `/yolo` |  | Switch to YOLO approval mode (no review) |
 
 ## Hidden (2)

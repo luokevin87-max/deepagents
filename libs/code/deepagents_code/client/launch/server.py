@@ -55,8 +55,9 @@ never a typed-in address — so it deliberately avoids binding the well-known
 """
 
 _DCODE_GRAPH_REF = "deepagents_code.server_graph:make_graph"
-"""Built-in graph reference. Also gates registration of the offload HTTP app:
-a custom `graph_ref` gets no `http` block and does not support `/offload`."""
+"""Built-in graph reference. Gates registration of the offload HTTP app: when
+neither `graph_ref` nor any `extra_graphs` entry references it, the config omits
+the `http` block and does not support `/offload`."""
 
 _HEALTH_POLL_INTERVAL_LOCAL = 0.1
 
@@ -224,25 +225,29 @@ def generate_langgraph_json(
     env_file: str | None = None,
     checkpointer_path: str | None = None,
     auth_path: str | None = None,
+    extra_graphs: Mapping[str, str] | None = None,
 ) -> Path:
     """Generate a `langgraph.json` config file for `langgraph dev`.
 
-    Registers the interactive `agent` graph and dcode's custom HTTP operations,
-    which opt into LangGraph's route-auth layer (`enable_custom_route_auth`) so a
-    deployment that configures auth gates them. Production runs `noop` auth and
-    relies on the loopback bind, so that gate is inert there -- see
-    `auth_path` below and THREAT_MODEL.md TB10. `/offload` is served by that
-    backend boundary rather than exposed as another client-addressable graph.
+    Registers the interactive `agent` graph plus any `extra_graphs` and dcode's
+    custom HTTP operations (when the dcode graph is among the registered graphs).
+    The HTTP operations opt into LangGraph's route-auth layer
+    (`enable_custom_route_auth`) so a deployment that configures auth gates them.
+    Production runs `noop` auth and relies on the loopback bind, so that gate is
+    inert there -- see `auth_path` below and THREAT_MODEL.md TB10. `/offload` is
+    served by that backend boundary rather than exposed as another
+    client-addressable graph.
 
-    The built-in graph also disables LangGraph's `/mcp` endpoint, which offers
-    graphs as MCP tools and which no dcode client calls.
+    Whenever the dcode graph is registered, LangGraph's `/mcp` endpoint stays
+    disabled (`disable_mcp: True`), because it would offer those graphs as MCP
+    tools and no dcode client calls it.
 
     Args:
         output_dir: Directory to write the config file.
         graph_ref: Python "module:attribute" reference to the graph, where the
             attribute is a graph factory (e.g. `make_graph`) or a graph object.
-            Custom graphs omit the built-in offload service, so `/offload` is
-            unsupported when one is supplied.
+            Without the built-in dcode graph in `graphs`, the custom offload
+            service is omitted.
         env_file: Optional path to an env file.
         checkpointer_path: Import path to an async context manager that yields a
             `BaseCheckpointSaver`. When set, the server persists checkpoint data
@@ -252,15 +257,32 @@ def generate_langgraph_json(
             `LANGGRAPH_AUTH_TYPE=noop` and no auth backend; this exists so
             tests can prove `enable_custom_route_auth` gates the operation
             routes when a deployment *does* configure one.
+        extra_graphs: Additional graph names mapped to their Python
+            "module:attribute" factory references, merged alongside `agent`.
+            Must not override `agent` or use empty names/references.
 
     Returns:
         Path to the generated config file.
+
+    Raises:
+        ValueError: If an `extra_graphs` name is empty, overrides `agent`, or a
+            reference is empty.
     """
+    graphs: dict[str, str] = {"agent": graph_ref}
+    for name, ref in (extra_graphs or {}).items():
+        if not name or name == "agent":
+            msg = f"extra_graphs cannot use empty or reserved graph name {name!r}"
+            raise ValueError(msg)
+        if not isinstance(ref, str) or not ref.strip():
+            msg = f"extra_graphs reference for {name!r} must be a non-empty string"
+            raise ValueError(msg)
+        graphs[name] = ref
+
     config: dict[str, Any] = {
         "dependencies": ["."],
-        "graphs": {"agent": graph_ref},
+        "graphs": graphs,
     }
-    if graph_ref == _DCODE_GRAPH_REF:
+    if _DCODE_GRAPH_REF in graphs.values():
         config["http"] = {
             "app": "deepagents_code.offload_api:app",
             "enable_custom_route_auth": True,
@@ -412,6 +434,15 @@ async def wait_for_server_healthy(
 # ---------------------------------------------------------------------------
 
 
+_DEFAULT_N_JOBS_PER_WORKER = 10
+"""Concurrent run slots for `langgraph dev` (matches `langgraph_api` default).
+
+`langgraph dev` otherwise forces `N_JOBS_PER_WORKER=1`, which serializes a
+background `workflow_runner` run ahead of new turns on the main conversation
+thread and defeats background execution.
+"""
+
+
 def _build_server_cmd(config_path: Path, *, host: str, port: int) -> list[str]:
     """Build the `langgraph dev` command line.
 
@@ -432,6 +463,8 @@ def _build_server_cmd(config_path: Path, *, host: str, port: int) -> list[str]:
         host,
         "--port",
         str(port),
+        "--n-jobs-per-worker",
+        str(_DEFAULT_N_JOBS_PER_WORKER),
         "--no-browser",
         "--no-reload",
         "--config",

@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _RUN_CANCEL_WAIT_SECONDS = 10.0
+
 _RECOVERY_TRACE_HEADERS = {"x-deepagents-recovery": "interrupt"}
 """Per-run cancel wait. Picked so a stuck server-side run can't hang the UI on
 Esc for more than ~10s, while leaving room for an actually-cancelling run to
@@ -382,6 +383,23 @@ class RemoteAgent:
         self._workspace_config_fingerprint: str | None = None
         self._workspace_cwd: str | None = None
         self._session_costs: dict[str, SessionCostTracker] = {}
+        from deepagents_code.client.workflow_runs import WorkflowRunBridge
+
+        self._workflow_bridge = WorkflowRunBridge(
+            client_getter=lambda: self._get_graph()._validate_client(),
+            ensure_thread=self.aensure_thread,
+            workspace_for_thread=self._workspace_for_thread,
+            bind_workspace=self._request_workspace,
+            prepare_mutation=self._prepare_mutation,
+            ownership_headers=self._ownership_headers,
+            cost_tracker=self._cost_tracker,
+            ownership_tokens=self._ownership_tokens,
+            local_ownership=self._local_ownership,
+            graph_name=self._graph_name,
+            cancel_wait_seconds=_RUN_CANCEL_WAIT_SECONDS,
+            fallback_cwd=lambda: self._workspace_cwd,
+        )
+        self._workflow_runs = self._workflow_bridge.runs
         # Servers without the usage route return 404 every time; stop asking.
         self._usage_route_missing = False
 
@@ -625,46 +643,119 @@ class RemoteAgent:
         *,
         workflow_name: str,
         config: Mapping[str, Any],
+        budget: Mapping[str, Any] | None = None,
+        inputs: object = None,
     ) -> dict[str, Any]:
-        """Run a workflow script in the foreground on the server.
+        """Start a workflow in the background and await its result envelope.
 
         Args:
             script: Full JavaScript workflow script text.
             workflow_name: Workflow name; must match `meta.name` in the script.
             config: Configuration identifying the main conversation thread.
+            budget: Optional `WorkflowBudget` overrides.
+            inputs: Optional JSON-serializable value exposed as `input`.
 
         Returns:
-            The workflow result envelope (`outcome`, `result`, `phases`,
-            `error`, ...).
-
-        Raises:
-            RuntimeError: If the server does not support `/workflow` or rejects
-                the run.
-            TypeError: If the response is malformed.
+            The terminal workflow result envelope with `cost` populated.
         """
-        from langgraph_sdk.errors import NotFoundError
+        return await self._workflow_bridge.run_workflow(
+            script,
+            workflow_name=workflow_name,
+            config=config,
+            budget=budget,
+            inputs=inputs,
+        )
 
-        thread_id = _require_thread_id(config)
-        workspace = await self._workspace_for_thread(config)
-        await self.aensure_thread(dict(config))
-        payload: dict[str, object] = {
-            "script": script,
-            "workflow_name": workflow_name,
-            "workspace": workspace,
-        }
-        path = f"/dcode/threads/{thread_id}/workflows/run"
-        try:
-            response = await self._get_graph().client.http.post(path, json=payload)
-        except NotFoundError as exc:
-            msg = (
-                "This server does not support /workflow. "
-                "Update the built-in dcode server."
-            )
-            raise RuntimeError(msg) from exc
-        if not isinstance(response, dict):
-            msg = "Invalid workflow response from the server."
-            raise TypeError(msg)
-        return response
+    async def astart_workflow(
+        self,
+        script: str,
+        *,
+        workflow_name: str,
+        config: Mapping[str, Any],
+        budget: Mapping[str, Any] | None = None,
+        inputs: object = None,
+    ) -> dict[str, Any]:
+        """Start a workflow script as a background run and return immediately.
+
+        Args:
+            script: Full JavaScript workflow script text.
+            workflow_name: Workflow name matching `meta.name`.
+            config: Config identifying the parent (main) conversation thread.
+            budget: Optional `WorkflowBudget` overrides.
+            inputs: Optional JSON-serializable input exposed as global `input`.
+
+        Returns:
+            Handle dict with `run_id`, background `thread_id`, `workflow_name`,
+            `parent_thread_id`, and initial `status`.
+        """
+        return await self._workflow_bridge.astart_workflow(
+            script,
+            workflow_name=workflow_name,
+            config=config,
+            budget=budget,
+            inputs=inputs,
+        )
+
+    async def awatch_workflow(
+        self,
+        run_id: str,
+        *,
+        thread_id: str | None = None,
+        on_subagent_event: Callable[[dict[str, Any]], None] | None = None,
+        on_phase_event: Callable[[dict[str, Any]], None] | None = None,
+        wait_timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Watch one background workflow run and return its result envelope.
+
+        Args:
+            run_id: Background run id returned by `astart_workflow`.
+            thread_id: Background thread id; defaults to tracked handle's id.
+            on_subagent_event: Optional callback for native `subagent` events.
+            on_phase_event: Optional callback for `workflow_phase` events.
+            wait_timeout: Maximum watch duration in seconds; defaults from budget.
+
+        Returns:
+            Final workflow result envelope with `cost`, `run_id` and `thread_id`.
+        """
+        return await self._workflow_bridge.awatch_workflow(
+            run_id,
+            thread_id=thread_id,
+            on_subagent_event=on_subagent_event,
+            on_phase_event=on_phase_event,
+            wait_timeout=wait_timeout,
+        )
+
+    async def acancel_workflow(
+        self,
+        run_id: str,
+        *,
+        thread_id: str | None = None,
+        wait_timeout: float = _RUN_CANCEL_WAIT_SECONDS,
+    ) -> dict[str, Any]:
+        """Request cancellation of a background workflow run via `runs.cancel`.
+
+        Args:
+            run_id: Background run id to cancel.
+            thread_id: Background thread id; defaults to tracked handle's id.
+            wait_timeout: Maximum seconds to wait for cancellation convergence.
+
+        Returns:
+            Dict with `run_id`, `thread_id`, latest `status`, and `cancelled`.
+        """
+        return await self._workflow_bridge.acancel_workflow(
+            run_id,
+            thread_id=thread_id,
+            wait_timeout=wait_timeout,
+        )
+
+    def get_workflow_runs(self) -> list[dict[str, Any]]:
+        """Return snapshots of workflow runs tracked by this client.
+
+        Returns:
+            List of run info dicts (`run_id`, `thread_id`, `workflow_name`,
+            `status`, `phases`, `current_phase`, `cost_usd`, `cancelled`).
+        """
+        return self._workflow_bridge.get_workflow_runs()
 
     def _cost_tracker(self, thread_id: str) -> SessionCostTracker:
         return self._session_costs.setdefault(thread_id, SessionCostTracker())

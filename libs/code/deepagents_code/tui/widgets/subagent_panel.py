@@ -35,6 +35,8 @@ from deepagents_code.tui.widgets.loading import Spinner
 from deepagents_code.unicode_security import sanitize_control_chars
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     from textual import events
     from textual.app import ComposeResult
     from textual.timer import Timer
@@ -599,26 +601,36 @@ class SubagentPanel(Vertical):
         self._stop_timer()
         self.remove_class("-visible")
 
-    def finalize_running(self) -> None:
-        """Mark any still-running subagents as cancelled and stop ticking.
+    def finalize_running(self, *, ids: Collection[str] | None = None) -> None:
+        """Mark still-running subagents as cancelled and stop ticking if idle.
 
         Called when a turn is interrupted: the QuickJS bridge does not emit
         terminal events for `asyncio.CancelledError` (a BaseException, so it
         bypasses the bridge's `except Exception`), which would otherwise leave
         rows spinning forever. Freezes each affected row's elapsed time.
+
+        Args:
+            ids: When given, only finalize running rows with these subagent ids
+                (for example rows belonging to one background workflow run).
+                Other runs' still-running rows and timers are left untouched.
+                `None` preserves the original finalize-all behavior.
         """
         changed = False
         for phase in self._phases.values():
             for record in phase.records.values():
-                if record.status == "running":
-                    record.status = "cancelled"
-                    if record.duration_ms is None:
-                        record.duration_ms = int(record.elapsed_seconds() * 1000)
-                    changed = True
+                if record.status != "running":
+                    continue
+                if ids is not None and record.id not in ids:
+                    continue
+                record.status = "cancelled"
+                if record.duration_ms is None:
+                    record.duration_ms = int(record.elapsed_seconds() * 1000)
+                changed = True
         if not changed:
             return
-        self._stop_timer()
-        self.expanded = False
+        if not self._any_running():
+            self._stop_timer()
+            self.expanded = False
         self._refresh()
 
     def _show(self) -> None:
