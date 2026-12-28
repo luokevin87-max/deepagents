@@ -139,6 +139,7 @@
 | C12 | AsyncSubAgentMiddleware | Manages background tasks on remote LangGraph server deployments via LangGraph SDK | framework-controlled | No (opt-in, added when `AsyncSubAgent` specs are provided) | `middleware/async_subagents.py:AsyncSubAgentMiddleware`, `_build_launch_tool`, `_build_check_tool` |
 | C13 | BaseSandbox | Base class for sandboxed backends; implements file ops via `execute()` + base64-encoded parameters | framework-controlled | No (abstract) | `backends/sandbox.py:BaseSandbox.read`, `BaseSandbox.write`, `BaseSandbox.edit` |
 | C14 | FilesystemMiddleware | Creates file/shell tools from backend; controls which tools are exposed to the agent | framework-controlled | **Yes** (always added) | `middleware/filesystem.py:FilesystemMiddleware._create_execute_tool` |
+| C15 | SceneMemoryMiddleware | Persists scene run plans, todos, and tool-call trails to backend memory paths; updates scene memory run receipts | framework-controlled | No (opt-in, user `middleware=[...]`) | `middleware/scene_memory.py:SceneMemoryMiddleware.before_agent`, `after_agent`, `record_run_receipt` |
 
 ---
 

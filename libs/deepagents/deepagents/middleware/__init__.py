@@ -70,6 +70,12 @@ from deepagents.middleware.rubric import (
     RubricResult,
     RubricState,
 )
+from deepagents.middleware.scene_memory import (
+    SceneMemoryEntry,
+    SceneMemoryMiddleware,
+    SceneMemoryState,
+    SceneMemoryStore,
+)
 from deepagents.middleware.skills import SkillMetadata, SkillsMiddleware, SkillsState, SkillToolResolver
 from deepagents.middleware.subagents import (
     CompiledSubAgent,
@@ -106,6 +112,10 @@ __all__ = [
     "RubricMiddleware",
     "RubricResult",
     "RubricState",
+    "SceneMemoryEntry",
+    "SceneMemoryMiddleware",
+    "SceneMemoryState",
+    "SceneMemoryStore",
     "SkillMetadata",
     "SkillToolResolver",
     "SkillsMiddleware",
