@@ -18,7 +18,7 @@
 | 编号 | 主题 | 优先级 | 状态 | 核心结论 |
 |---|---|---|---|---|
 | 01 | [记忆系统与离线巩固](01-记忆系统与离线巩固.md) | P0 | 已分析 v3 | deepagents 有两套成熟的**外部知识**整理机制（代码 wiki、文档知识 wiki），但**没有任何一处以业务场景为组织键沉淀智能体自己的运行时经验**。经验三要素（计划/过程/结果）分散三处且都不完整，场景键根本不存在。子项 OP-01.1、01.9 ~ 01.16 |
-| 02 | [动态工作流后台 Run](02-动态工作流后台Run.md) | P1 | 已设计 v3（含 §12 最新基线对齐，未实现） | 把 Claude Code 式动态工作流落到 deepagents：脚本一等对象 + 独立 thread 后台 run + 阶段契约。三个硬阻塞（多图注册 / `task` 依赖活 `ToolRuntime` / 事件与成本桥）与 M1–M4 落地顺序已定，尚未实现 |
+| 02 | [动态工作流后台 Run](02-动态工作流后台Run.md) | P1 | M1 已合入 main（PR #6）；M2–M4 已设计 v3 待实现 | 把 Claude Code 式动态工作流落到 deepagents：脚本一等对象 + 独立 thread 后台 run + 阶段契约。三个硬阻塞（多图注册 / `task` 依赖活 `ToolRuntime` / 事件与成本桥）与 M1–M4 落地顺序已定；M1 已落脚本存储、meta 校验、`run_workflow` 内核与前台 `/workflow` 命令，尚未实现后台 run |
 | 03 | [Agent Server 层架构设计](03-Agent Server架构设计.html) | — | 背景资料 | 业务智能体平台的 Agent Server 层设计：七职责域、数据面六层、控制面四件；内网私有化、FastAPI + langgraph + checkpoint-postgres、HITL 端到端透传。作为 04 的关联上下文 |
 | 04 | [评测与可观测能力调研](04-评测与可观测能力调研.md) | P1 | 已调研 | `deep` 档一手调研：观测是数据面旁路，评测是控制面第五件；10–15 条 case 的「降幅 ≤5%」在统计上无分辨力；步骤级自动归因准确率仅 14.2%，不应写进设计 |
 | 05 | [死循环与异常拦截](05-死循环与异常拦截.md) | P0/P1 | P0（PR #1）与 P1（PR #4）均已实现并合入 main（P1 默认阈值待 eval 标定） | `deep` 档调研（`docs/research/2026-12-21-...`）支撑：默认 `recursion_limit=9999` 等于无护栏、默认栈无任何调用限制。P0 用现成 Limit middleware 配置级补护栏 + 异常分层文档化；P1 新增无进展检测中间件。挂载位固定用户 `middleware=[...]`，不动核心 |
@@ -46,6 +46,7 @@
 
 - **整体落地归档（2026-12-25）**：补入两份 12-25 计划、`tickets/optimization-portfolio/`（22 张主票）与 `02` 的 §12 最新官方源码对齐备注；票 01（PR #2）、票 02（PR #1）已合入 `main`，05 状态更新为「P0 已实现并合入 main，P1 待实现」。
 - **票 03 合入（2026-12-25）**：05 P1 `NoProgressMiddleware` 合入 `main`（PR #4）；票 03 状态回写（eval 标定与默认阈值校准留作后续可选项），05 更新为 P0+P1 均已实现，下一批推进票 04 与票 12。
+- **票 04 合入（2026-12-28）**：02 动态工作流 M1 合入 `main`（PR #6）：`.deepagents/workflows` 存储（`workflow_store`）、`_workflow_meta` 静态解析与白名单校验、`langchain_quickjs` 的 `run_workflow`/`arun_workflow` 内核（复用 `_Slot` task 桥、`phase()` 前进校验与治理错误粘性、`max_tasks`/`max_wall_clock` 预算与 `dry_run`），以及 CLI `/workflow list|validate|save|run`（前台经服务端路由 `/dcode/threads/{thread_id}/workflows/run` 执行，M2 切后台）。注：fork 的 GitHub Actions 被 GitHub 按使用量规模自动停用，本 PR 以本地全量 ruff/ty 与单测验证。下一批推进票 05 与票 12。
 
 ## 优先级口径
 
