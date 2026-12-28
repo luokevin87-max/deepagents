@@ -637,6 +637,73 @@ class RemoteAgent:
         msg = "Side-question stream ended before the answer was complete."
         raise RuntimeError(msg)
 
+    async def adraft_workflow(
+        self,
+        goal: str,
+        *,
+        workflow_name: str | None = None,
+        config: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Draft a workflow via server-side model, static check, and dry-run.
+
+        The server never writes `.deepagents/workflows/`; callers persist the
+        returned script only after the user approves it.
+
+        Args:
+            goal: Natural-language workflow goal.
+            workflow_name: Optional explicit workflow name (`meta.name`).
+            config: Configuration identifying the parent conversation thread.
+
+        Returns:
+            Draft result dict (`ok`, `workflow_name`, `script`, `phases`,
+            `attempts`, `rewrites`, `errors`, `dry_run`, and `plan` on success).
+
+        Raises:
+            RuntimeError: If the server rejects the request or fails to draft.
+            TimeoutError: If drafting exceeds the client wait budget.
+            TypeError: If the server returns a malformed response.
+        """  # noqa: DOC502 — raised by draft() and asyncio.wait_for
+        from langgraph_sdk.errors import APIStatusError, NotFoundError
+
+        thread_id = _require_thread_id(config)
+        workspace = await self._workspace_for_thread(config)
+        await self.aensure_thread(dict(config))
+        payload: dict[str, object] = {"workspace": workspace, "goal": goal}
+        if workflow_name is not None:
+            payload["name"] = workflow_name
+
+        async def draft() -> dict[str, Any]:
+            try:
+                return await self._get_graph().client.http.post(
+                    f"/dcode/threads/{thread_id}/workflows/draft",
+                    json=payload,
+                )
+            except NotFoundError as exc:
+                msg = (
+                    "This server does not support /workflow draft. "
+                    "Update or restart the built-in dcode server."
+                )
+                raise RuntimeError(msg) from exc
+            except APIStatusError as exc:
+                body = exc.body
+                detail = body.get("detail") if isinstance(body, dict) else None
+                msg = (
+                    str(detail)
+                    if detail
+                    else "Workflow draft failed on the server; retry."
+                )
+                raise RuntimeError(msg) from exc
+
+        response = await asyncio.wait_for(draft(), timeout=560)
+        if (
+            not isinstance(response, dict)
+            or not isinstance(response.get("ok"), bool)
+            or not isinstance(response.get("script"), str)
+        ):
+            msg = "Invalid workflow draft response from the server."
+            raise TypeError(msg)
+        return response
+
     async def arun_workflow(
         self,
         script: str,

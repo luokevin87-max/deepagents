@@ -19071,7 +19071,7 @@ class DeepAgentsApp(App):
             )
 
     async def _handle_workflow_command(self, command: str) -> None:
-        """Handle `/workflow` subcommands: list, validate, save, run, resume, cancel.
+        """Handle `/workflow` subcommands: draft, list, validate, save, run, etc.
 
         Args:
             command: The raw slash command text.
@@ -19083,13 +19083,18 @@ class DeepAgentsApp(App):
 
         await self._mount_message(UserMessage(command))
         assume_yes = "--yes" in command.split()[1:]
-        clean_parts = [p for p in command.strip().split(maxsplit=3) if p != "--yes"]
+        clean_parts = [p for p in command.strip().split() if p != "--yes"]
         clean_cmd = " ".join(clean_parts)
         subcommand, name, rest = self._parse_workflow_command(clean_cmd)
         context = ProjectContext.from_user_cwd(self._cwd)
         root = context.project_root or context.user_cwd
         try:
-            if subcommand == "list":
+            if subcommand == "draft":
+                draft_name, goal = self._parse_workflow_draft_args(clean_cmd)
+                await self._workflow_draft(
+                    root, goal, name=draft_name, assume_yes=assume_yes
+                )
+            elif subcommand == "list":
                 await self._mount_workflow_list(root)
             elif subcommand == "validate":
                 await self._workflow_validate(root, name)
@@ -19104,7 +19109,8 @@ class DeepAgentsApp(App):
             else:
                 await self._mount_message(
                     ErrorMessage(
-                        "Usage: /workflow [list | validate <name> | "
+                        "Usage: /workflow [list | draft <goal> | "
+                        "draft <name> <goal> [--yes] | validate <name> | "
                         "save <name> [file] | run <name> [--yes] | "
                         "resume <name|run_id> [--yes] | cancel <name|run_id>]"
                     )
@@ -19117,6 +19123,30 @@ class DeepAgentsApp(App):
             TypeError,
         ) as exc:
             await self._mount_message(ErrorMessage(str(exc)))
+
+    @staticmethod
+    def _parse_workflow_draft_args(command: str) -> tuple[str | None, str]:
+        """Parse `/workflow draft` into `(optional_name, goal)`.
+
+        Accepts both `/workflow draft <goal>` (model infers `meta.name`) and
+        `/workflow draft <name> <goal>` (explicit name stem).
+
+        Returns:
+            Explicit workflow name (or `None`) and the natural-language goal.
+        """
+        from deepagents_code import workflow_store
+
+        prefix = "/workflow draft"
+        arg_text = command.strip()[len(prefix) :].strip()
+        first, separator, remainder = arg_text.partition(" ")
+        if separator and remainder.strip():
+            try:
+                workflow_store.validate_workflow_name(first)
+            except workflow_store.WorkflowStoreError:
+                pass
+            else:
+                return first, remainder.strip()
+        return None, arg_text
 
     @staticmethod
     def _parse_workflow_command(command: str) -> tuple[str, str, str]:
@@ -19359,9 +19389,15 @@ class DeepAgentsApp(App):
         return bool(self.is_running)
 
     async def _confirm_workflow_plan(
-        self, plan: Mapping[str, Any], *, heading: str | None = None
+        self,
+        plan: Mapping[str, Any],
+        *,
+        heading: str | None = None,
+        title: str | None = None,
+        help_text: str | None = None,
+        extra_text: str | None = None,
     ) -> bool:
-        """Push the pre-run approval modal and return the user's decision.
+        """Push the pre-run or draft-save approval modal for a decision.
 
         Returns:
             `True` if the user approved, `False` on cancel or timeout.
@@ -19373,13 +19409,166 @@ class DeepAgentsApp(App):
         try:
             confirmed = await asyncio.wait_for(
                 self._push_screen_wait(
-                    WorkflowLaunchConfirmScreen(plan, heading=heading)
+                    WorkflowLaunchConfirmScreen(
+                        plan,
+                        heading=heading,
+                        title=title,
+                        help_text=help_text,
+                        extra_text=extra_text,
+                    )
                 ),
                 timeout=_MODAL_WATCHDOG_TIMEOUT_SECONDS,
             )
         except TimeoutError:
             return False
         return confirmed is True
+
+    async def _workflow_draft(
+        self,
+        root: Path,
+        goal: str,
+        *,
+        name: str | None,
+        assume_yes: bool,
+    ) -> None:
+        """Draft a script via server model + dry-run, save only if approved."""
+        from langchain_quickjs import validate_workflow_script
+
+        from deepagents_code.workflow_plan import build_workflow_launch_plan
+
+        if not goal:
+            await self._mount_message(
+                AppMessage(
+                    "Usage: /workflow draft <goal> or "
+                    "/workflow draft <name> <goal> [--yes]"
+                )
+            )
+            return
+        remote = self._remote_agent()
+        thread_id = self._lc_thread_id
+        if (
+            remote is None
+            or not thread_id
+            or self._connecting
+            or self._thread_switching
+        ):
+            await self._mount_message(
+                AppMessage("Connect to a dcode session before drafting workflows.")
+            )
+            return
+        config: RunnableConfig = {"configurable": {"thread_id": thread_id}}
+        result = await remote.adraft_workflow(goal, workflow_name=name, config=config)
+        from deepagents_code.workflow_draft import format_workflow_draft_summary
+
+        await self._mount_message(AppMessage(format_workflow_draft_summary(result)))
+        if result.get("ok") is not True:
+            return
+        script = str(result.get("script") or "")
+        wf_name = str(result.get("workflow_name") or "")
+        validate_workflow_script(script, expected_name=wf_name)
+        raw_plan = result.get("plan")
+        plan: Mapping[str, Any] = (
+            dict(raw_plan)
+            if isinstance(raw_plan, Mapping)
+            else build_workflow_launch_plan(script, wf_name)
+        )
+        if assume_yes:
+            await self._save_approved_draft(root, name=wf_name, script=script)
+            return
+        if self._can_prompt_workflow_modal():
+            self._schedule_off_message_pump(
+                self._confirm_then_save_draft(
+                    root=root, name=wf_name, script=script, plan=plan
+                ),
+                context=f"workflow-draft:{wf_name}",
+            )
+            return
+        await self._mount_message(
+            AppMessage(
+                f"Draft '{wf_name}' was not saved (approval required; no file "
+                "written). Approve in the interactive TUI, or re-run with --yes "
+                "to explicitly approve saving a newly generated draft."
+            )
+        )
+
+    async def _confirm_then_save_draft(
+        self,
+        *,
+        root: Path,
+        name: str,
+        script: str,
+        plan: Mapping[str, Any],
+    ) -> None:
+        """Ask once off the message pump and save the draft only on approval.
+
+        Raises:
+            asyncio.CancelledError: Propagated on task/app cancellation.
+        """
+        from langchain_quickjs import WorkflowValidationError
+
+        from deepagents_code import workflow_store
+
+        max_preview_lines = 120
+        lines = script.splitlines()
+        preview = "\n".join(lines[:max_preview_lines])
+        preview = f"Draft script ({len(lines)} lines):\n{preview}"
+        if len(lines) > max_preview_lines:
+            preview += "\n... (preview truncated; full script saved on approval)"
+        try:
+            approved = await self._confirm_workflow_plan(
+                plan,
+                heading=f"Draft gate report: {name} (dry-run passed, 0 dispatches)",
+                title=f"Save drafted workflow '{name}' to .deepagents/workflows?",
+                help_text=(
+                    "Enter/y: approve and save · Esc/n: discard (no file written)"
+                ),
+                extra_text=preview,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Workflow draft approval modal failed", exc_info=True)
+            with suppress(Exception):
+                await self._mount_message(
+                    ErrorMessage(f"Could not show draft approval prompt: {exc}")
+                )
+            return
+        try:
+            if approved:
+                await self._save_approved_draft(root, name=name, script=script)
+            else:
+                await self._mount_message(
+                    AppMessage(
+                        f"Draft '{name}' was not approved; no file was written "
+                        "to .deepagents/workflows/."
+                    )
+                )
+        except asyncio.CancelledError:
+            raise
+        except (
+            WorkflowValidationError,
+            workflow_store.WorkflowStoreError,
+            RuntimeError,
+            ValueError,
+        ) as exc:
+            with suppress(Exception):
+                await self._mount_message(ErrorMessage(str(exc)))
+
+    async def _save_approved_draft(self, root: Path, *, name: str, script: str) -> None:
+        """Persist an approved draft after re-validating on the client."""
+        from langchain_quickjs import validate_workflow_script
+
+        from deepagents_code import workflow_store
+
+        meta = validate_workflow_script(script, expected_name=name)
+        path = workflow_store.write_workflow(root, name, script)
+        phases = " → ".join(meta["phases"])
+        await self._mount_message(
+            AppMessage(
+                f"Saved drafted workflow '{name}' to {path}\nPhases: {phases}\n"
+                f"Run it (with run approval) via: /workflow run {name}"
+            )
+        )
 
     async def _request_workflow_approval(
         self,
