@@ -18,7 +18,7 @@
 | 编号 | 主题 | 优先级 | 状态 | 核心结论 |
 |---|---|---|---|---|
 | 01 | [记忆系统与离线巩固](01-记忆系统与离线巩固.md) | P0 | 已分析 v3 | deepagents 有两套成熟的**外部知识**整理机制（代码 wiki、文档知识 wiki），但**没有任何一处以业务场景为组织键沉淀智能体自己的运行时经验**。经验三要素（计划/过程/结果）分散三处且都不完整，场景键根本不存在。子项 OP-01.1、01.9 ~ 01.16 |
-| 02 | [动态工作流后台 Run](02-动态工作流后台Run.md) | P1 | M1–M3 已合入 main（PR #6、#9、#12/#13）；M4 已设计 v3 待实现 | 把 Claude Code 式动态工作流落到 deepagents：脚本一等对象 + 独立 thread 后台 run + 阶段契约。三个硬阻塞（多图注册 / `task` 依赖活 `ToolRuntime` / 事件与成本桥）与 M1–M4 落地顺序已定；M1 落脚本存储、meta 校验与 `run_workflow` 内核，M2 切后台运行并打通多图注册、`workflow_runner` 图与事件/成本桥，M3 已落地运行前批准、面板按阶段分组（含未开始）与阶段级续跑，M4 模型起草待实现 |
+| 02 | [动态工作流后台 Run](02-动态工作流后台Run.md) | P1 | M1–M4 均已合入 main（PR #6、#9、#12/#13、#16） | 把 Claude Code 式动态工作流落到 deepagents：脚本一等对象 + 独立 thread 后台 run + 阶段契约。三个硬阻塞（多图注册 / `task` 依赖活 `ToolRuntime` / 事件与成本桥）与 M1–M4 落地顺序已定；M1 落脚本存储、meta 校验与 `run_workflow` 内核，M2 切后台运行并打通多图注册、`workflow_runner` 图与事件/成本桥，M3 落地运行前批准、面板按阶段分组（含未开始）与阶段级续跑，M4 已落地 `/workflow draft` 模型起草（名册注入 + 干跑 + 结构化回灌 + 人批准落盘） |
 | 03 | [Agent Server 层架构设计](03-Agent Server架构设计.html) | — | 背景资料 | 业务智能体平台的 Agent Server 层设计：七职责域、数据面六层、控制面四件；内网私有化、FastAPI + langgraph + checkpoint-postgres、HITL 端到端透传。作为 04 的关联上下文 |
 | 04 | [评测与可观测能力调研](04-评测与可观测能力调研.md) | P1 | 已调研 | `deep` 档一手调研：观测是数据面旁路，评测是控制面第五件；10–15 条 case 的「降幅 ≤5%」在统计上无分辨力；步骤级自动归因准确率仅 14.2%，不应写进设计 |
 | 05 | [死循环与异常拦截](05-死循环与异常拦截.md) | P0/P1 | P0（PR #1）与 P1（PR #4）均已实现并合入 main（P1 默认阈值待 eval 标定） | `deep` 档调研（`docs/research/2026-12-21-...`）支撑：默认 `recursion_limit=9999` 等于无护栏、默认栈无任何调用限制。P0 用现成 Limit middleware 配置级补护栏 + 异常分层文档化；P1 新增无进展检测中间件。挂载位固定用户 `middleware=[...]`，不动核心 |
@@ -28,7 +28,7 @@
 
 - [整体落地计划 v0.3](docs/plans/2026-12-25-optimization-portfolio-plan.md)：覆盖 01 记忆、02 动态工作流、03 平台底座、05 护栏与可视化固定工作流（本期明确排除 04 评测观测与 06 意图识别），拆为 Phase 0–4、共 22 张主票。
 - [可视化工作流子计划 v0.3](docs/plans/2026-12-25-visual-workflow-platform-plan.md)：FlowGram 自由布局（pin `1.0.16`）→ 扁平 DAG IR → LangGraph StateGraph，薄 FastAPI + Postgres 底座。
-- [Tickets 索引](tickets/optimization-portfolio/README.md)：22 张票的阻塞关系与实时状态（01–06 与 12 已合入 `main`；Day-0 实测报告见 `examples/workflow-platform/docs/day0/`）。
+- [Tickets 索引](tickets/optimization-portfolio/README.md)：22 张票的阻塞关系与实时状态（01–07、12 与 13 已合入 `main`；Day-0 实测报告见 `examples/workflow-platform/docs/day0/`）。
 
 ### 01 的附属文档
 
@@ -51,6 +51,8 @@
 
 - **票 06 合入（2026-12-28）**：02 动态工作流 M3 合入 `main`（按单包发布门禁拆为 `langchain-quickjs` PR #12 与 `deepagents-code` PR #13 串行合入，CI 48 / 50 个 check-runs 全绿——fork GitHub Actions 已恢复运行）：运行前展示 `meta.phases` 与子代理名册并经模态弹窗（或显式 `--yes`）一次批准，未批准在 CLI 与 runner 工具双层拦截（0 派发）；修复 runner 随机 `tool_call_id` 使 `_derive_dispatch_id` 在上游 checkpoint 重放下稳定（`test_subagent_replay` 模式实测已完成子代理不重跑），每 attempt 独立成本 receipt owner 与 `workflow_cost_usd` 保持成本恰好一次；`SubagentPanel` 预建声明阶段行显示「未开始」并按 workflow 阶段分组子代理；`/workflow resume` 基于 checkpoint receipt 缓存只复用已完成阶段的 `task()` 结果（已完成阶段 0 新子代理派发且 JS 变量完整还原）；失败 envelope 带 `failed_phase`/`stage`/`subagent_type`，`/workflows` 展示阶段完整率与序列一致率（集成实测均 100%）。下一批推进票 07（M4）与票 13。
 - **票 12 合入（2026-12-28）**：平台薄服务端 + FlowGram 自由布局最小固定工作流端到端合入 `main`（PR #14，CI 48 个 check-runs 全绿）：`examples/workflow-platform` 新增 5 类节点（`start`/`agent`/`tool`/`assign`/`end`）与 `constant`/`ref`/`template` 扁平 DAG IR 及中文校验报告、`MemorySaver`（可切 `AsyncPostgresSaver`）编译与薄 FastAPI 运行服务（内存/Postgres 草稿与运行表可切换，SSE `run.*`/`node.*` 支持 `Last-Event-ID` 重放），前端首屏加载「发票要素提取→查验→汇总」模板，支持拖动位置、右侧面板编辑输入映射、检查流程中文报告与试运行节点蓝→绿和输出展示。后端 64 单测与前端 26 vitest/typecheck/build 全过，`libs/deepagents` 与依赖清单零改动。平台轨下一批推进票 13。
+- **票 07 合入（2026-12-28）**：02 动态工作流 M4 `/workflow draft` 模型起草合入 `main`（PR #16，CI 50 个 check-runs 全绿）：新增 `workflow_draft.py`（子代理名册与原语签名注入、静态 `validate_workflow_script` + `dry_run=True` 干跑 + `DraftIssue` 结构化回灌最多 3 轮重写）与服务端路由 `POST /dcode/threads/{thread_id}/workflows/draft`（取当前线程模型与工具名册，服务端不写 `.deepagents/workflows/`）；CLI `/workflow draft <goal>`（及 `<name> <goal>`，`--yes` 仅跳过确认弹窗不跳过校验也不自动运行）三步全过并人批准后才写盘。至此 02 的 M1–M4 全部落地。
+- **票 13 合入（2026-12-28）**：平台条件分支、变量支配作用域与防环端到端合入 `main`（PR #17，CI 48 个 check-runs 全绿）：后端 IR/校验器/编译器支持 `condition`（命名分支 handle + 强制 `default`，只走 `add_conditional_edges` 不混静态边），变量校验与 `variable_catalog` 改用支配上游过滤，新增 `invoice_condition` 条件模板与 `/api/v1/templates/condition`（`validate.py` 491 行保持 ≤500 约束）；前端注册条件多端口节点与中文端口标签，`canAddLine`/`isErrorLine`/`isDisabledPort` 拦截成环、绕过端口、非法端口方向、重复占用分支端口与非法并行连接，变量选择器与右侧条件分支编辑器只列支配上游，校验面板点击定位节点并高亮字段行，试运行只高亮实际产生 `node.*` 事件的路径（拖动位置不改逻辑 hash）。后端 99 单测与前端 35 vitest/typecheck/build 全过。下一批 frontier：票 08、09（记忆轨）与票 14（审批 + Postgres，依赖票 13 已解）。
 
 ## 优先级口径
 
