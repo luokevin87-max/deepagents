@@ -131,6 +131,7 @@ async def test_run_workflow_for_agent_dispatches_real_task_tool() -> None:
         state={"messages": []},
         config={"configurable": {"thread_id": "thread-1"}},
         stream_writer=events.append,
+        approved=True,
     )
 
     assert result["outcome"] == "success"
@@ -176,6 +177,7 @@ async def test_workflow_runner_graph_executes_verbatim_script_and_tracks_cost(
             "script": script,
             "workflow_name": "demo",
             "inputs": {"tag": 7},
+            "approved": True,
         },
         config={"configurable": {"thread_id": "wf-unit-1"}},
         stream_mode=["custom", "values"],
@@ -209,7 +211,12 @@ async def test_workflow_runner_graph_reports_error_envelope() -> None:
     graph = build_workflow_runner_graph([_task_tool()])
     final: dict[str, Any] = {}
     async for mode, data in graph.astream(
-        {"messages": [], "script": "return 1;", "workflow_name": "demo"},
+        {
+            "messages": [],
+            "script": "return 1;",
+            "workflow_name": "demo",
+            "approved": True,
+        },
         config={"configurable": {"thread_id": "wf-unit-invalid"}},
         stream_mode=["values"],
     ):
@@ -289,7 +296,7 @@ async def test_workflow_runner_settles_nested_subagent_cost_receipts(
     graph = build_workflow_runner_graph([task_tool], checkpointer=InMemorySaver())
     final: dict[str, Any] = {}
     async for mode, data in graph.astream(
-        {"messages": [], "script": SCRIPT, "workflow_name": "demo"},
+        {"messages": [], "script": SCRIPT, "workflow_name": "demo", "approved": True},
         config={"configurable": {"thread_id": "wf-nested-cost-t"}},
         stream_mode=["values"],
     ):
@@ -315,7 +322,7 @@ async def test_workflow_runner_cancellation_stops_new_task_dispatches() -> None:
     )
     run = asyncio.create_task(
         graph.ainvoke(
-            {"messages": [], "script": script},
+            {"messages": [], "script": script, "approved": True},
             config={"configurable": {"thread_id": "wf-unit-cancel"}},
         )
     )

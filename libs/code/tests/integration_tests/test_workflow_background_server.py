@@ -172,7 +172,7 @@ async def test_background_workflow_m2_end_to_end(
             )
             t0 = time.perf_counter()
             handle = await remote.astart_workflow(
-                noop_script, workflow_name="noop", config=main_cfg
+                noop_script, workflow_name="noop", config=main_cfg, approved=True
             )
             noop_latencies.append(time.perf_counter() - t0)
             result = await remote.awatch_workflow(handle["run_id"], wait_timeout=30)
@@ -195,7 +195,7 @@ async def test_background_workflow_m2_end_to_end(
         sub_events: list[dict[str, Any]] = []
         phase_events: list[dict[str, Any]] = []
         handle = await remote.astart_workflow(
-            slow_script, workflow_name="audit", config=main_cfg
+            slow_script, workflow_name="audit", config=main_cfg, approved=True
         )
         watch = asyncio.create_task(
             remote.awatch_workflow(
@@ -282,7 +282,7 @@ async def test_background_workflow_m2_end_to_end(
         )
         loop_events: list[dict[str, Any]] = []
         handle2 = await remote.astart_workflow(
-            loop_script, workflow_name="loop", config=main_cfg
+            loop_script, workflow_name="loop", config=main_cfg, approved=True
         )
         watch2 = asyncio.create_task(
             remote.awatch_workflow(

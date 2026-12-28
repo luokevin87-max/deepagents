@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import hashlib
 import json
 import operator
 import uuid
@@ -35,12 +36,12 @@ from langgraph.types import Command
 from langgraph_sdk.runtime import ServerRuntime as LangGraphServerRuntime  # noqa: TC002
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Sequence
 
     from langchain.agents.factory import Checkpointer
     from langchain_core.callbacks import CallbackManagerForLLMRun
     from langchain_core.runnables import RunnableConfig
-    from langchain_quickjs import WorkflowBudget, WorkflowResult
+    from langchain_quickjs import WorkflowBudget, WorkflowErrorInfo, WorkflowResult
     from langgraph.graph.state import CompiledStateGraph
     from langgraph.store.base import BaseStore
 
@@ -59,7 +60,14 @@ class WorkflowRunnerState(AgentState[dict[str, Any]]):
     workflow_name: NotRequired[str]
     budget: NotRequired[dict[str, Any]]
     inputs: NotRequired[object]
-    workflow_result: NotRequired[dict[str, Any]]
+    approved: NotRequired[bool]
+    approved_phases: NotRequired[list[str]]
+    approved_subagents: NotRequired[list[str] | None]
+    resume: NotRequired[bool]
+    resume_completed_phases: NotRequired[list[str]]
+    run_attempt: NotRequired[str]
+    workflow_cost_usd: NotRequired[float]
+    workflow_result: NotRequired[dict[str, Any] | None]
 
 
 class _RunnerStubModel(BaseChatModel):
@@ -101,14 +109,41 @@ class _RunnerStubModel(BaseChatModel):
         return ChatResult(generations=[ChatGeneration(message=message)])
 
 
+def _runner_tool_call_id(state: Mapping[str, Any]) -> str:
+    """Derive a replay-stable tool-call id for the current run attempt.
+
+    Keeping `tool_call_id` constant across LangGraph interrupt replays keeps
+    `eval_id` stable for QuickJS `_derive_dispatch_id`, which lets upstream
+    checkpointed subagent replay skip already-completed subagent work.
+
+    Returns:
+        Deterministic `workflow_<sha256>` tool-call identifier.
+    """
+    attempt = state.get("run_attempt")
+    suffix = attempt if isinstance(attempt, str) else ""
+    seed = f"{state.get('script', '')}|{suffix}"
+    return f"workflow_{hashlib.sha256(seed.encode()).hexdigest()[:24]}"
+
+
 def _workflow_tool_args(state: Mapping[str, Any]) -> dict[str, Any]:
     """Build `run_workflow` arguments verbatim from the run's state.
 
     Returns:
         Keyword arguments forwarded to the `run_workflow` tool.
     """
-    args: dict[str, Any] = {"script": state["script"]}
-    for key in ("workflow_name", "budget", "inputs"):
+    args: dict[str, Any] = {
+        "script": state["script"],
+        "approved": bool(state.get("approved", False)),
+        "resume": bool(state.get("resume", False)),
+    }
+    for key in (
+        "workflow_name",
+        "budget",
+        "inputs",
+        "approved_phases",
+        "approved_subagents",
+        "resume_completed_phases",
+    ):
         if key in state and state[key] is not None:
             args[key] = state[key]
     return args
@@ -132,7 +167,7 @@ class _ForceRunWorkflowMiddleware(AgentMiddleware):
         Returns:
             Model response holding a tool call first, then a final reply.
         """
-        if "workflow_result" in state:
+        if state.get("workflow_result") is not None:
             return ModelResponse(result=[AIMessage(content="Workflow finished.")])
         message = AIMessage(
             content="",
@@ -140,7 +175,7 @@ class _ForceRunWorkflowMiddleware(AgentMiddleware):
                 {
                     "name": RUN_WORKFLOW_TOOL_NAME,
                     "args": _workflow_tool_args(state),
-                    "id": f"workflow_{uuid.uuid4().hex}",
+                    "id": _runner_tool_call_id(state),
                 }
             ],
         )
@@ -173,6 +208,76 @@ class _ForceRunWorkflowMiddleware(AgentMiddleware):
         return self._response(request.state)
 
 
+def _approval_error_envelope(
+    message: str, rule: str, name: str | None
+) -> WorkflowResult:
+    """Build an error envelope for a pre-dispatch approval refusal.
+
+    Returns:
+        `WorkflowResult`-shaped envelope with `task_count=0`.
+    """
+    info: WorkflowErrorInfo = {
+        "type": "WorkflowApprovalError",
+        "message": message,
+        "rule": rule,
+    }
+    return {
+        "result": None,
+        "phases": [],
+        "cost": 0.0,
+        "error": info,
+        "outcome": "error",
+        "task_count": 0,
+        "duration_ms": 0,
+        "workflow_name": name,
+        "result_truncated": False,
+        "stdout": "",
+        "failed_phase": None,
+        "task_cache_hits": 0,
+        "completed_phases": [],
+    }
+
+
+def _tool_update_command(
+    envelope: Mapping[str, Any], tool_call_id: str | None
+) -> Command:
+    """Wrap a workflow result envelope in a graph `Command` state update.
+
+    Returns:
+        LangGraph `Command` updating workflow result, cost, and messages.
+    """
+    return Command(
+        update={
+            "workflow_result": dict(envelope),
+            "workflow_cost_usd": float(envelope.get("cost") or 0.0),
+            "_session_cost_usd": float(envelope.get("cost") or 0.0),
+            "messages": [
+                ToolMessage(
+                    content=_tool_summary(envelope),
+                    tool_call_id=tool_call_id or "",
+                    name=RUN_WORKFLOW_TOOL_NAME,
+                )
+            ],
+        }
+    )
+
+
+def _effective_subagent_scope(
+    registered_names: Sequence[str],
+    approved_subagents: Sequence[str] | None,
+) -> list[str] | None:
+    """Intersect approved roster with server-registered subagent names.
+
+    Returns:
+        Effective allowed `subagentType` list, or `None` when unconstrained.
+    """
+    if approved_subagents is not None:
+        if registered_names:
+            return sorted(set(approved_subagents) & set(registered_names))
+        return list(approved_subagents)
+    return list(registered_names) if registered_names else None
+
+
 def build_run_workflow_tool(parent_tools: Sequence[BaseTool]) -> BaseTool:
     """Build the `run_workflow` tool bound to the workspace's `task()` tools.
 
@@ -192,28 +297,75 @@ def build_run_workflow_tool(parent_tools: Sequence[BaseTool]) -> BaseTool:
         workflow_name: str | None = None,
         budget: dict[str, Any] | None = None,
         inputs: object = None,
+        approved: bool = False,
+        approved_phases: list[str] | None = None,
+        approved_subagents: list[str] | None = None,
+        resume: bool = False,
+        resume_completed_phases: list[str] | None = None,
     ) -> Command:
-        """Execute a validated JavaScript workflow script in QuickJS.
+        """Execute a pre-approved JavaScript workflow script in QuickJS.
 
         Returns:
             State update storing the result envelope and a `ToolMessage`.
         """
-        from langchain_quickjs import arun_workflow
+        from langchain_quickjs import (
+            WorkflowValidationError,
+            arun_workflow,
+            extract_workflow_subagent_roster,
+            parse_workflow_meta,
+        )
 
         from deepagents_code._js_cost import _ACCOUNTING_KEY, _receipt_total
+        from deepagents_code.workflow_cache import WorkflowStageCache
 
-        # QuickJS's `task()` bridge consumes each `task` tool Command as the JS
-        # return value, so subagent `_session_cost_transfers` never reach this
-        # graph's state. Use the same checkpoint receipt transport as `js_eval`:
-        # tagging the config makes subagent cost hooks persist deduplicated
-        # receipts keyed by `owner`, which we settle once below.
-        accounting = f"workflow|{uuid.uuid4().hex}"
+        if not approved:
+            envelope = _approval_error_envelope(
+                "Workflow launch requires one-time approval of meta.phases "
+                "and subagent roster before running.",
+                "approval_required",
+                workflow_name,
+            )
+            return _tool_update_command(envelope, runtime.tool_call_id)
+
+        registered = [
+            item["name"] for item in extract_workflow_subagent_roster(tools_snapshot)
+        ]
+        allowed_subagents = _effective_subagent_scope(registered, approved_subagents)
+        try:
+            meta = parse_workflow_meta(script)
+        except WorkflowValidationError:
+            meta = None
+        if (
+            meta is not None
+            and approved_phases is not None
+            and list(approved_phases) != meta["phases"]
+        ):
+            envelope = _approval_error_envelope(
+                "Workflow meta.phases differ from the approved phase list.",
+                "approval_plan_mismatch",
+                workflow_name,
+            )
+            return _tool_update_command(envelope, runtime.tool_call_id)
+
+        conf = runtime.config.get("configurable", {})
+        thread_id = str(conf.get("thread_id") or "")
+        # Deterministic per run attempt: stable across interrupt replays of one
+        # run so subagent cost receipts deduplicate, while a fresh resume run
+        # gets its own receipt owner (never re-bridging earlier runs' spend).
+        accounting = f"workflow|{thread_id}|{runtime.tool_call_id or uuid.uuid4().hex}"
+        loop = asyncio.get_running_loop()
         configurable = {
-            **runtime.config.get("configurable", {}),
+            **conf,
             _ACCOUNTING_KEY: accounting,
-            "__deepagents_js_cost_loop": asyncio.get_running_loop(),
+            "__deepagents_js_cost_loop": loop,
         }
         outer_config = {**runtime.config, "configurable": configurable}
+        cache = WorkflowStageCache(outer_config, script=script)
+        task_cache = (
+            await cache.load_completed_results(resume_completed_phases)
+            if resume
+            else None
+        )
         outer_runtime = dataclasses.replace(
             runtime, tools=list(tools_snapshot), config=outer_config
         )
@@ -222,7 +374,10 @@ def build_run_workflow_tool(parent_tools: Sequence[BaseTool]) -> BaseTool:
             outer_runtime,
             budget,
             expected_name=workflow_name,
+            allowed_subagents=allowed_subagents,
             inputs=inputs,
+            task_cache=task_cache,
+            on_task_complete=cache.on_task_complete if cache.enabled else None,
         )
 
         receipt = await _receipt_total(runtime.config, accounting)
@@ -230,20 +385,7 @@ def build_run_workflow_tool(parent_tools: Sequence[BaseTool]) -> BaseTool:
         breakdown = receipt[1] if receipt is not None else None
         envelope["cost"] = total
         _emit_workflow_cost_event(runtime, total, breakdown)
-        summary = _tool_summary(envelope)
-        return Command(
-            update={
-                "workflow_result": envelope,
-                "_session_cost_usd": total,
-                "messages": [
-                    ToolMessage(
-                        content=summary,
-                        tool_call_id=runtime.tool_call_id or "",
-                        name=RUN_WORKFLOW_TOOL_NAME,
-                    )
-                ],
-            }
-        )
+        return _tool_update_command(envelope, runtime.tool_call_id)
 
     return run_workflow
 
@@ -385,9 +527,15 @@ async def make_graph(
         server = await _workspace_runtime(binding)
     if server is None:
         server = await get_server_runtime()
+    runtime_store = getattr(runtime, "store", None)
+    store = (
+        runtime_store
+        if runtime_store is not None
+        else getattr(server.agent, "store", None)
+    )
     return build_workflow_runner_graph(
         collect_agent_tools(server.agent),
-        store=getattr(server.agent, "store", None),
+        store=store,
     )
 
 
@@ -400,6 +548,8 @@ async def run_workflow_for_agent(
     config: RunnableConfig,
     budget: WorkflowBudget | None = None,
     stream_writer: Callable[[object], None] | None = None,
+    approved: bool = False,
+    allowed_subagents: Collection[str] | None = None,
 ) -> WorkflowResult:
     """Execute a workflow script against a compiled agent's tools.
 
@@ -414,11 +564,20 @@ async def run_workflow_for_agent(
         budget: Workflow resource budget overrides.
         stream_writer: Receiver for subagent lifecycle events; defaults to a
             no-op sink.
+        approved: Whether the user already approved phases and subagents.
+        allowed_subagents: Optional approved `subagentType` scope.
 
     Returns:
         The workflow result envelope from `arun_workflow` (`outcome`,
         `result`, `phases`, `error`, ...).
     """
+    if not approved:
+        return _approval_error_envelope(
+            "Workflow launch requires one-time approval of meta.phases "
+            "and subagent roster before running.",
+            "approval_required",
+            workflow_name,
+        )
     from langchain_quickjs import arun_workflow
 
     runtime = ToolRuntime(
@@ -435,6 +594,7 @@ async def run_workflow_for_agent(
         runtime,
         budget,
         expected_name=workflow_name,
+        allowed_subagents=allowed_subagents,
     )
 
 

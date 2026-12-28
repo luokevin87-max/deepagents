@@ -195,10 +195,14 @@ async def finalize_workflow_result(
             "Could not read final state for workflow %s", run_id, exc_info=True
         )
 
+    per_run_cost = valid_usd(values.get("workflow_cost_usd"))
     checkpoint_cost = valid_usd(values.get("_session_cost_usd"))
     streamed_cost = valid_usd(record.get("cost_usd"))
-    candidates = [c for c in (checkpoint_cost, streamed_cost) if c is not None]
-    cost_usd = max(candidates) if candidates else 0.0
+    if per_run_cost is not None:
+        cost_usd = max(c for c in (per_run_cost, streamed_cost) if c is not None)
+    else:
+        candidates = [c for c in (checkpoint_cost, streamed_cost) if c is not None]
+        cost_usd = max(candidates) if candidates else 0.0
 
     raw = values.get("workflow_result") or record.get("result")
     envelope: dict[str, Any]
@@ -228,6 +232,20 @@ async def finalize_workflow_result(
             "stdout": "",
         }
     envelope["cost"] = cost_usd
+    if envelope.get("outcome") == "error":
+        error = envelope.get("error")
+        err_map = dict(error) if isinstance(error, Mapping) else {}
+        failed_phase = (
+            envelope.get("failed_phase")
+            or err_map.get("stage")
+            or record.get("current_phase")
+        )
+        if failed_phase is not None:
+            envelope["failed_phase"] = failed_phase
+            if err_map and not err_map.get("stage"):
+                err_map["stage"] = failed_phase
+        if err_map:
+            envelope["error"] = err_map
     envelope["run_id"] = run_id
     envelope["thread_id"] = wf_thread_id
 
@@ -249,6 +267,8 @@ def new_workflow_record(
     parent_thread_id: str | None,
     status: str,
     budget: dict[str, Any],
+    declared_phases: list[str] | None = None,
+    resumed_from: str | None = None,
 ) -> dict[str, Any]:
     """Build one initial run record dict.
 
@@ -262,6 +282,9 @@ def new_workflow_record(
         "parent_thread_id": parent_thread_id,
         "status": status,
         "phases": [],
+        "declared_phases": list(declared_phases or []),
+        "resumed_from": resumed_from,
+        "resume_from_phase": None,
         "current_phase": None,
         "cost_usd": 0.0,
         "breakdown": None,

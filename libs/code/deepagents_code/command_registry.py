@@ -378,10 +378,12 @@ COMMANDS: tuple[SlashCommand, ...] = (
     ),
     SlashCommand(
         name="/workflow",
-        description="Save, validate, run, and cancel JavaScript workflow scripts",
+        description=(
+            "Save, validate, approve, run, and resume JavaScript workflow scripts"
+        ),
         bypass_tier=BypassTier.QUEUED,
-        hidden_keywords="workflows script js dynamic orchestration",
-        argument_hint="[list|validate|save|run|cancel] [name] [file]",
+        hidden_keywords="workflows script js dynamic orchestration resume approve",
+        argument_hint=("[list|validate|save|run|resume|cancel] [name] [file] [--yes]"),
     ),
     SlashCommand(
         name="/workflows",

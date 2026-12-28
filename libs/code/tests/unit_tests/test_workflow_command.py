@@ -197,7 +197,7 @@ class TestWorkflowRun:
         app._agent = remote
 
         await asyncio.wait_for(
-            app._handle_workflow_command("/workflow run demo"), timeout=1.0
+            app._handle_workflow_command("/workflow run demo --yes"), timeout=1.0
         )
 
         astart.assert_awaited_once()
@@ -234,7 +234,7 @@ class TestWorkflowRun:
         )
         app._agent = remote
 
-        await app._handle_workflow_command("/workflow run demo")
+        await app._handle_workflow_command("/workflow run demo --yes")
 
         assert isinstance(mount.await_args_list[-1].args[0], ErrorMessage)
         assert "no workflow_runner graph" in _messages(mount)[-1]
@@ -285,7 +285,7 @@ class TestWorkflowRun:
             aget_state=AsyncMock(return_value=SimpleNamespace(values={"messages": []}))
         )
 
-        await app._handle_workflow_command("/workflow run demo")
+        await app._handle_workflow_command("/workflow run demo --yes")
 
         assert "Workflow 'demo' completed" in _messages(mount)[-1]
 

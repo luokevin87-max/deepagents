@@ -24,10 +24,26 @@ from deepagents_code.client.workflow_stream import (
     start_workflow_stream,
     stop_workflow_pump,
 )
+from deepagents_code.workflow_plan import resume_completed_phases
 from deepagents_code.workflow_store import WORKFLOW_RUNNER_GRAPH_ID
 
+
+def _declared_phases_for_script(script: str) -> list[str]:
+    """Best-effort parse of `meta.phases` for pre-run panel/list rendering.
+
+    Returns:
+        Declared phase titles, or an empty list if `meta` is invalid.
+    """
+    from langchain_quickjs import WorkflowValidationError, parse_workflow_meta
+
+    try:
+        return list(parse_workflow_meta(script)["phases"])
+    except WorkflowValidationError:
+        return []
+
+
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Sequence
 
     from deepagents_code.client.session_cost import SessionCostTracker
 
@@ -84,6 +100,7 @@ class WorkflowRunBridge:
         self._runs: dict[str, dict[str, Any]] = {}
         self._feeds: dict[str, dict[str, Any]] = {}
         self._watching: set[str] = set()
+        self._launch_specs: dict[str, dict[str, Any]] = {}
 
     @property
     def runs(self) -> dict[str, dict[str, Any]]:
@@ -98,6 +115,8 @@ class WorkflowRunBridge:
         config: Mapping[str, Any],
         budget: Mapping[str, Any] | None = None,
         inputs: object = None,
+        approved: bool = False,
+        approved_subagents: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Start a workflow in the background and await its result envelope.
 
@@ -110,6 +129,8 @@ class WorkflowRunBridge:
             config=config,
             budget=budget,
             inputs=inputs,
+            approved=approved,
+            approved_subagents=approved_subagents,
         )
         return await self.awatch_workflow(
             handle["run_id"], thread_id=handle["thread_id"]
@@ -123,12 +144,14 @@ class WorkflowRunBridge:
         config: Mapping[str, Any],
         budget: Mapping[str, Any] | None = None,
         inputs: object = None,
+        approved: bool = False,
+        approved_subagents: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Start a workflow script as a background run and return immediately.
 
         Returns:
             Handle dict with `run_id`, background `thread_id`, `workflow_name`,
-            `parent_thread_id`, and initial `status`.
+            `parent_thread_id`, initial `status`, and `declared_phases`.
 
         Raises:
             ValueError: If `script`/`workflow_name` empty or `thread_id` missing.
@@ -151,6 +174,17 @@ class WorkflowRunBridge:
         headers = self._ownership_headers(prepared)
         token = self._tokens.get(wf_thread_id)
         client = self._client_getter()
+        declared_phases = _declared_phases_for_script(script)
+        payload = self._run_payload(
+            script,
+            name,
+            budget=budget,
+            inputs=inputs,
+            approved=approved,
+            approved_phases=declared_phases,
+            approved_subagents=approved_subagents,
+            resume=False,
+        )
         created = False
         try:
             await client.threads.create(
@@ -167,15 +201,6 @@ class WorkflowRunBridge:
             workspace, _ = await self._bind_workspace(
                 {"configurable": {"thread_id": wf_thread_id}}, cwd
             )
-            payload: dict[str, Any] = {
-                "messages": [],
-                "script": script,
-                "workflow_name": name,
-            }
-            if budget is not None:
-                payload["budget"] = dict(budget)
-            if inputs is not None:
-                payload["inputs"] = inputs
             feed, run_id = await start_workflow_stream(
                 client,
                 wf_thread_id,
@@ -199,9 +224,76 @@ class WorkflowRunBridge:
             parent_thread_id=parent_thread_id,
             status="pending",
             budget=dict(budget or {}),
+            declared_phases=declared_phases,
         )
         self._runs[run_id] = record
-        return {
+        self._remember_spec(run_id, script, budget, inputs, approved_subagents)
+        return self._handle_for(record)
+
+    @staticmethod
+    def _run_payload(
+        script: str,
+        name: str,
+        *,
+        budget: Mapping[str, Any] | None,
+        inputs: object,
+        approved: bool,
+        approved_phases: Sequence[str],
+        approved_subagents: Sequence[str] | None,
+        resume: bool,
+        resume_completed: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        """Build `workflow_runner` input preserving approval and replay state.
+
+        Returns:
+            Input mapping for the `workflow_runner` graph.
+        """
+        payload: dict[str, Any] = {
+            "messages": [],
+            "script": script,
+            "workflow_name": name,
+            "workflow_result": None,
+            "approved": bool(approved),
+            "approved_phases": list(approved_phases),
+            "resume": bool(resume),
+            "run_attempt": uuid.uuid4().hex,
+        }
+        if budget is not None:
+            payload["budget"] = dict(budget)
+        if inputs is not None:
+            payload["inputs"] = inputs
+        if approved_subagents is not None:
+            payload["approved_subagents"] = list(approved_subagents)
+        if resume:
+            payload["resume_completed_phases"] = list(resume_completed)
+        return payload
+
+    def _remember_spec(
+        self,
+        run_id: str,
+        script: str,
+        budget: Mapping[str, Any] | None,
+        inputs: object,
+        approved_subagents: Sequence[str] | None,
+    ) -> None:
+        """Keep launch inputs in memory for later `/workflow resume` previews."""
+        self._launch_specs[run_id] = {
+            "script": script,
+            "budget": dict(budget) if budget is not None else {},
+            "inputs": inputs,
+            "approved_subagents": (
+                list(approved_subagents) if approved_subagents is not None else None
+            ),
+        }
+
+    @staticmethod
+    def _handle_for(record: Mapping[str, Any]) -> dict[str, Any]:
+        """Build the public start/resume handle from a run record.
+
+        Returns:
+            Handle dict with run identifiers and declared phases.
+        """
+        handle: dict[str, Any] = {
             key: record[key]
             for key in (
                 "run_id",
@@ -211,6 +303,10 @@ class WorkflowRunBridge:
                 "status",
             )
         }
+        handle["declared_phases"] = list(record.get("declared_phases") or [])
+        if record.get("resumed_from"):
+            handle["resumed_from"] = record["resumed_from"]
+        return handle
 
     async def awatch_workflow(
         self,
@@ -354,12 +450,214 @@ class WorkflowRunBridge:
         """Return snapshots of workflow runs tracked by this bridge.
 
         Returns:
-            List of run info dicts with copied `phases` lists.
+            List of run info dicts with copied phase lists.
         """
         return [
-            {**item, "phases": list(item.get("phases") or [])}
+            {
+                **item,
+                "phases": list(item.get("phases") or []),
+                "declared_phases": list(item.get("declared_phases") or []),
+            }
             for item in self._runs.values()
         ]
+
+    def _find_record(self, target: str) -> dict[str, Any] | None:
+        """Find a tracked run by exact run id, active name, or latest name.
+
+        Returns:
+            Matching internal run record, or `None` when not found.
+        """
+        if target in self._runs:
+            return self._runs[target]
+        named = [
+            item for item in self._runs.values() if item.get("workflow_name") == target
+        ]
+        active = [
+            item for item in named if item.get("status") not in TERMINAL_RUN_STATUSES
+        ]
+        if active:
+            return active[-1]
+        return named[-1] if named else None
+
+    async def aget_workflow_launch_info(self, target: str) -> dict[str, Any] | None:
+        """Return script and stage progress info needed to resume `target`.
+
+        Args:
+            target: Prior `run_id` or workflow name.
+
+        Returns:
+            Dict with script, prior stage progress, and launch options, or
+            `None` when no tracked run matches.
+
+        Raises:
+            ValueError: If the tracked run's script cannot be found.
+        """
+        record = self._find_record(target)
+        if record is None:
+            return None
+        run_id = str(record["run_id"])
+        wf_thread_id = str(record["thread_id"])
+        spec = self._launch_specs.get(run_id) or {}
+        script = spec.get("script")
+        inputs = spec.get("inputs")
+        budget = spec.get("budget")
+        if not isinstance(script, str) or not script:
+            client = self._client_getter()
+            snapshot = await client.threads.get_state(
+                wf_thread_id, headers=self._workflow_headers(wf_thread_id) or None
+            )
+            values = snapshot.get("values") if isinstance(snapshot, Mapping) else None
+            values_map = values if isinstance(values, Mapping) else {}
+            raw_script = values_map.get("script")
+            if not isinstance(raw_script, str) or not raw_script:
+                msg = f"Workflow run {run_id!r} script is unavailable for resume."
+                raise ValueError(msg)
+            script = raw_script
+            inputs = values_map.get("inputs", inputs)
+            budget = values_map.get("budget", budget)
+
+        raw_result = record.get("result")
+        envelope: Mapping[str, Any] = (
+            raw_result if isinstance(raw_result, Mapping) else {}
+        )
+        failed_phase = envelope.get("failed_phase") or record.get("current_phase")
+        failed_str = failed_phase if isinstance(failed_phase, str) else None
+        raw_completed = envelope.get("completed_phases")
+        completed = resume_completed_phases(
+            record.get("phases") or [],
+            failed_str,
+            raw_completed if isinstance(raw_completed, list) else None,
+        )
+        return {
+            "run_id": run_id,
+            "thread_id": wf_thread_id,
+            "workflow_name": record.get("workflow_name") or "",
+            "parent_thread_id": record.get("parent_thread_id"),
+            "status": record.get("status"),
+            "script": script,
+            "inputs": inputs,
+            "budget": budget if isinstance(budget, dict) else {},
+            "approved_subagents": spec.get("approved_subagents"),
+            "declared_phases": list(record.get("declared_phases") or []),
+            "failed_phase": failed_str,
+            "resume_completed_phases": completed,
+        }
+
+    async def aresume_workflow(
+        self,
+        target: str,
+        *,
+        approved: bool = False,
+        approved_subagents: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Resume a terminal workflow run from its next incomplete stage.
+
+        Starts a new run on the SAME background thread so server-side stage
+        cache entries for completed phases are reused (0 new dispatches there).
+
+        Args:
+            target: Prior `run_id` or workflow name.
+            approved: Whether the user approved the resume plan.
+            approved_subagents: Optional narrowed `subagentType` scope.
+
+        Returns:
+            Handle dict for the new run, including `resumed_from`.
+
+        Raises:
+            ValueError: If target is unknown, still running, or lacks script.
+            RuntimeError: If the background thread's workspace is unavailable.
+        """
+        info = await self.aget_workflow_launch_info(target)
+        if info is None:
+            msg = f"No tracked workflow matching {target!r} to resume."
+            raise ValueError(msg)
+        if info.get("status") not in TERMINAL_RUN_STATUSES:
+            msg = (
+                f"Workflow run {info['run_id']} is still running "
+                f"(status={info['status']}); cancel it before resuming."
+            )
+            raise ValueError(msg)
+
+        wf_thread_id = str(info["thread_id"])
+        wf_name = str(info["workflow_name"])
+        parent_thread_id = info.get("parent_thread_id")
+        parent_thread_id = str(parent_thread_id) if parent_thread_id else None
+        await self._ensure_thread({"configurable": {"thread_id": wf_thread_id}})
+        cwd = ""
+        if parent_thread_id:
+            ws = await self._workspace_for_thread(
+                {"configurable": {"thread_id": parent_thread_id}}
+            )
+            cwd = str(ws.get("cwd") or "")
+        cwd = cwd or str(self._fallback_cwd() or "")
+        if not cwd:
+            msg = "RemoteAgent workspace is not configured."
+            raise RuntimeError(msg)
+
+        prepared = self._prepare_mutation({"configurable": {"thread_id": wf_thread_id}})
+        headers = self._ownership_headers(prepared)
+        token = self._tokens.get(wf_thread_id)
+        client = self._client_getter()
+        declared = info["declared_phases"] or _declared_phases_for_script(
+            info["script"]
+        )
+        sub_scope = (
+            approved_subagents
+            if approved_subagents is not None
+            else info.get("approved_subagents")
+        )
+        payload = self._run_payload(
+            info["script"],
+            wf_name,
+            budget=info.get("budget"),
+            inputs=info.get("inputs"),
+            approved=approved,
+            approved_phases=declared,
+            approved_subagents=sub_scope,
+            resume=True,
+            resume_completed=info["resume_completed_phases"],
+        )
+        started = False
+        try:
+            workspace, _ = await self._bind_workspace(
+                {"configurable": {"thread_id": wf_thread_id}}, cwd
+            )
+            feed, new_run_id = await start_workflow_stream(
+                client,
+                wf_thread_id,
+                payload=payload,
+                workspace=workspace,
+                name=wf_name,
+                parent_thread_id=parent_thread_id or wf_thread_id,
+                headers=headers,
+            )
+            self._feeds[new_run_id] = feed
+            started = True
+        finally:
+            if not started:
+                self._tokens.pop(wf_thread_id, None)
+                release_matching_lease(wf_thread_id, token)
+
+        record = new_workflow_record(
+            run_id=new_run_id,
+            thread_id=wf_thread_id,
+            workflow_name=wf_name,
+            parent_thread_id=parent_thread_id,
+            status="pending",
+            budget=info.get("budget") or {},
+            declared_phases=declared,
+            resumed_from=str(info["run_id"]),
+        )
+        record["resume_from_phase"] = info.get("failed_phase")
+        self._runs[new_run_id] = record
+        self._remember_spec(
+            new_run_id,
+            info["script"],
+            info.get("budget"),
+            info.get("inputs"),
+            sub_scope,
+        )
+        return self._handle_for(record)
 
     def _workflow_headers(self, thread_id: str) -> dict[str, str]:
         if not self._local_ownership:
