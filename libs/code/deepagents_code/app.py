@@ -1296,6 +1296,7 @@ if TYPE_CHECKING:
         PluginInstance,
         PluginManifest,
     )
+    from deepagents_code.project_utils import ProjectContext
     from deepagents_code.provider_tool_search import ToolSearchMode, ToolSearchSummary
     from deepagents_code.request_size import RequestSize
     from deepagents_code.resume_state import GoalProposalKind, GoalStatus
@@ -19066,6 +19067,200 @@ class DeepAgentsApp(App):
                 AppMessage(f"{label} model cleared; following the active model."),
             )
 
+    async def _handle_workflow_command(self, command: str) -> None:
+        """Handle `/workflow` subcommands: list, validate, save, run.
+
+        Args:
+            command: The raw slash command text.
+        """
+        from langchain_quickjs import WorkflowValidationError
+
+        from deepagents_code import workflow_store
+        from deepagents_code.project_utils import ProjectContext
+
+        await self._mount_message(UserMessage(command))
+        subcommand, name, rest = self._parse_workflow_command(command)
+        context = ProjectContext.from_user_cwd(self._cwd)
+        root = context.project_root or context.user_cwd
+        try:
+            if subcommand == "list":
+                await self._mount_workflow_list(root)
+            elif subcommand == "validate":
+                await self._workflow_validate(root, name)
+            elif subcommand == "save":
+                await self._workflow_save(root, context, name, rest)
+            elif subcommand == "run":
+                await self._workflow_run(root, name)
+            else:
+                await self._mount_message(
+                    ErrorMessage(
+                        "Usage: /workflow [list | validate <name> | "
+                        "save <name> [file] | run <name>]"
+                    )
+                )
+        except (
+            WorkflowValidationError,
+            workflow_store.WorkflowStoreError,
+            RuntimeError,
+            TypeError,
+        ) as exc:
+            await self._mount_message(ErrorMessage(str(exc)))
+
+    @staticmethod
+    def _parse_workflow_command(command: str) -> tuple[str, str, str]:
+        """Split `/workflow` arguments into `(subcommand, name, rest)`.
+
+        Returns:
+            The lower-cased subcommand (`list` when omitted), the workflow
+            name, and the remaining argument text.
+        """
+        parts = command.strip().split(maxsplit=3)
+        padded = [*parts[1:], "", "", ""]
+        subcommand = padded[0].lower() or "list"
+        return subcommand, padded[1], padded[2].strip()
+
+    async def _mount_workflow_list(self, root: Path) -> None:
+        """Show workflows saved under `.deepagents/workflows`."""
+        from deepagents_code import workflow_store
+
+        names = workflow_store.list_workflows(root)
+        if not names:
+            await self._mount_message(
+                AppMessage(
+                    "No workflows found in .deepagents/workflows. "
+                    "Save one with /workflow save <name> <file>."
+                )
+            )
+            return
+        lines = [f"Workflows in .deepagents/workflows ({len(names)}):"]
+        lines.extend(f"  - {name}" for name in names)
+        await self._mount_message(AppMessage("\n".join(lines)))
+
+    async def _workflow_validate(self, root: Path, name: str) -> None:
+        """Statically validate one saved workflow script."""
+        from langchain_quickjs import validate_workflow_script
+
+        from deepagents_code import workflow_store
+
+        if not name:
+            await self._mount_message(AppMessage("Usage: /workflow validate <name>"))
+            return
+        script = workflow_store.read_workflow(root, name)
+        meta = validate_workflow_script(script, expected_name=name)
+        phases = " → ".join(meta["phases"])
+        await self._mount_message(
+            AppMessage(f"Workflow '{meta['name']}' is valid.\nPhases: {phases}")
+        )
+
+    async def _workflow_save(
+        self,
+        root: Path,
+        context: ProjectContext,
+        name: str,
+        source: str,
+    ) -> None:
+        """Validate a script and save it into `.deepagents/workflows`."""
+        from langchain_quickjs import validate_workflow_script
+
+        from deepagents_code import workflow_store
+
+        if not name:
+            await self._mount_message(AppMessage("Usage: /workflow save <name> [file]"))
+            return
+        normalized = workflow_store.validate_workflow_name(name)
+        if source:
+            source_path = context.resolve_user_path(source)
+            try:
+                script = await asyncio.to_thread(
+                    source_path.read_text, encoding="utf-8"
+                )
+            except OSError as exc:
+                msg = f"Could not read {source_path}: {exc}"
+                await self._mount_message(ErrorMessage(msg))
+                return
+        else:
+            script = workflow_store.read_workflow(root, normalized)
+        meta = validate_workflow_script(script, expected_name=normalized)
+        path = workflow_store.write_workflow(root, normalized, script)
+        phases = " → ".join(meta["phases"])
+        await self._mount_message(
+            AppMessage(f"Saved workflow '{meta['name']}' to {path}\nPhases: {phases}")
+        )
+
+    async def _workflow_run(self, root: Path, name: str) -> None:
+        """Run a saved workflow script in the foreground."""
+        from langchain_quickjs import validate_workflow_script
+
+        from deepagents_code import workflow_store
+        from deepagents_code.workflow_runner import run_workflow_for_agent
+
+        if not name:
+            await self._mount_message(AppMessage("Usage: /workflow run <name>"))
+            return
+        script = workflow_store.read_workflow(root, name)
+        validate_workflow_script(script, expected_name=name)
+        thread_id = self._lc_thread_id
+        if not thread_id or self._connecting or self._thread_switching:
+            await self._mount_message(
+                AppMessage("Connect to a dcode session before running workflows.")
+            )
+            return
+        config: RunnableConfig = {"configurable": {"thread_id": thread_id}}
+        remote = self._remote_agent()
+        if remote is not None:
+            outcome = await remote.arun_workflow(
+                script, workflow_name=name, config=config
+            )
+        elif self._agent is not None:
+            snapshot = await self._agent.aget_state(config)
+            state = dict(snapshot.values) if snapshot is not None else {}
+            outcome = await run_workflow_for_agent(
+                self._agent,
+                script,
+                workflow_name=name,
+                state=state,
+                config=config,
+            )
+        else:
+            await self._mount_message(
+                AppMessage("Connect to a dcode session before running workflows.")
+            )
+            return
+        await self._mount_message(
+            AppMessage(self._format_workflow_outcome(name, outcome))
+        )
+
+    @staticmethod
+    def _format_workflow_outcome(name: str, outcome: Mapping[str, Any]) -> str:
+        """Render a workflow result envelope as chat text.
+
+        Returns:
+            A multi-line summary with phases, result, or error details.
+        """
+        phases = outcome.get("phases") or []
+        phase_line = " → ".join(str(phase) for phase in phases) or "(none)"
+        if outcome.get("outcome") == "success":
+            rendered = json.dumps(outcome.get("result"), ensure_ascii=False)
+            return (
+                f"Workflow '{name}' completed.\n"
+                f"Phases: {phase_line}\n"
+                f"Result: {rendered}"
+            )
+        error = outcome.get("error")
+        error_type = "Error"
+        detail = str(error)
+        if isinstance(error, Mapping):
+            error_type = str(error.get("type") or "Error")
+            detail = str(error.get("message") or "")
+            rule = error.get("rule")
+            if rule:
+                detail = f"{detail} (rule: {rule})"
+        return (
+            f"Workflow '{name}' failed ({error_type}).\n"
+            f"Phases: {phase_line}\n"
+            f"Error: {detail}"
+        )
+
     async def _handle_command(self, command: str) -> None:
         """Handle a slash command.
 
@@ -19190,6 +19385,8 @@ class DeepAgentsApp(App):
             ("/rubric ", "/criteria ")
         ):
             await self._handle_rubric_command(command)
+        elif cmd == "/workflow" or cmd.startswith("/workflow "):
+            await self._handle_workflow_command(command)
         elif cmd in {"/clear", "/force-clear"}:
             from deepagents_code.hooks.models.domain import (
                 SessionEndCause,
