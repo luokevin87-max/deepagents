@@ -1,5 +1,15 @@
-"""IR-to-LangGraph compiler.
+"""IR-to-LangGraph compiler for fixed linear workflows."""
 
-Compiles the flat-DAG workflow IR into a `StateGraph` with a checkpointer.
-Lands with the minimal linear-workflow ticket; placeholder for now.
-"""
+from workflow_platform.compiler.state_graph import (
+    NodeEventCallback,
+    NodeExecutionError,
+    WorkflowState,
+    compile_workflow,
+)
+
+__all__ = [
+    "NodeEventCallback",
+    "NodeExecutionError",
+    "WorkflowState",
+    "compile_workflow",
+]

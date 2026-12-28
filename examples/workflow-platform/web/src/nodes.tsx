@@ -6,10 +6,13 @@ import type {
 } from '@flowgram.ai/free-layout-editor';
 import {
   Field,
+  FlowNodeFormData,
   NodeRender,
   WorkflowNodeRenderer,
   useNodeRender,
 } from '@flowgram.ai/free-layout-editor';
+import { useNodeStatusContext } from './node-status-context';
+import type { NodeRunStatus } from './types/workflow-ir';
 
 /** 审批节点表单值。 */
 export interface ApprovalFormValues {
@@ -104,17 +107,83 @@ export const taskNodeRegistry: WorkflowNodeRegistry = {
   formMeta: taskFormMeta,
 };
 
+const IR_TITLE_FALLBACK: Record<string, string> = {
+  start: '开始',
+  agent: 'AI 助手',
+  tool: '业务工具',
+  assign: '结果汇总',
+  end: '结束',
+};
+
+const irNodeHintMeta: FormMeta = {
+  render: () => (
+    <div className="wf-ir-node-hint">在右侧编辑输入映射</div>
+  ),
+};
+
+export const startNodeRegistry: WorkflowNodeRegistry = {
+  type: 'start',
+  meta: {
+    title: IR_TITLE_FALLBACK.start,
+    isStart: true,
+    defaultPorts: [{ type: 'output' }] as WorkflowPort[],
+  },
+  formMeta: irNodeHintMeta,
+};
+
+export const agentNodeRegistry: WorkflowNodeRegistry = {
+  type: 'agent',
+  meta: { title: IR_TITLE_FALLBACK.agent },
+  formMeta: irNodeHintMeta,
+};
+
+export const toolNodeRegistry: WorkflowNodeRegistry = {
+  type: 'tool',
+  meta: { title: IR_TITLE_FALLBACK.tool },
+  formMeta: irNodeHintMeta,
+};
+
+export const assignNodeRegistry: WorkflowNodeRegistry = {
+  type: 'assign',
+  meta: { title: IR_TITLE_FALLBACK.assign },
+  formMeta: irNodeHintMeta,
+};
+
+export const endNodeRegistry: WorkflowNodeRegistry = {
+  type: 'end',
+  meta: {
+    title: IR_TITLE_FALLBACK.end,
+    isNodeEnd: true,
+    defaultPorts: [{ type: 'input' }] as WorkflowPort[],
+  },
+  formMeta: irNodeHintMeta,
+};
+
 export const nodeRegistries: WorkflowNodeRegistry[] = [
+  startNodeRegistry,
+  agentNodeRegistry,
+  toolNodeRegistry,
+  assignNodeRegistry,
+  endNodeRegistry,
   taskNodeRegistry,
   approvalNodeRegistry,
 ];
 
 function nodeTitle(node: WorkflowNodeEntity): string {
+  if (String(node.flowNodeType) in IR_TITLE_FALLBACK) {
+    try {
+      const values = node.getData(FlowNodeFormData).formModel.toJSON() as Record<string, unknown>;
+      if (typeof values.title === 'string' && values.title.trim()) {
+        return values.title;
+      }
+    } catch {
+      // fall back to registry title
+    }
+  }
   const title = node.getNodeMeta<Record<string, unknown>>().title;
   return typeof title === 'string' && title.length > 0 ? title : String(node.flowNodeType);
 }
 
-/** 命名端口标签，渲染在节点内，证明多输出端口不依赖 Semi UI。 */
 function PortLabels({ node }: { node: WorkflowNodeEntity }) {
   const { ports } = useNodeRender(node);
   return (
@@ -134,18 +203,70 @@ function PortLabels({ node }: { node: WorkflowNodeEntity }) {
   );
 }
 
+const STATUS_TEXT: Record<NodeRunStatus | 'idle', string> = {
+  idle: '未运行',
+  pending: '等待中',
+  running: '运行中',
+  succeeded: '已完成',
+  failed: '失败',
+};
+
+function formatOutputPreview(output: unknown): string {
+  try {
+    const text = typeof output === 'string' ? output : JSON.stringify(output);
+    return text.length > 90 ? `${text.slice(0, 90)}…` : text;
+  } catch {
+    return String(output);
+  }
+}
+
 /**
  * 默认节点渲染组件（materials.renderDefaultNode）。
- * 只用 FlowGram 自带组件 + 原生 DOM，不引入任何 UI 库。
+ * 只用 FlowGram 自带组件 + 原生 DOM，并支持试运行蓝 → 绿状态高亮与输出预览。
  */
 export function RenderDefaultNode({ node }: { node: WorkflowNodeEntity }) {
+  const runtime = useNodeStatusContext();
+  const runState = runtime.statuses[node.id];
+  const status: NodeRunStatus | 'idle' = runState?.status ?? 'idle';
+
   return (
-    <WorkflowNodeRenderer node={node} className="wf-node">
-      <div className="wf-node-title" data-testid={`wf.node.title.${node.id}`}>
-        {nodeTitle(node)}
+    <WorkflowNodeRenderer node={node} className={`wf-node wf-node--${status}`}>
+      <div
+        className={`wf-node-card wf-node-card--${status}`}
+        data-testid={`wf.node.card.${node.id}`}
+        data-status={status}
+      >
+        <div className="wf-node-header-row">
+          <div
+            className="wf-node-title"
+            data-testid={`wf.node.title.${node.id}`}
+            onClick={(event) => {
+              event.stopPropagation();
+              runtime.onSelectNode?.(node.id);
+            }}
+          >
+            {nodeTitle(node)}
+          </div>
+          <span
+            className={`wf-node-badge wf-node-badge--${status}`}
+            data-testid={`wf.node.status.${node.id}`}
+          >
+            {STATUS_TEXT[status]}
+          </span>
+        </div>
+        <PortLabels node={node} />
+        <NodeRender node={node} />
+        {runState?.error ? (
+          <div className="wf-node-error-preview" data-testid={`wf.node.error.${node.id}`}>
+            {formatOutputPreview(runState.error)}
+          </div>
+        ) : null}
+        {runState?.output !== undefined ? (
+          <div className="wf-node-output-preview" data-testid={`wf.node.output.${node.id}`}>
+            {formatOutputPreview(runState.output)}
+          </div>
+        ) : null}
       </div>
-      <PortLabels node={node} />
-      <NodeRender node={node} />
     </WorkflowNodeRenderer>
   );
 }

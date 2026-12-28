@@ -1,4 +1,8 @@
-"""Workflow run execution: invoke, resume, cancel, and SSE event streaming.
+"""Workflow run execution and event streaming."""
 
-Lands with the minimal linear-workflow ticket; placeholder for now.
-"""
+from workflow_platform.executor.runner import (
+    RunInputValidationError,
+    WorkflowRunManager,
+)
+
+__all__ = ["RunInputValidationError", "WorkflowRunManager"]
