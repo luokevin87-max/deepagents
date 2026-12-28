@@ -74,14 +74,19 @@ def _parse_index(body: str) -> dict[str, tuple[str, int]]:
     return index
 
 
-def build_large_memory_fixture(base: Path) -> tuple[list[str], dict[str, str], list[FactSpec]]:
-    """Create 3 multi-section AGENTS.md files (~1000 lines, >100 KB) and 24 facts."""
+def build_large_memory_fixture(base: Path, *, virtual: bool = False) -> tuple[list[str], dict[str, str], list[FactSpec]]:
+    """Create 3 multi-section AGENTS.md files (~1000 lines, >100 KB) and 24 facts.
+
+    Args:
+        base: Directory prefix for host paths (used when `virtual=False`).
+        virtual: Use virtual `/...` source paths compatible with `read_file` on all OSes.
+    """
     sources: list[str] = []
     raw_map: dict[str, str] = {}
     facts: list[FactSpec] = []
     fact_idx = 0
     for name in ("user", "project", "org"):
-        path = str(base / name / "AGENTS.md")
+        path = f"/{name}/AGENTS.md" if virtual else str(base / name / "AGENTS.md")
         lines = [f"# {name} memory", ""]
         for sec_idx in range(8):
             heading = f"## Policy {fact_idx:02d} topic-{name}-{sec_idx}"
@@ -446,8 +451,10 @@ class _IndexThenReadModel(GenericFakeChatModel):
 
 
 def test_create_deep_agent_budget_index_retrieves_all_facts_via_read_file(tmp_path: Path) -> None:
-    sources, raw_map, facts = build_large_memory_fixture(tmp_path)
-    backend = FilesystemBackend(root_dir=str(tmp_path), virtual_mode=False)
+    # `read_file` validates virtual paths via `validate_path` (rejects Windows drive paths),
+    # so use `virtual_mode=True` and `/...` source paths for cross-OS `read_file` retrieval.
+    sources, raw_map, facts = build_large_memory_fixture(tmp_path, virtual=True)
+    backend = FilesystemBackend(root_dir=str(tmp_path), virtual_mode=True)
     backend.upload_files([(path, text.encode("utf-8")) for path, text in raw_map.items()])
 
     model = _IndexThenReadModel(
