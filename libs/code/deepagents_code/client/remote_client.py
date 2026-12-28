@@ -645,6 +645,8 @@ class RemoteAgent:
         config: Mapping[str, Any],
         budget: Mapping[str, Any] | None = None,
         inputs: object = None,
+        approved: bool = False,
+        approved_subagents: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Start a workflow in the background and await its result envelope.
 
@@ -654,6 +656,8 @@ class RemoteAgent:
             config: Configuration identifying the main conversation thread.
             budget: Optional `WorkflowBudget` overrides.
             inputs: Optional JSON-serializable value exposed as `input`.
+            approved: Whether the user approved phases and subagent roster.
+            approved_subagents: Optional approved `subagentType` scope.
 
         Returns:
             The terminal workflow result envelope with `cost` populated.
@@ -664,6 +668,8 @@ class RemoteAgent:
             config=config,
             budget=budget,
             inputs=inputs,
+            approved=approved,
+            approved_subagents=approved_subagents,
         )
 
     async def astart_workflow(
@@ -674,6 +680,8 @@ class RemoteAgent:
         config: Mapping[str, Any],
         budget: Mapping[str, Any] | None = None,
         inputs: object = None,
+        approved: bool = False,
+        approved_subagents: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Start a workflow script as a background run and return immediately.
 
@@ -683,10 +691,12 @@ class RemoteAgent:
             config: Config identifying the parent (main) conversation thread.
             budget: Optional `WorkflowBudget` overrides.
             inputs: Optional JSON-serializable input exposed as global `input`.
+            approved: Whether the user approved phases and subagent roster.
+            approved_subagents: Optional approved `subagentType` scope.
 
         Returns:
             Handle dict with `run_id`, background `thread_id`, `workflow_name`,
-            `parent_thread_id`, and initial `status`.
+            `parent_thread_id`, `status`, and `declared_phases`.
         """
         return await self._workflow_bridge.astart_workflow(
             script,
@@ -694,7 +704,43 @@ class RemoteAgent:
             config=config,
             budget=budget,
             inputs=inputs,
+            approved=approved,
+            approved_subagents=approved_subagents,
         )
+
+    async def aresume_workflow(
+        self,
+        target: str,
+        *,
+        approved: bool = False,
+        approved_subagents: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Resume a terminal background workflow from its failed stage.
+
+        Args:
+            target: Prior `run_id` or workflow name.
+            approved: Whether the user approved the resume plan.
+            approved_subagents: Optional approved `subagentType` scope.
+
+        Returns:
+            Handle dict for the new run (same background `thread_id`).
+        """
+        return await self._workflow_bridge.aresume_workflow(
+            target,
+            approved=approved,
+            approved_subagents=approved_subagents,
+        )
+
+    async def aget_workflow_launch_info(self, target: str) -> dict[str, Any] | None:
+        """Return script and completed-stage info for a tracked workflow run.
+
+        Args:
+            target: Prior `run_id` or workflow name.
+
+        Returns:
+            Launch info dict, or `None` when no tracked run matches.
+        """
+        return await self._workflow_bridge.aget_workflow_launch_info(target)
 
     async def awatch_workflow(
         self,

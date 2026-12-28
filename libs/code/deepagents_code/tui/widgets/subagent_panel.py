@@ -32,10 +32,15 @@ from deepagents_code.config import get_glyphs
 from deepagents_code.formatting import format_duration
 from deepagents_code.theme import get_theme_colors
 from deepagents_code.tui.widgets.loading import Spinner
+from deepagents_code.tui.widgets.workflow_panel import (
+    WORKFLOW_UNGROUPED_STAGE,
+    WorkflowGroupTracker,
+    workflow_stage_key,
+)
 from deepagents_code.unicode_security import sanitize_control_chars
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Collection, Mapping, Sequence
 
     from textual import events
     from textual.app import ComposeResult
@@ -119,6 +124,18 @@ class _Phase:
 
     order: list[str] = field(default_factory=list)
     """Record ids in arrival order, defining render sequence."""
+
+    label: str = ""
+    """Optional display label (declared stage title for workflow groups)."""
+
+    workflow_id: str | None = None
+    """Owning workflow lineage id, or `None` for classic `js_eval` batches."""
+
+    stage_status: str = ""
+    """Workflow stage lifecycle (`pending`/`running`/`done`/`error`/`cancelled`)."""
+
+    stage_error: str | None = None
+    """Failure summary for this stage when `stage_status == "error"`."""
 
     def add(self, record: _SubagentRecord) -> None:
         """Insert or replace a subagent record, preserving arrival order."""
@@ -302,6 +319,8 @@ class SubagentPanel(Vertical):
         super().__init__(**kwargs)
         self._phases: dict[str, _Phase] = {}
         self._phase_order: list[str] = []
+        self._wf_groups = WorkflowGroupTracker()
+        self._wf_event_context: tuple[str, str] | None = None
         self._active_eval_id: str | None = None
         self._selected_eval_id: str | None = None
         self._model_label: str | None = None
@@ -347,6 +366,12 @@ class SubagentPanel(Vertical):
         and that this is the main-agent namespace. We defensively re-validate
         every field here so malformed payloads can never corrupt panel state.
         """
+        if self._wf_event_context is not None:
+            wf_id, wf_name = self._wf_event_context
+            self._apply_workflow_subagent_event(
+                event, workflow_id=wf_id, workflow_name=wf_name
+            )
+            return
         phase = event.get("phase")
         sub_id = event.get("id")
         if not isinstance(sub_id, str) or not sub_id:
@@ -389,6 +414,192 @@ class SubagentPanel(Vertical):
         self._show()
         self._apply_body_height()
         self._ensure_timer()
+
+    def register_workflow_group(
+        self,
+        *,
+        workflow_id: str,
+        workflow_name: str,
+        declared_phases: Sequence[str],
+    ) -> None:
+        """Declare a workflow's phases up front (including unstarted ones).
+
+        Creates one selectable stage row per `meta.phases` entry immediately so
+        declared-but-not-started stages are visible before any subagent spawns.
+        """
+        self._wf_groups.register(workflow_id, workflow_name, list(declared_phases))
+        self._ensure_workflow_stage_rows(workflow_id)
+        self._sync_workflow_stages()
+        if self._active_eval_id is None and declared_phases:
+            self._active_eval_id = workflow_stage_key(
+                workflow_id, next(iter(declared_phases))
+            )
+        self.expanded = True
+        self._show()
+        self._apply_body_height()
+        self._refresh()
+
+    def on_workflow_phase_event(self, event: Mapping[str, Any]) -> None:
+        """Record a `workflow_phase` entry and move active selection to it."""
+        phase = event.get("phase")
+        wf_id = event.get("workflow_id") or event.get("run_id")
+        if (
+            not isinstance(phase, str)
+            or not phase
+            or not isinstance(wf_id, str)
+            or not wf_id
+        ):
+            return
+        raw_name = event.get("workflow_name")
+        name = raw_name if isinstance(raw_name, str) and raw_name else wf_id
+        self._wf_groups.enter_phase(wf_id, phase, name)
+        self._ensure_workflow_stage_rows(wf_id)
+        self._sync_workflow_stages()
+        self._active_eval_id = workflow_stage_key(wf_id, phase)
+        self._show()
+        self._apply_body_height()
+        self._ensure_timer()
+        self._refresh()
+
+    def set_workflow_event_context(
+        self, workflow_id: str | None, workflow_name: str | None = None
+    ) -> None:
+        """Scope the next `on_subagent_event` call to one workflow run lineage."""
+        self._wf_event_context = (
+            (workflow_id, workflow_name or workflow_id)
+            if workflow_id is not None
+            else None
+        )
+
+    def on_workflow_subagent_event(
+        self,
+        event: dict[str, Any],
+        *,
+        workflow_id: str,
+        workflow_name: str,
+    ) -> None:
+        """Apply a native `subagent` event to its active workflow stage row."""
+        self._apply_workflow_subagent_event(
+            event, workflow_id=workflow_id, workflow_name=workflow_name
+        )
+
+    def _apply_workflow_subagent_event(
+        self,
+        event: dict[str, Any],
+        *,
+        workflow_id: str,
+        workflow_name: str,
+    ) -> None:
+        """Route one `subagent` event into the group's active stage row."""
+        phase = event.get("phase")
+        sub_id = event.get("id")
+        if (
+            not isinstance(sub_id, str)
+            or not sub_id
+            or phase
+            not in {
+                "start",
+                "complete",
+                "error",
+            }
+        ):
+            return
+        group = self._wf_groups.register(workflow_id, workflow_name, [])
+        key: str | None = None
+        if phase in {"complete", "error"}:
+            key = next(
+                (k for k, p in self._phases.items() if sub_id in p.records),
+                None,
+            )
+        if key is None:
+            stage = group.active_stage or WORKFLOW_UNGROUPED_STAGE
+            if stage not in group.entered:
+                group.entered.append(stage)
+            key = workflow_stage_key(workflow_id, stage)
+        self._ensure_workflow_stage_rows(workflow_id)
+        self._active_eval_id = key
+        if phase == "start":
+            self._handle_start(sub_id, key, event)
+        else:
+            self._handle_finish(sub_id, key, phase, event)
+        if phase == "error":
+            sub_type = event.get("subagent_type")
+            raw_err = event.get("error")
+            prefix = f"{sub_type}: " if isinstance(sub_type, str) and sub_type else ""
+            detail = raw_err if isinstance(raw_err, str) and raw_err else "failed"
+            self._wf_groups.record_subagent_error(
+                workflow_id, f"{prefix}{detail}", workflow_name
+            )
+        self._sync_workflow_stages()
+        self._show()
+        self._apply_body_height()
+        self._refresh()
+
+    def finalize_workflow_group(
+        self,
+        workflow_id: str,
+        *,
+        outcome: str,
+        error: str | None = None,
+    ) -> None:
+        """Settle a workflow's stages on completion, error, or cancellation."""
+        group = self._wf_groups.finish(workflow_id, outcome, error)
+        if group is None:
+            return
+        self._ensure_workflow_stage_rows(workflow_id)
+        self._sync_workflow_stages()
+        open_ids = {
+            r.id
+            for key in self._phase_order
+            if self._phases[key].workflow_id == workflow_id
+            for r in self._phases[key].records.values()
+            if r.status == "running"
+        }
+        self.finalize_running(ids=open_ids)
+        self._sync_workflow_stages()
+        if not self._any_running():
+            self._stop_timer()
+        self._refresh()
+
+    def _ensure_workflow_stage_rows(self, workflow_id: str) -> None:
+        """Ensure `_Phase` rows exist and are ordered for a workflow group."""
+        group = self._wf_groups.groups[workflow_id]
+        stages = group.all_stages()
+        keys: list[str] = []
+        for idx, stage in enumerate(stages):
+            key = workflow_stage_key(workflow_id, stage)
+            keys.append(key)
+            phase = self._phases.get(key)
+            if phase is None:
+                phase = _Phase(
+                    eval_id=key,
+                    index=idx + 1,
+                    label=stage,
+                    workflow_id=workflow_id,
+                    stage_status="pending",
+                )
+                self._phases[key] = phase
+            phase.index = idx + 1
+            phase.label = stage
+        old_group_positions = [
+            i
+            for i, k in enumerate(self._phase_order)
+            if self._phases[k].workflow_id == workflow_id
+        ]
+        other_keys = [
+            k for k in self._phase_order if self._phases[k].workflow_id != workflow_id
+        ]
+        pos = old_group_positions[0] if old_group_positions else len(other_keys)
+        self._phase_order = [*other_keys[:pos], *keys, *other_keys[pos:]]
+
+    def _sync_workflow_stages(self) -> None:
+        """Copy computed stage statuses from tracker onto `_Phase` records."""
+        for wf_id, group in self._wf_groups.groups.items():
+            for stage in group.all_stages():
+                phase = self._phases.get(workflow_stage_key(wf_id, stage))
+                if phase is not None:
+                    phase.stage_status = self._wf_groups.stage_status(group, stage)
+                    phase.stage_error = group.stage_errors.get(stage)
 
     def _ensure_phase(self, eval_key: str) -> _Phase:
         """Return the phase for `eval_key`, creating and ordering it if new.
@@ -594,6 +805,7 @@ class SubagentPanel(Vertical):
         """
         self._phases.clear()
         self._phase_order.clear()
+        self._wf_groups.clear()
         self._active_eval_id = None
         self._selected_eval_id = None
         self._applied_height = None
@@ -755,6 +967,9 @@ class SubagentPanel(Vertical):
         keeps its natural width and the `1fr` summary ellipsizes. Merging them
         back into one `Static` would truncate the hint instead.
         """
+        if self._wf_groups.groups:
+            self._refresh_workflow_header()
+            return
         colors = get_theme_colors(self)
         glyphs = get_glyphs()
         caret = (
@@ -813,6 +1028,71 @@ class SubagentPanel(Vertical):
             )
         return parts
 
+    def _refresh_workflow_header(self) -> None:
+        """Render header summary for workflow-grouped stages and subagents."""
+        colors = get_theme_colors(self)
+        glyphs = get_glyphs()
+        caret = (
+            glyphs.disclosure_expanded if self.expanded else glyphs.disclosure_collapsed
+        )
+        done, total, failed, _cancelled = self._turn_counts()
+        group_ids = list(self._wf_groups.groups)
+        names = sorted({self._wf_groups.groups[wid].name for wid in group_ids})
+        label = names[0] if len(names) == 1 else f"{len(names)} workflows"
+        done_stages = sum(self._wf_groups.summary(wid)[0] for wid in group_ids)
+        total_stages = sum(self._wf_groups.summary(wid)[1] for wid in group_ids)
+        if self._any_running() or not total_stages:
+            icon, tint = self._spinner.next_frame(), colors.warning
+        elif failed:
+            icon, tint = glyphs.error, colors.error
+        else:
+            icon, tint = glyphs.checkmark, colors.success
+        parts: list[Content] = [
+            Content.styled(f"{caret} {icon}  workflow {label}", tint)
+        ]
+        meta = (
+            f"   {done_stages}/{total_stages} stages  "
+            f"{glyphs.separator}  {done}/{total} subagents"
+        )
+        parts.append(Content.styled(meta, colors.muted))
+        self._update_cached("subagent-header-summary", Content.assemble(*parts))
+        hint = (
+            "click or Ctrl+T to collapse"
+            if self.expanded
+            else "click or Ctrl+T to expand"
+        )
+        self._update_cached("subagent-header-hint", Content.styled(hint, colors.muted))
+
+    def _workflow_phase_row(
+        self,
+        phase: _Phase,
+        *,
+        selected: bool,
+        colors: Any,  # noqa: ANN401 — ThemeColors
+    ) -> Content:
+        """Render one workflow stage row including declared-not-started tag.
+
+        Returns:
+            Styled `Content` for one workflow stage in the phases pane.
+        """
+        glyphs = get_glyphs()
+        done, total = phase.counts()
+        status = phase.stage_status
+        if status == "done":
+            mark, tag, tint = glyphs.checkmark, f"{done}/{total}", colors.success
+        elif status == "error":
+            mark, tag, tint = glyphs.error, "failed", colors.error
+        elif status == "running":
+            mark, tag = self._spinner.current_frame(), f"{done}/{total}"
+            tint = colors.warning
+        elif status == "cancelled":
+            mark, tag, tint = glyphs.circle_empty, "cancelled", colors.muted
+        else:
+            mark, tag, tint = glyphs.circle_empty, "not started", colors.muted
+        caret = glyphs.cursor if selected else " "
+        text = _sanitize(f"{caret} {mark} {phase.label} {tag}", max_chars=22)
+        return Content.styled(text, colors.primary if selected else tint)
+
     def _refresh_phases(self) -> None:
         """Render the left pane: one selectable row per phase (eval batch)."""
         try:
@@ -838,6 +1118,25 @@ class SubagentPanel(Vertical):
         )
         self._update_cached("subagent-phases", Content("\n").join(rows))
 
+    @staticmethod
+    def _render_phase_summary(
+        phase: _Phase,
+        colors: Any,  # noqa: ANN401 — ThemeColors
+    ) -> list[Content]:
+        """Render optional empty-stage hint row for unstarted workflow stages.
+
+        Returns:
+            Hint `Content` list, empty for classic batches or populated stages.
+        """
+        if phase.workflow_id is None or phase.records:
+            return []
+        note = (
+            "Not started (declared phase)"
+            if phase.stage_status == "pending"
+            else "No subagents dispatched in this stage"
+        )
+        return [Content.styled(f"  {note}", colors.muted)]
+
     def _phase_row(
         self,
         phase: _Phase,
@@ -851,6 +1150,8 @@ class SubagentPanel(Vertical):
             The styled `Content` for the phase's row in the left pane.
         """
         glyphs = get_glyphs()
+        if phase.workflow_id is not None:
+            return self._workflow_phase_row(phase, selected=selected, colors=colors)
         done, total = phase.counts()
         if phase.all_terminal():
             if phase.any_error():
@@ -909,6 +1210,8 @@ class SubagentPanel(Vertical):
                 self._render_row(phase.records[sub_id], task_col, glyphs, colors)
                 for sub_id in phase.order
             )
+        elif phase is not None and phase.workflow_id is not None:
+            rows.extend(self._render_phase_summary(phase, colors))
         self._update_cached(
             "subagent-agents", Content("\n").join(rows) if rows else Content("")
         )

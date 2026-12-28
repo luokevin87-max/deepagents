@@ -343,7 +343,15 @@ def apply_workflow_part(
                 record["current_phase"] = phase
                 if phase not in record["phases"]:
                     record["phases"].append(phase)
-            payload = {**dict(data), "run_id": run_id}
+            payload = {
+                **dict(data),
+                "run_id": run_id,
+                "workflow_id": data.get("workflow_id")
+                or record.get("thread_id")
+                or run_id,
+            }
+            if record.get("workflow_name") and not payload.get("workflow_name"):
+                payload["workflow_name"] = record["workflow_name"]
             safe_workflow_callback(on_phase_event, payload)
         elif kind == "session_cost":
             cost = valid_usd(data.get("total"))
