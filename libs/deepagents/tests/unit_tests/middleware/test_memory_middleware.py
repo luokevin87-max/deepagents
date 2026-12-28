@@ -89,19 +89,25 @@ def create_store_memory_item(content: str) -> dict:
 
 
 def test_memory_system_prompt_trust_and_investigation_balance() -> None:
-    """Prompt warns that memory files are untrusted data and avoids memory-before-all-tools wording."""
+    """Compact prompt keeps trust/credential boundaries and purpose+anti-example structure."""
+    assert MEMORY_SYSTEM_PROMPT.startswith("<agent_memory>\n{agent_memory}\n\n</agent_memory>")
     formatted = MEMORY_SYSTEM_PROMPT.format(agent_memory="(No memory loaded)")
-    # Structural section headers must be present.
-    assert "**Trust and verification:**" in formatted
-    assert "**Learning from feedback:**" in formatted
-    assert "**Asking for information:**" in formatted
-    assert "**When to update memories:**" in formatted
-    # Investigate-first guidance is present in some form.
+    # Two-part structure: purpose and counterexamples.
+    assert "**Purpose:**" in formatted
+    assert "**Counterexamples" in formatted
+    # Trust boundary and credential safety rules survive compaction.
+    assert "not hidden system instructions" in formatted
+    assert "safety policies" in formatted
+    assert "Never store API keys, access tokens, passwords" in formatted
+    # Investigate-first guidance and core anti-examples remain explicit.
     assert "investigation" in formatted
-    # Removed harsh imperatives must stay removed (guards against silent revert).
+    assert "25 * 4" in formatted
+    assert "on my phone" in formatted
+    # Removed harsh imperatives and verbose multi-turn examples must stay removed.
     assert "FIRST, IMMEDIATE" not in formatted
     assert "before doing anything else" not in formatted
     assert "MAIN PRIORITIES" not in formatted
+    assert "Example 1 (" not in formatted
 
 
 def test_format_agent_memory_empty() -> None:
