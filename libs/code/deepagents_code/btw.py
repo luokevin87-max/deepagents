@@ -611,6 +611,65 @@ class BtwOperation(AgentMiddleware):
             command=_checkpoint_update(request, saved=saved),
         )
 
+    async def model_for_thread(
+        self, thread_id: str, state: Mapping[str, object]
+    ) -> tuple[BaseChatModel, dict[str, Any]]:
+        """Resolve the thread's active tool-free chat model and settings.
+
+        Prefers the latest live model snapshot for `thread_id`, falling back to
+        checkpoint model settings/spec and workspace bootstrap defaults. Does
+        not reload instructions or mutate conversation state, so callers such
+        as workflow drafting can reuse the session model without a graph run.
+
+        Returns:
+            Unbound tool-free chat model and tool-free generation settings.
+
+        Raises:
+            TypeError: If the configured model is not a chat model.
+        """
+        from deepagents_code.config import (
+            MODEL_RETRIES_ATTR,
+            create_model,
+            use_environment,
+        )
+
+        with use_environment(self._environ):
+            snapshot = self._snapshots.get(thread_id)
+            model, _system, settings = snapshot or (self._model, self._system, {})
+            if snapshot is None:
+                saved_settings = state.get("_btw_model_settings")
+                if isinstance(saved_settings, Mapping):
+                    settings = dict(saved_settings)
+            settings = deepcopy(settings)
+            spec = state.get("_model_spec")
+            if (snapshot is None and isinstance(spec, str) and spec) or isinstance(
+                model, str
+            ):
+                params = state.get("_model_params")
+                retries = state.get("_btw_model_retries")
+                result = await asyncio.to_thread(
+                    create_model,
+                    spec if isinstance(spec, str) and spec else str(model),
+                    extra_kwargs=dict(params) if isinstance(params, Mapping) else None,
+                    profile_overrides=self._profile_overrides,
+                    bind_preserved_thinking=False,
+                    cli_max_retries=retries if type(retries) is int else None,
+                )
+                model = result.model
+            settings = tool_free_settings(model, settings)
+            while isinstance(model, RunnableBinding):
+                model = model.bound
+            if not isinstance(model, BaseChatModel):
+                msg = "Side operations require an unbound chat model."
+                raise TypeError(msg)
+            model = tool_free_model(model)
+            if (
+                snapshot is None
+                and type(retries := state.get("_btw_model_retries")) is int
+            ):
+                setattr(model, MODEL_RETRIES_ATTR, retries)
+            return model, settings
+
     async def _resolve_context(
         self, thread_id: str, state: Mapping[str, object]
     ) -> tuple[BaseChatModel, SystemMessage, dict[str, Any]]:
@@ -622,37 +681,10 @@ class BtwOperation(AgentMiddleware):
 
         Raises:
             TypeError: If the configured model is not a chat model.
-        """
-        from deepagents_code.config import MODEL_RETRIES_ATTR, create_model
-
+        """  # noqa: DOC502 — raised by model_for_thread
         snapshot = self._snapshots.get(thread_id)
-        model, system, settings = snapshot or (self._model, self._system, {})
-        if snapshot is None:
-            saved_settings = state.get("_btw_model_settings")
-            if isinstance(saved_settings, Mapping):
-                settings = dict(saved_settings)
-        settings = deepcopy(settings)
-        spec = state.get("_model_spec")
-        if (snapshot is None and isinstance(spec, str) and spec) or isinstance(
-            model, str
-        ):
-            params = state.get("_model_params")
-            retries = state.get("_btw_model_retries")
-            result = await asyncio.to_thread(
-                create_model,
-                spec if isinstance(spec, str) and spec else str(model),
-                extra_kwargs=dict(params) if isinstance(params, Mapping) else None,
-                profile_overrides=self._profile_overrides,
-                bind_preserved_thinking=False,
-                cli_max_retries=retries if type(retries) is int else None,
-            )
-            model = result.model
-        settings = tool_free_settings(model, settings)
-        while isinstance(model, RunnableBinding):
-            model = model.bound
-        if not isinstance(model, BaseChatModel):
-            msg = "Side questions require an unbound chat model."
-            raise TypeError(msg)
+        _model, system, _settings = snapshot or (self._model, self._system, {})
+        model, settings = await self.model_for_thread(thread_id, state)
         if snapshot is None:
             saved_system = await _saved_prompt(thread_id, state)
             if saved_system is not None:
@@ -666,9 +698,6 @@ class BtwOperation(AgentMiddleware):
                 system = await _restore_system(
                     system, model, state, self._instruction_middleware
                 )
-        model = tool_free_model(model)
-        if snapshot is None and type(retries := state.get("_btw_model_retries")) is int:
-            setattr(model, MODEL_RETRIES_ATTR, retries)
         return model, system, settings
 
     async def answer(

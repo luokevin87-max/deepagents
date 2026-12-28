@@ -1,4 +1,4 @@
-"""Pre-run approval modal for `/workflow run` and `/workflow resume`."""
+"""Approval modal for `/workflow run`, `/workflow resume`, and draft saves."""
 
 from __future__ import annotations
 
@@ -74,23 +74,37 @@ class WorkflowLaunchConfirmScreen(ModalScreen[bool]):
     """
 
     def __init__(
-        self, plan: Mapping[str, object], *, heading: str | None = None
+        self,
+        plan: Mapping[str, object],
+        *,
+        heading: str | None = None,
+        title: str | None = None,
+        help_text: str | None = None,
+        extra_text: str | None = None,
     ) -> None:
-        """Initialize confirmation modal from a launch or resume plan.
+        """Initialize confirmation modal from a launch, resume, or draft plan.
 
         Args:
             plan: Plan mapping produced by `build_workflow_launch_plan`.
             heading: Optional heading shown above phases (e.g. for resume).
+            title: Optional modal title override (e.g. draft save approval).
+            help_text: Optional keybinding hint override.
+            extra_text: Optional extra body text (e.g. draft script preview).
         """
         super().__init__()
         raw = format_workflow_plan(plan, heading=heading)
+        if extra_text:
+            raw = f"{raw}\n\n{extra_text[:12_000]}"
         self._body_text = "\n".join(
-            sanitize_control_chars(line, max_length=200) for line in raw.splitlines()
+            sanitize_control_chars(line, max_length=400) for line in raw.splitlines()
         )
         title_name = sanitize_control_chars(
             str(plan.get("workflow_name") or "workflow"), max_length=64
         )
-        self._title = f"Approve workflow '{title_name}' before starting?"
+        self._title = title or f"Approve workflow '{title_name}' before starting?"
+        self._help_text = help_text or (
+            "Enter/y: approve once and run · Esc/n: do not run (no dispatches)"
+        )
 
     def compose(self) -> ComposeResult:
         """Compose title, scrollable plan body, and keybinding hint.
@@ -111,7 +125,7 @@ class WorkflowLaunchConfirmScreen(ModalScreen[bool]):
                     markup=False,
                 )
             yield Static(
-                "Enter/y: approve once and run · Esc/n: do not run (no dispatches)",
+                self._help_text,
                 classes="wf-confirm-help",
                 markup=False,
             )

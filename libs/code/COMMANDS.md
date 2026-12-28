@@ -58,7 +58,7 @@ aliases, descriptions, visibility, or hidden-command metadata.
 | `/update` |  | Check for and install updates |
 | `/version` | `/about` | Show version information |
 | `/vim` |  | Toggle Vim keybindings for input prompts |
-| `/workflow` |  | Save, validate, approve, run, and resume JavaScript workflow scripts |
+| `/workflow` |  | Draft, save, validate, approve, run, and resume JavaScript workflows |
 | `/workflows` |  | List background workflow runs, phases, and costs |
 | `/yolo` |  | Switch to YOLO approval mode (no review) |
 
