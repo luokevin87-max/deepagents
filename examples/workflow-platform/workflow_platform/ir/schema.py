@@ -6,7 +6,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-SUPPORTED_NODE_TYPES = frozenset({"start", "agent", "tool", "assign", "end"})
+SUPPORTED_NODE_TYPES = frozenset({"start", "agent", "tool", "assign", "condition", "end"})
 SUPPORTED_VALUE_TYPES = frozenset({"constant", "ref", "template"})
 
 

@@ -12,6 +12,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from typing_extensions import TypedDict
 
+from workflow_platform.ir.condition import DEFAULT_HANDLE, choose_branch_handle
 from workflow_platform.ir.schema import WorkflowIR, WorkflowIRValidationError
 from workflow_platform.ir.validate import validate_workflow
 from workflow_platform.ir.values import resolve_flow_value
@@ -21,10 +22,12 @@ from workflow_platform.registry import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Hashable
+
     from langgraph.checkpoint.base import BaseCheckpointSaver
     from langgraph.graph.state import CompiledStateGraph
 
-    from workflow_platform.ir.schema import IRNode
+    from workflow_platform.ir.schema import IREdge, IRNode
     from workflow_platform.registry import AgentRegistry, ToolRegistry
 
 NodeEventCallback = Callable[[dict[str, Any]], Awaitable[None]]
@@ -92,6 +95,8 @@ async def _compute_node(node: IRNode, state: WorkflowState, start_id: str, agent
         return await _run_agent_node(node, state, start_id, agents)
     if node.type == "tool":
         return await _run_tool_node(node, state, start_id, tools)
+    if node.type == "condition":
+        return {"branch": choose_branch_handle(node, state, start_id)}
     key = "values" if node.type == "assign" else "outputs"
     mapping = node.config.get(key)
     resolved = _resolve_mapping(mapping if isinstance(mapping, Mapping) else {}, state, start_id)
@@ -169,6 +174,18 @@ def _wrap_node(
     return run_node
 
 
+def _add_condition_router(builder: StateGraph, node: IRNode, edges: list[IREdge]) -> None:
+    """Attach one `add_conditional_edges` router for a condition node."""
+    mapping: dict[Hashable, str] = {str(edge.source_handle): edge.target for edge in edges if edge.source == node.id and edge.source_handle}
+
+    def route(state: WorkflowState) -> str:
+        output = (state.get("node_outputs") or {}).get(node.id)
+        handle = output.get("branch") if isinstance(output, Mapping) else None
+        return handle if isinstance(handle, str) and handle in mapping else DEFAULT_HANDLE
+
+    builder.add_conditional_edges(node.id, route, mapping)
+
+
 def compile_workflow(
     ir_input: WorkflowIR | Mapping[str, Any],
     *,
@@ -211,10 +228,15 @@ def compile_workflow(
             on_event=on_node_event,
         )
         builder.add_node(node.id, runner)
+    nodes_by_id = {node.id: node for node in ir.nodes}
     builder.add_edge(START, start_node.id)
     for edge in ir.edges:
-        builder.add_edge(edge.source, edge.target)
+        source_type = nodes_by_id[edge.source].type if edge.source in nodes_by_id else ""
+        if source_type != "condition":
+            builder.add_edge(edge.source, edge.target)
     for node in ir.nodes:
+        if node.type == "condition":
+            _add_condition_router(builder, node, ir.edges)
         if node.type == "end":
             builder.add_edge(node.id, END)
 

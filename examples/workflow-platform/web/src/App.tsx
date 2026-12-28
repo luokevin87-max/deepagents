@@ -5,9 +5,14 @@ import {
   isFormModelV2,
 } from '@flowgram.ai/free-layout-editor';
 import type { FreeLayoutPluginContext, WorkflowJSON } from '@flowgram.ai/free-layout-editor';
-import { createCycleGuardCanAddLine } from './cycle-guard';
+import { ConditionEditor, fieldPathMatches } from './condition-editor';
+import {
+  createCycleGuardCanAddLine,
+  freeLayoutIsDisabledPort,
+  freeLayoutIsErrorLine,
+} from './cycle-guard';
 import type { LineRejectInfo } from './cycle-guard';
-import { nodeRegistries, RenderDefaultNode } from './nodes';
+import { conditionPortsForBranches, nodeRegistries, RenderDefaultNode } from './nodes';
 import { NodeStatusContext } from './node-status-context';
 import {
   DEFAULT_API_BASE,
@@ -15,26 +20,32 @@ import {
   startWorkflowRun,
   validateWorkflowIr,
 } from './api/workflow-api';
-import { DEFAULT_RUN_INPUT_TEXT, INVOICE_IR } from './templates/invoice';
+import { CONDITION_INVOICE_IR, DEFAULT_RUN_INPUT_TEXT, INVOICE_IR } from './templates/invoice';
 import {
   bindingGroupForType,
+  cloneJson,
   computeUpstreamOptions,
   fromCanvasJSON,
+  getConditionBranches,
   getNodeBindings,
   parseConstantInput,
   toCanvasJSON,
   updateBindingInIR,
+  updateConditionBranchesInIR,
 } from './workflow-adapter/adapter';
 import type {
+  ConditionBranch,
   IFlowValue,
   NodeRunState,
   RunEventEnvelope,
   ValidationIssue,
+  VariableOption,
   WorkflowIR,
 } from './types/workflow-ir';
 import './styles.css';
 
-const INITIAL_CANVAS: WorkflowJSON = toCanvasJSON(INVOICE_IR);
+const INITIAL_TEMPLATE: WorkflowIR = cloneJson(CONDITION_INVOICE_IR);
+const INITIAL_CANVAS: WorkflowJSON = toCanvasJSON(INITIAL_TEMPLATE);
 const MAPPING_LABELS: Record<string, string> = {
   invoice_no: '发票号码',
   amount: '发票金额',
@@ -42,6 +53,7 @@ const MAPPING_LABELS: Record<string, string> = {
   verified: '查验结果',
   risk_level: '风险等级',
   summary: '汇总说明',
+  branch: '命中分支',
 };
 
 function nodeTitleInIr(node: WorkflowIR['nodes'][number]): string {
@@ -49,10 +61,10 @@ function nodeTitleInIr(node: WorkflowIR['nodes'][number]): string {
   return typeof raw === 'string' && raw ? raw : node.id;
 }
 
-/** 工作台首屏：FlowGram 自由布局 + 发票模板 + 输入映射编辑 + 试运行蓝→绿与输出。 */
+/** 工作台首屏：条件分支自由布局 + 支配上游变量选择 + 中文校验定位 + 试运行蓝→绿与路径高亮。 */
 export function App() {
   const ctxRef = useRef<FreeLayoutPluginContext | null>(null);
-  const [ir, setIr] = useState<WorkflowIR>(INVOICE_IR);
+  const [ir, setIr] = useState<WorkflowIR>(() => cloneJson(INITIAL_TEMPLATE));
   const [selectedNodeId, setSelectedNodeId] = useState<string>('verify_invoice');
   const [rejectInfo, setRejectInfo] = useState<LineRejectInfo | null>(null);
   const [inputText, setInputText] = useState<Record<string, string>>(DEFAULT_RUN_INPUT_TEXT);
@@ -63,6 +75,8 @@ export function App() {
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [validationIssues, setValidationIssues] = useState<ValidationIssue[] | null>(null);
   const [validationSummary, setValidationSummary] = useState<string>('');
+  const [highlightedFieldPath, setHighlightedFieldPath] = useState<string | null>(null);
+  const [serverCatalog, setServerCatalog] = useState<Record<string, VariableOption[]> | undefined>(undefined);
 
   const canAddLine = useMemo(
     () => createCycleGuardCanAddLine((info) => setRejectInfo(info)),
@@ -97,6 +111,7 @@ export function App() {
           : event.type === 'node.completed'
             ? 'succeeded'
             : 'failed';
+      // 画布只高亮实际收到 node.* 事件的节点，未走到的分支保持未运行/非高亮状态。
       setNodeStates((prev) => ({
         ...prev,
         [nodeId]: {
@@ -140,10 +155,10 @@ export function App() {
     setRunError(null);
     setRunOutput(undefined);
     setValidationIssues(null);
+    setHighlightedFieldPath(null);
     setRunStatusText('启动中');
-    setNodeStates(
-      Object.fromEntries(currentIr.nodes.map((node) => [node.id, { status: 'pending' }])),
-    );
+    // 未走到的分支不进入 pending 高亮，仅标记实际产生 node.started 的节点。
+    setNodeStates({});
     try {
       const handle = await startWorkflowRun(
         DEFAULT_API_BASE,
@@ -169,11 +184,32 @@ export function App() {
     try {
       const report = await validateWorkflowIr(DEFAULT_API_BASE, currentIr.workflow_id, currentIr);
       setValidationIssues(report.issues);
+      setServerCatalog(report.variable_catalog);
       setValidationSummary(report.valid ? '校验通过：流程配置有效' : `发现 ${report.issues.length} 个问题`);
     } catch (error) {
       setValidationIssues(null);
       setValidationSummary(error instanceof Error ? error.message : String(error));
     }
+  };
+
+  const handleTemplateChange = (templateId: string) => {
+    const source = templateId === 'invoice_minimal' ? INVOICE_IR : CONDITION_INVOICE_IR;
+    const nextTemplate = cloneJson(source);
+    setIr(nextTemplate);
+    const ctx = ctxRef.current;
+    if (ctx) {
+      ctx.operation.fromJSON(toCanvasJSON(nextTemplate));
+    }
+    setSelectedNodeId('verify_invoice');
+    setNodeStates({});
+    setRunOutput(undefined);
+    setRunStatusText('未运行');
+    setRunError(null);
+    setValidationIssues(null);
+    setValidationSummary('');
+    setHighlightedFieldPath(null);
+    setServerCatalog(undefined);
+    setRejectInfo(null);
   };
 
   const handleMappingChange = (key: string, nextValue: IFlowValue) => {
@@ -194,13 +230,126 @@ export function App() {
     }
   };
 
-  const upstreamOptions = useMemo(
-    () => (selectedNode ? computeUpstreamOptions(ir, selectedNode.id) : []),
-    [ir, selectedNode],
-  );
+  const handleBranchesChange = (nextBranches: ConditionBranch[]) => {
+    if (!selectedNode || selectedNode.type !== 'condition') {
+      return;
+    }
+    const nodeId = selectedNode.id;
+    const prevBranches = getConditionBranches(selectedNode);
+    const nextHandles = new Set(nextBranches.map((b) => b.handle));
+    const removedHandles = new Set(
+      prevBranches.map((b) => b.handle).filter((h) => h !== 'default' && !nextHandles.has(h)),
+    );
+    const renamedByIndex = new Map<string, string>();
+    for (let i = 0; i < Math.min(prevBranches.length, nextBranches.length); i += 1) {
+      const from = prevBranches[i]?.handle;
+      const to = nextBranches[i]?.handle;
+      if (from && to && from !== to && !nextHandles.has(from)) {
+        renamedByIndex.set(from, to);
+      }
+    }
+
+    setIr((prev) => {
+      const withBranches = updateConditionBranchesInIR(prev, nodeId, nextBranches);
+      return {
+        ...withBranches,
+        edges: withBranches.edges
+          .filter(
+            (edge) =>
+              !(
+                edge.source === nodeId &&
+                edge.source_handle !== undefined &&
+                removedHandles.has(edge.source_handle) &&
+                !renamedByIndex.has(edge.source_handle)
+              ),
+          )
+          .map((edge) =>
+            edge.source === nodeId && edge.source_handle && renamedByIndex.has(edge.source_handle)
+              ? { ...edge, source_handle: renamedByIndex.get(edge.source_handle)! }
+              : edge,
+          ),
+      };
+    });
+
+    const ctx = ctxRef.current;
+    const entity = ctx?.document.getNode(nodeId);
+    if (!entity) {
+      return;
+    }
+    const formModel = entity.getData(FlowNodeFormData).formModel;
+    if (isFormModelV2(formModel)) {
+      formModel.setValueIn('branches', nextBranches);
+    }
+
+    if (ctx) {
+      for (const line of ctx.document.linesManager.getAllLines()) {
+        if (line.disposed || line.from?.id !== nodeId) {
+          continue;
+        }
+        const portId = String(line.fromPort?.portID ?? '');
+        if (removedHandles.has(portId) && !renamedByIndex.has(portId)) {
+          line.dispose();
+        }
+      }
+    }
+
+    entity.ports.updateAllPorts(conditionPortsForBranches(nextBranches));
+
+    if (ctx) {
+      for (const line of ctx.document.linesManager.getAllLines()) {
+        if (line.disposed || line.from?.id !== nodeId || !line.fromPort) {
+          continue;
+        }
+        const portId = String(line.fromPort.portID ?? '');
+        const nextHandle = renamedByIndex.get(portId);
+        if (nextHandle) {
+          try {
+            line.info = { ...line.info, fromPort: nextHandle };
+          } catch {
+            // keep edge editable on canvas even if SDK port rebinding rejects
+          }
+        }
+      }
+    }
+  };
+
+  const handleIssueLocate = (issue: ValidationIssue) => {
+    if (issue.node_id) {
+      setSelectedNodeId(issue.node_id);
+    }
+    setHighlightedFieldPath(issue.field_path ?? null);
+    const ctx = ctxRef.current;
+    if (!ctx || !issue.node_id) {
+      return;
+    }
+    try {
+      const entity = ctx.document.getNode(issue.node_id);
+      if (entity) {
+        ctx.document.selectServices.selectNodeAndFocus(entity);
+      }
+    } catch {
+      // jsdom or viewport not ready: inspector selection still locates the node
+    }
+    const card = globalThis.document?.querySelector?.(`[data-testid="wf.node.card.${issue.node_id}"]`);
+    if (card && typeof card.scrollIntoView === 'function') {
+      try {
+        card.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      } catch {
+        // ignore unsupported scrollIntoView options in test DOM
+      }
+    }
+  };
+
+  const upstreamOptions = useMemo(() => {
+    if (!selectedNode) {
+      return [];
+    }
+    return serverCatalog?.[selectedNode.id] ?? computeUpstreamOptions(ir, selectedNode.id);
+  }, [ir, selectedNode, serverCatalog]);
 
   const selectedNodeState = selectedNode ? nodeStates[selectedNode.id] : undefined;
   const bindings = selectedNode ? getNodeBindings(selectedNode) : {};
+  const selectedGroup = selectedNode ? bindingGroupForType(selectedNode.type) : null;
 
   const statusContextValue = useMemo(
     () => ({
@@ -217,11 +366,17 @@ export function App() {
       typeof flowValue.content === 'object' && flowValue.content !== null
         ? JSON.stringify(flowValue.content)
         : String(flowValue.content ?? '');
+    const fieldPath = `${selectedGroup ?? 'config'}.${key}`;
+    const highlighted =
+      fieldPathMatches(highlightedFieldPath, fieldPath) ||
+      fieldPathMatches(highlightedFieldPath, `config.${fieldPath}`);
     return (
       <div
-        className="wf-mapping-row"
+        className={`wf-mapping-row${highlighted ? ' wf-field-highlight' : ''}`}
         key={key}
         data-testid={`wf.mapping.row.${selectedNode?.id}.${key}`}
+        data-field-path={fieldPath}
+        data-highlighted={highlighted ? 'true' : 'false'}
       >
         <div className="wf-mapping-label">{MAPPING_LABELS[key] ?? key}</div>
         <select
@@ -265,7 +420,7 @@ export function App() {
             !upstreamOptions.some(
               (o) => JSON.stringify([o.node_id, o.field]) === refText,
             ) ? (
-              <option value={refText}>{refText}</option>
+              <option value={refText}>{refText}（非支配上游）</option>
             ) : null}
             {upstreamOptions.map((option) => (
               <option
@@ -306,6 +461,18 @@ export function App() {
     <div className="wf-app">
       <div className="wf-toolbar">
         <span className="wf-toolbar-title">工作流工作台 · {ir.title}</span>
+        <label className="wf-input-item">
+          模板
+          <select
+            aria-label="选择工作流模板"
+            data-testid="wf.template.select"
+            value={ir.workflow_id === 'invoice_minimal' ? 'invoice_minimal' : 'invoice_condition'}
+            onChange={(e) => handleTemplateChange(e.target.value)}
+          >
+            <option value="invoice_condition">条件分支审核（含金额分级）</option>
+            <option value="invoice_minimal">最小线性模板</option>
+          </select>
+        </label>
         <label className="wf-input-item">
           发票号码
           <input
@@ -359,6 +526,8 @@ export function App() {
                 materials={{ renderDefaultNode: RenderDefaultNode }}
                 nodeEngine={{ enable: true }}
                 canAddLine={canAddLine}
+                isErrorLine={freeLayoutIsErrorLine}
+                isDisabledPort={freeLayoutIsDisabledPort}
                 initialData={INITIAL_CANVAS}
               />
             </NodeStatusContext.Provider>
@@ -385,7 +554,10 @@ export function App() {
               aria-label="选择要配置的节点"
               data-testid="wf.inspector.node-select"
               value={selectedNode?.id ?? ''}
-              onChange={(event) => setSelectedNodeId(event.target.value)}
+              onChange={(event) => {
+                setSelectedNodeId(event.target.value);
+                setHighlightedFieldPath(null);
+              }}
             >
               {ir.nodes.map((node) => (
                 <option key={node.id} value={node.id}>
@@ -397,12 +569,28 @@ export function App() {
 
           {selectedNode ? (
             <>
-              <div className="wf-subsection-title">
-                {selectedNode && bindingGroupForType(selectedNode.type)
-                  ? '输入数据映射'
-                  : '开始节点（参数来自上方输入表单）'}
-              </div>
-              {Object.entries(bindings).map(([key, value]) => renderBindingRow(key, value))}
+              {selectedNode.type === 'condition' ? (
+                <ConditionEditor
+                  node={selectedNode}
+                  upstreamOptions={upstreamOptions}
+                  highlightedFieldPath={highlightedFieldPath}
+                  onChange={handleBranchesChange}
+                />
+              ) : (
+                <>
+                  <div className="wf-subsection-title">
+                    {selectedGroup
+                      ? '输入数据映射'
+                      : '开始节点（参数来自上方输入表单）'}
+                  </div>
+                  {Object.entries(bindings).map(([key, value]) => renderBindingRow(key, value))}
+                </>
+              )}
+              {selectedGroup || selectedNode.type === 'condition' ? (
+                <div className="wf-scope-tip" data-testid="wf.scope.tip">
+                  变量选择器仅列支配上游（所有路径必经的上游）字段，互斥分支内字段不可直接引用。
+                </div>
+              ) : null}
               <div className="wf-subsection-title">节点运行详情</div>
               <div className="wf-detail-text">
                 状态：{selectedNodeState?.status ?? '未运行'}
@@ -426,13 +614,14 @@ export function App() {
                 type="button"
                 className="wf-validation-item"
                 data-testid={`wf.validation.issue.${index}`}
-                onClick={() => {
-                  if (issue.node_id) {
-                    setSelectedNodeId(issue.node_id);
-                  }
-                }}
+                data-node-id={issue.node_id ?? ''}
+                data-field-path={issue.field_path ?? ''}
+                onClick={() => handleIssueLocate(issue)}
               >
                 <div className="wf-validation-msg">{issue.message_zh}</div>
+                {issue.field_path ? (
+                  <div className="wf-validation-field">字段位置：{issue.field_path}</div>
+                ) : null}
                 {issue.suggestion_zh ? (
                   <div className="wf-validation-suggestion">{issue.suggestion_zh}</div>
                 ) : null}

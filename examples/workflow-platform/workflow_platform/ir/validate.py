@@ -13,6 +13,14 @@ from workflow_platform.ir.canonical import (
     build_variable_catalog,
     compute_ir_sha256,
 )
+from workflow_platform.ir.condition import (
+    validate_condition_edges,
+    validate_condition_node,
+)
+from workflow_platform.ir.dominator import (
+    compute_dominators,
+    dominator_upstream,
+)
 from workflow_platform.ir.schema import (
     SUPPORTED_NODE_TYPES,
     SUPPORTED_VALUE_TYPES,
@@ -22,7 +30,6 @@ from workflow_platform.ir.schema import (
     WorkflowIR,
 )
 from workflow_platform.ir.topology import (
-    compute_ancestors,
     find_cycle_members,
     reachable_nodes,
     topological_order,
@@ -79,8 +86,9 @@ class _IRValidator:
         self.nodes: dict[str, IRNode] = {n.id: n for n in ir.nodes}
         self.out_edges: dict[str, list[str]] = {n.id: [] for n in ir.nodes}
         self.in_edges: dict[str, list[str]] = {n.id: [] for n in ir.nodes}
-        self.ancestors: dict[str, set[str]] = {n.id: set() for n in ir.nodes}
+        self.dominators: dict[str, set[str]] = {n.id: {n.id} for n in ir.nodes}
         self.reachable: set[str] = set()
+        self.start_nodes: list[IRNode] = [n for n in ir.nodes if n.type == "start"]
 
     def label(self, node_id: str) -> str:
         node = self.nodes.get(node_id)
@@ -122,10 +130,7 @@ class _IRValidator:
 
     def _check_structure(self) -> None:
         if self.ir.schema_version != "1.0":
-            self.add(
-                "unsupported_schema_version",
-                f"工作流 schema_version 为「{self.ir.schema_version}」,当前仅支持「1.0」",
-            )
+            self.add("unsupported_schema_version", f"工作流 schema_version 为「{self.ir.schema_version}」,当前仅支持「1.0」")
         if not self.ir.nodes:
             self.add("nodes_empty", "流程里还没有任何节点,请先从左侧添加开始节点")
             return
@@ -136,7 +141,7 @@ class _IRValidator:
             if node.type not in SUPPORTED_NODE_TYPES:
                 self.add(
                     "unsupported_node_type",
-                    f"节点「{node.display_name()}」类型「{node.type}」暂不支持,最小版本仅支持开始、AI 助手、业务工具、结果汇总、结束",
+                    f"节点「{node.display_name()}」类型「{node.type}」暂不支持,当前仅支持开始、AI 助手、业务工具、结果汇总、条件分支、结束",
                     node_id=node.id,
                 )
         try:
@@ -147,10 +152,7 @@ class _IRValidator:
     def _check_edges_and_degrees(self) -> None:
         for edge in self.ir.edges:
             if edge.source not in self.nodes or edge.target not in self.nodes:
-                self.add(
-                    "edge_unknown_node",
-                    f"连线「{edge.id}」指向了不存在的节点 ({edge.source} → {edge.target})",
-                )
+                self.add("edge_unknown_node", f"连线「{edge.id}」指向了不存在的节点 ({edge.source} → {edge.target})")
                 continue
             self.out_edges[edge.source].append(edge.target)
             self.in_edges[edge.target].append(edge.source)
@@ -174,6 +176,7 @@ class _IRValidator:
                     node_id=node.id,
                     suggestion_zh="在画布上从该节点输出端口连一条线到下游节点或结束节点",
                 )
+        validate_condition_edges(self.ir, add_issue=self.add, label=self.label)
 
     def _check_topology(self) -> None:
         self._check_edges_and_degrees()
@@ -188,8 +191,9 @@ class _IRValidator:
                 suggestion_zh="断开指回前面节点的连线, 让流程按 DAG 顺序向结束节点前进",
             )
             return
-        self.ancestors = compute_ancestors(self.in_edges, node_ids)
-        starts = [n for n in self.ir.nodes if n.type == "start"]
+        starts = self.start_nodes
+        start_id = starts[0].id if len(starts) == 1 else ""
+        self.dominators = compute_dominators(self.out_edges, self.in_edges, node_ids, start_id)
         self._check_reachability(starts)
 
     def _check_reachability(self, starts: list[IRNode]) -> None:
@@ -228,6 +232,8 @@ class _IRValidator:
                     self.add("assign_values_invalid", f"汇总节点「{node.display_name()}」至少要配置一项赋值字段", node_id=node.id)
                 else:
                     self._check_bindings(node, values, "values")
+            elif node.type == "condition":
+                validate_condition_node(node, check_value=self._check_flow_value, add_issue=self.add, label=self.label)
             elif node.type == "end":
                 outputs = node.config.get("outputs", {})
                 if not isinstance(outputs, Mapping):
@@ -403,12 +409,13 @@ class _IRValidator:
         return []
 
     def _check_ref_scope(self, node: IRNode, ref_node: str, field_path: str) -> None:
-        if ref_node not in self.ancestors.get(node.id, set()):
+        if ref_node not in dominator_upstream(self.dominators, node.id):
             self.add(
                 "ref_not_upstream",
-                f"节点「{node.display_name()}」不能引用「{self.label(ref_node)}」:该节点不是当前节点的上游,执行到这里时它可能尚未运行",
+                f"节点「{node.display_name()}」不能引用「{self.label(ref_node)}」:该节点不是当前节点的支配上游(其他分支可能未经过它),只有必经上游才能安全引用",
                 node_id=node.id,
                 field_path=field_path,
+                suggestion_zh="从变量选择器挑选必经支配上游字段,或在分支汇合处先用汇总节点统一产出",
             )
 
     def _check_template(self, node: IRNode, content: object, field_path: str) -> None:
@@ -471,27 +478,14 @@ def validate_workflow(
     try:
         ir = ir_input if isinstance(ir_input, WorkflowIR) else WorkflowIR.model_validate(dict(ir_input))
     except (ValidationError, TypeError, ValueError) as exc:
-        return ValidationReport(
-            valid=False,
-            issues=[
-                ValidationIssue(
-                    code="ir_schema_invalid",
-                    message_zh=f"工作流 IR 结构格式不正确:{str(exc).splitlines()[0][:200]}",
-                    suggestion_zh="检查 schema_version、workflow_id、nodes 和 edges 字段是否完整",
-                )
-            ],
+        issue = ValidationIssue(
+            code="ir_schema_invalid",
+            message_zh=f"工作流 IR 结构格式不正确:{str(exc).splitlines()[0][:200]}",
+            suggestion_zh="检查 schema_version、workflow_id、nodes 和 edges 字段是否完整",
         )
-    validator = _IRValidator(
-        ir,
-        agent_registry or default_agent_registry(),
-        tool_registry or default_tool_registry(),
-    )
+        return ValidationReport(valid=False, issues=[issue])
+    validator = _IRValidator(ir, agent_registry or default_agent_registry(), tool_registry or default_tool_registry())
     return validator.run()
 
 
-__all__ = [
-    "DEFAULT_LIMITS",
-    "build_variable_catalog",
-    "compute_ir_sha256",
-    "validate_workflow",
-]
+__all__ = ["DEFAULT_LIMITS", "build_variable_catalog", "compute_ir_sha256", "validate_workflow"]

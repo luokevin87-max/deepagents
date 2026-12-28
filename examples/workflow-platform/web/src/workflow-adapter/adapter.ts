@@ -1,5 +1,7 @@
 import type { WorkflowEdgeJSON, WorkflowJSON } from '@flowgram.ai/free-layout-editor';
 import type {
+  ConditionBranch,
+  ConditionRule,
   IFlowValue,
   IREdge,
   IRNode,
@@ -191,28 +193,115 @@ export function parseConstantInput(raw: string): unknown {
   return raw;
 }
 
-/** Return only upstream-ancestor declared fields for one node. */
-export function computeUpstreamOptions(ir: WorkflowIR, targetNodeId: string): VariableOption[] {
+function buildAdjacency(ir: WorkflowIR): { outgoing: Map<string, string[]>; incoming: Map<string, string[]> } {
+  const outgoing = new Map<string, string[]>();
   const incoming = new Map<string, string[]>();
-  for (const edge of ir.edges) {
-    const list = incoming.get(edge.target) ?? [];
-    list.push(edge.source);
-    incoming.set(edge.target, list);
+  for (const node of ir.nodes) {
+    outgoing.set(node.id, []);
+    incoming.set(node.id, []);
   }
-  const ancestors = new Set<string>();
-  const stack = [...(incoming.get(targetNodeId) ?? [])];
-  while (stack.length > 0) {
-    const current = stack.pop() as string;
-    if (ancestors.has(current)) {
+  for (const edge of ir.edges) {
+    if (!outgoing.has(edge.source) || !incoming.has(edge.target)) {
       continue;
     }
-    ancestors.add(current);
-    stack.push(...(incoming.get(current) ?? []));
+    outgoing.get(edge.source)!.push(edge.target);
+    incoming.get(edge.target)!.push(edge.source);
   }
+  return { outgoing, incoming };
+}
+
+function reachableFrom(startId: string, outgoing: Map<string, string[]>): Set<string> {
+  const reachable = new Set<string>();
+  if (!startId) {
+    return reachable;
+  }
+  const stack = [startId];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (reachable.has(current)) {
+      continue;
+    }
+    reachable.add(current);
+    stack.push(...(outgoing.get(current) ?? []));
+  }
+  return reachable;
+}
+
+function sameSet(a: Set<string>, b: Set<string>): boolean {
+  if (a.size !== b.size) {
+    return false;
+  }
+  for (const item of a) {
+    if (!b.has(item)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * 计算每个节点严格支配上游（dominator upstream）节点集合，与后端 `compute_dominators` 一致：
+ * 从 start 到该节点的所有路径都必须经过支配节点，互斥兄弟分支上的祖先节点不算。
+ */
+export function computeDominatorUpstream(ir: WorkflowIR): Map<string, Set<string>> {
+  const { outgoing, incoming } = buildAdjacency(ir);
+  const nodeIds = ir.nodes.map((node) => node.id);
+  const startId = ir.nodes.find((node) => node.type === 'start')?.id ?? '';
+  const reachable = reachableFrom(startId, outgoing);
+  const dom = new Map<string, Set<string>>();
+  for (const id of nodeIds) {
+    dom.set(id, id === startId ? new Set([startId]) : new Set(reachable));
+  }
+  if (!startId) {
+    for (const id of nodeIds) {
+      dom.set(id, new Set());
+    }
+    return dom;
+  }
+
+  let changed = true;
+  let guard = 0;
+  const maxRounds = nodeIds.length * nodeIds.length + 4;
+  while (changed && guard < maxRounds) {
+    changed = false;
+    guard += 1;
+    for (const id of nodeIds) {
+      if (id === startId || !reachable.has(id)) {
+        continue;
+      }
+      const preds = (incoming.get(id) ?? []).filter((p) => reachable.has(p));
+      const next = new Set<string>();
+      if (preds.length > 0) {
+        for (const candidate of dom.get(preds[0]) ?? []) {
+          if (preds.every((p) => dom.get(p)?.has(candidate))) {
+            next.add(candidate);
+          }
+        }
+      }
+      next.add(id);
+      if (!sameSet(next, dom.get(id) ?? new Set())) {
+        dom.set(id, next);
+        changed = true;
+      }
+    }
+  }
+
+  const upstream = new Map<string, Set<string>>();
+  for (const id of nodeIds) {
+    const strict = new Set([...(dom.get(id) ?? [])].filter((item) => item !== id));
+    upstream.set(id, strict);
+  }
+  return upstream;
+}
+
+/** Return only dominator-upstream declared fields for one node (与后端变量目录口径一致). */
+export function computeUpstreamOptions(ir: WorkflowIR, targetNodeId: string): VariableOption[] {
+  const dominatorUpstream = computeDominatorUpstream(ir);
+  const allowed = dominatorUpstream.get(targetNodeId) ?? new Set<string>();
 
   const options: VariableOption[] = [];
   for (const node of ir.nodes) {
-    if (!ancestors.has(node.id)) {
+    if (!allowed.has(node.id)) {
       continue;
     }
     const schema = node.type === 'start' ? ir.input_schema : node.output_schema;
@@ -231,6 +320,59 @@ export function computeUpstreamOptions(ir: WorkflowIR, targetNodeId: string): Va
     }
   }
   return options;
+}
+
+function normalizeConditionRule(raw: unknown): ConditionRule | null {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const record = raw as Record<string, unknown>;
+  const left = (record.left && typeof record.left === 'object' ? record.left : { type: 'constant', content: '' }) as IFlowValue;
+  const op = typeof record.op === 'string' ? record.op : 'eq';
+  const rule: ConditionRule = { left, op };
+  if (op !== 'is_empty' && op !== 'not_empty') {
+    rule.right = (record.right && typeof record.right === 'object' ? record.right : { type: 'constant', content: '' }) as IFlowValue;
+  }
+  return rule;
+}
+
+/** Read normalized `config.branches` from a condition node. */
+export function getConditionBranches(node: IRNode): ConditionBranch[] {
+  const raw = node.config.branches;
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const out: ConditionBranch[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') {
+      continue;
+    }
+    const record = item as Record<string, unknown>;
+    const rawConds = Array.isArray(record.conditions) ? record.conditions : [];
+    const conditions = rawConds.map(normalizeConditionRule).filter((r): r is ConditionRule => r !== null);
+    out.push({
+      handle: typeof record.handle === 'string' ? record.handle : '',
+      ...(typeof record.label === 'string' ? { label: record.label } : {}),
+      combinator: record.combinator === 'or' ? 'or' : 'and',
+      conditions,
+    });
+  }
+  return out;
+}
+
+/** Immutably update `config.branches` of one condition node. */
+export function updateConditionBranchesInIR(ir: WorkflowIR, nodeId: string, branches: ConditionBranch[]): WorkflowIR {
+  return {
+    ...ir,
+    nodes: ir.nodes.map((node) =>
+      node.id === nodeId
+        ? {
+            ...node,
+            config: { ...node.config, branches: cloneJson(branches) },
+          }
+        : node,
+    ),
+  };
 }
 
 function sortKeysDeep(value: unknown): unknown {

@@ -7,8 +7,9 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
+from workflow_platform.ir.dominator import compute_dominators, dominator_upstream
 from workflow_platform.ir.schema import WorkflowIR
-from workflow_platform.ir.topology import compute_ancestors, topological_order
+from workflow_platform.ir.topology import topological_order
 from workflow_platform.registry import (
     AgentRegistry,
     ToolRegistry,
@@ -99,11 +100,12 @@ def build_variable_catalog(
             out_edges[edge.source].append(edge.target)
             in_edges[edge.target].append(edge.source)
     order = topological_order(out_edges, in_edges, node_ids) or node_ids
-    ancestors = compute_ancestors(in_edges, node_ids)
+    start_id = next((n.id for n in ir.nodes if n.type == "start"), "")
+    dominators = compute_dominators(out_edges, in_edges, node_ids, start_id)
     by_id = {n.id: n for n in ir.nodes}
     catalog: dict[str, list[dict[str, Any]]] = {}
     for node in ir.nodes:
-        anc = ancestors.get(node.id, set())
+        anc = dominator_upstream(dominators, node.id)
         options: list[dict[str, Any]] = []
         for upstream_id in [nid for nid in order if nid in anc]:
             upstream = by_id[upstream_id]
