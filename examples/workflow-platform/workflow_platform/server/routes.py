@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from workflow_platform.executor.runner import RunInputValidationError, WorkflowRunManager
 from workflow_platform.ir.schema import WorkflowIRValidationError
-from workflow_platform.ir.template_data import INVOICE_TEMPLATE_IR
+from workflow_platform.ir.template_data import CONDITION_INVOICE_TEMPLATE_IR, INVOICE_TEMPLATE_IR
 from workflow_platform.ir.validate import (
     build_variable_catalog,
     compute_ir_sha256,
@@ -70,10 +70,23 @@ async def registries(request: Request) -> dict[str, Any]:
     return {"agents": agents.catalog(), "tools": tools.catalog()}
 
 
+def _builtin_template(workflow_id: str) -> dict[str, Any] | None:
+    for template in (INVOICE_TEMPLATE_IR, CONDITION_INVOICE_TEMPLATE_IR):
+        if template["workflow_id"] == workflow_id:
+            return dict(template)
+    return None
+
+
 @router.get("/templates/invoice")
 async def invoice_template() -> dict[str, Any]:
     """Return the built-in invoice extraction/verify/summary template IR."""
     return {"ir": INVOICE_TEMPLATE_IR}
+
+
+@router.get("/templates/condition")
+async def condition_template() -> dict[str, Any]:
+    """Return the built-in invoice condition-branch template IR."""
+    return {"ir": CONDITION_INVOICE_TEMPLATE_IR}
 
 
 @router.get("/workflows")
@@ -113,8 +126,9 @@ async def _resolve_ir_for_validation(request: Request, workflow_id: str, body: V
     draft = await _storage(request).get_draft(workflow_id)
     if draft is not None:
         return dict(draft["draft_ir"])
-    if workflow_id == INVOICE_TEMPLATE_IR["workflow_id"]:
-        return dict(INVOICE_TEMPLATE_IR)
+    builtin = _builtin_template(workflow_id)
+    if builtin is not None:
+        return builtin
     msg = "没有可校验的 IR (body 未提供 ir, 且服务端未保存该工作流草稿)"
     raise HTTPException(status_code=404, detail=msg)
 
@@ -129,7 +143,7 @@ async def validate_ir(request: Request, workflow_id: str, body: ValidateRequest)
     payload = report.model_dump(mode="json")
     payload["ir_sha256"] = compute_ir_sha256(ir)
     try:
-        payload["variable_catalog"] = build_variable_catalog(ir)
+        payload["variable_catalog"] = build_variable_catalog(ir, agent_registry=agents, tool_registry=tools)
     except Exception:  # noqa: BLE001 — catalog optional on malformed IR
         payload["variable_catalog"] = {}
     return JSONResponse(status_code=200, content=payload)
@@ -141,8 +155,9 @@ async def _ir_for_run(request: Request, workflow_id: str, body_ir: dict[str, Any
     draft = await _storage(request).get_draft(workflow_id)
     if draft is not None:
         return dict(draft["draft_ir"])
-    if workflow_id == INVOICE_TEMPLATE_IR["workflow_id"]:
-        return dict(INVOICE_TEMPLATE_IR)
+    builtin = _builtin_template(workflow_id)
+    if builtin is not None:
+        return builtin
     msg = f"找不到可运行的草稿「{workflow_id}」, 请在 body.ir 中传入当前画布 IR"
     raise HTTPException(status_code=404, detail=msg)
 

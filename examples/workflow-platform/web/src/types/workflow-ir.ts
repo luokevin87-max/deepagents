@@ -36,6 +36,19 @@ export interface WorkflowIR {
   };
 }
 
+export interface ConditionRule {
+  left: IFlowValue;
+  op: string;
+  right?: IFlowValue;
+}
+
+export interface ConditionBranch {
+  handle: string;
+  label?: string;
+  combinator?: 'and' | 'or';
+  conditions: ConditionRule[];
+}
+
 export type NodeRunStatus = 'pending' | 'running' | 'succeeded' | 'failed';
 
 export interface NodeRunState {
@@ -66,6 +79,7 @@ export interface ValidationReport {
   valid: boolean;
   issues: ValidationIssue[];
   ir_sha256?: string;
+  variable_catalog?: Record<string, VariableOption[]>;
 }
 
 export interface VariableOption {

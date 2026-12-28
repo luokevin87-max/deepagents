@@ -12,7 +12,7 @@ import {
   useNodeRender,
 } from '@flowgram.ai/free-layout-editor';
 import { useNodeStatusContext } from './node-status-context';
-import type { NodeRunStatus } from './types/workflow-ir';
+import type { ConditionBranch, NodeRunStatus } from './types/workflow-ir';
 
 /** 审批节点表单值。 */
 export interface ApprovalFormValues {
@@ -24,7 +24,34 @@ export interface ApprovalFormValues {
 export const OUTPUT_PORT_LABELS: Record<string, string> = {
   approve: '通过',
   reject: '驳回',
+  high: '大额分支',
+  low: '小额分支',
+  default: '其他情况',
 };
+
+/** 条件分支静态命名端口：1 入 + high/low/default 三个命名输出端口。 */
+const conditionPorts: WorkflowPort[] = [
+  { type: 'input' },
+  { type: 'output', portID: 'high' },
+  { type: 'output', portID: 'low' },
+  { type: 'output', portID: 'default' },
+];
+
+/** 根据条件分支配置计算画布端口：固定保留 high/low/default，并补齐自定义分支 handle。 */
+export function conditionPortsForBranches(branches: ConditionBranch[]): WorkflowPort[] {
+  const handles: string[] = ['high', 'low'];
+  for (const branch of branches) {
+    const handle = typeof branch.handle === 'string' ? branch.handle.trim() : '';
+    if (handle && handle !== 'default' && !handles.includes(handle)) {
+      handles.push(handle);
+    }
+  }
+  return [
+    { type: 'input' },
+    ...handles.map((portID) => ({ type: 'output' as const, portID })),
+    { type: 'output', portID: 'default' },
+  ];
+}
 
 /** 审批节点的端口：1 入 + 2 个命名出（approve/reject），全部静态端口。 */
 const approvalPorts: WorkflowPort[] = [
@@ -112,6 +139,7 @@ const IR_TITLE_FALLBACK: Record<string, string> = {
   agent: 'AI 助手',
   tool: '业务工具',
   assign: '结果汇总',
+  condition: '条件分支',
   end: '结束',
 };
 
@@ -119,6 +147,21 @@ const irNodeHintMeta: FormMeta = {
   render: () => (
     <div className="wf-ir-node-hint">在右侧编辑输入映射</div>
   ),
+};
+
+const conditionHintFormMeta: FormMeta = {
+  render: () => (
+    <div className="wf-ir-node-hint">条件路由（右侧编辑分支与阈值）</div>
+  ),
+};
+
+export const conditionNodeRegistry: WorkflowNodeRegistry = {
+  type: 'condition',
+  meta: {
+    title: IR_TITLE_FALLBACK.condition,
+    defaultPorts: conditionPorts,
+  },
+  formMeta: conditionHintFormMeta,
 };
 
 export const startNodeRegistry: WorkflowNodeRegistry = {
@@ -164,6 +207,7 @@ export const nodeRegistries: WorkflowNodeRegistry[] = [
   agentNodeRegistry,
   toolNodeRegistry,
   assignNodeRegistry,
+  conditionNodeRegistry,
   endNodeRegistry,
   taskNodeRegistry,
   approvalNodeRegistry,
@@ -184,21 +228,44 @@ function nodeTitle(node: WorkflowNodeEntity): string {
   return typeof title === 'string' && title.length > 0 ? title : String(node.flowNodeType);
 }
 
+function branchLabelForPort(node: WorkflowNodeEntity, portID: string): string | undefined {
+  try {
+    const values = node.getData(FlowNodeFormData).formModel.toJSON() as Record<string, unknown>;
+    if (Array.isArray(values.branches)) {
+      for (const item of values.branches) {
+        if (item && typeof item === 'object' && (item as ConditionBranch).handle === portID) {
+          const label = (item as ConditionBranch).label;
+          if (typeof label === 'string' && label.trim()) {
+            return label;
+          }
+        }
+      }
+    }
+  } catch {
+    // fall back to port id
+  }
+  return undefined;
+}
+
 function PortLabels({ node }: { node: WorkflowNodeEntity }) {
   const { ports } = useNodeRender(node);
   return (
     <div className="wf-port-labels">
       {ports
         .filter((port) => port.portType === 'output' && typeof port.portID === 'string')
-        .map((port) => (
-          <span
-            key={port.id}
-            className="wf-port-label"
-            data-testid={`wf.port.label.${node.id}.${port.portID}`}
-          >
-            {OUTPUT_PORT_LABELS[String(port.portID)] ?? String(port.portID)}
-          </span>
-        ))}
+        .map((port) => {
+          const portID = String(port.portID);
+          const customLabel = OUTPUT_PORT_LABELS[portID] ? undefined : branchLabelForPort(node, portID);
+          return (
+            <span
+              key={port.id}
+              className="wf-port-label"
+              data-testid={`wf.port.label.${node.id}.${portID}`}
+            >
+              {OUTPUT_PORT_LABELS[portID] ?? customLabel ?? portID}
+            </span>
+          );
+        })}
     </div>
   );
 }
