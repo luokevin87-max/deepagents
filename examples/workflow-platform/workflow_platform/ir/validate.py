@@ -1,0 +1,497 @@
+"""Chinese-language static validator for the flat-DAG Workflow IR."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError
+from pydantic import ValidationError
+
+from workflow_platform.ir.canonical import (
+    build_variable_catalog,
+    compute_ir_sha256,
+)
+from workflow_platform.ir.schema import (
+    SUPPORTED_NODE_TYPES,
+    SUPPORTED_VALUE_TYPES,
+    IRNode,
+    ValidationIssue,
+    ValidationReport,
+    WorkflowIR,
+)
+from workflow_platform.ir.topology import (
+    compute_ancestors,
+    find_cycle_members,
+    reachable_nodes,
+    topological_order,
+)
+from workflow_platform.ir.values import (
+    TOKEN_RE,
+    is_valid_placeholder,
+    template_placeholders,
+)
+from workflow_platform.registry import (
+    AgentRegistry,
+    ToolRegistry,
+    default_agent_registry,
+    default_tool_registry,
+)
+
+_MIN_REF_PARTS = 2
+
+DEFAULT_LIMITS: dict[str, Any] = {
+    "run_timeout_seconds": 1800,
+    "max_node_executions": 200,
+}
+_TYPE_COMPAT: dict[str, set[str]] = {
+    "integer": {"integer", "number"},
+    "number": {"number"},
+    "string": {"string"},
+    "boolean": {"boolean"},
+    "object": {"object"},
+    "array": {"array"},
+}
+
+
+def _type_list(value: object) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, str)]
+    return []
+
+
+class _IRValidator:
+    """Stateful validator collecting structured Chinese findings."""
+
+    def __init__(
+        self,
+        ir: WorkflowIR,
+        agent_registry: AgentRegistry | None = None,
+        tool_registry: ToolRegistry | None = None,
+    ) -> None:
+        self.ir = ir
+        self.agents = agent_registry or default_agent_registry()
+        self.tools = tool_registry or default_tool_registry()
+        self.issues: list[ValidationIssue] = []
+        self.nodes: dict[str, IRNode] = {n.id: n for n in ir.nodes}
+        self.out_edges: dict[str, list[str]] = {n.id: [] for n in ir.nodes}
+        self.in_edges: dict[str, list[str]] = {n.id: [] for n in ir.nodes}
+        self.ancestors: dict[str, set[str]] = {n.id: set() for n in ir.nodes}
+        self.reachable: set[str] = set()
+
+    def label(self, node_id: str) -> str:
+        node = self.nodes.get(node_id)
+        return node.display_name() if node else node_id
+
+    def add(
+        self,
+        code: str,
+        message_zh: str,
+        *,
+        node_id: str | None = None,
+        field_path: str | None = None,
+        suggestion_zh: str = "",
+    ) -> None:
+        self.issues.append(
+            ValidationIssue(
+                code=code,
+                node_id=node_id,
+                field_path=field_path,
+                message_zh=message_zh,
+                suggestion_zh=suggestion_zh,
+            )
+        )
+
+    def run(self) -> ValidationReport:
+        self._check_structure()
+        self._check_topology()
+        self._check_node_configs()
+        self._check_limits()
+        unique: list[ValidationIssue] = []
+        seen: set[tuple[str, str | None, str | None]] = set()
+        for issue in self.issues:
+            key = (issue.code, issue.node_id, issue.field_path)
+            if key not in seen:
+                seen.add(key)
+                unique.append(issue)
+        valid = not any(item.severity == "error" for item in unique)
+        return ValidationReport(valid=valid, issues=unique)
+
+    def _check_structure(self) -> None:
+        if self.ir.schema_version != "1.0":
+            self.add(
+                "unsupported_schema_version",
+                f"工作流 schema_version 为「{self.ir.schema_version}」,当前仅支持「1.0」",
+            )
+        if not self.ir.nodes:
+            self.add("nodes_empty", "流程里还没有任何节点,请先从左侧添加开始节点")
+            return
+        ids = [n.id for n in self.ir.nodes]
+        for node_id in {i for i in ids if ids.count(i) > 1}:
+            self.add("duplicate_node_id", f"节点 ID「{node_id}」重复,每个节点必须有唯一 ID", node_id=node_id)
+        for node in self.ir.nodes:
+            if node.type not in SUPPORTED_NODE_TYPES:
+                self.add(
+                    "unsupported_node_type",
+                    f"节点「{node.display_name()}」类型「{node.type}」暂不支持,最小版本仅支持开始、AI 助手、业务工具、结果汇总、结束",
+                    node_id=node.id,
+                )
+        try:
+            Draft202012Validator.check_schema(self.ir.input_schema)
+        except SchemaError as exc:
+            self.add("invalid_input_schema", f"入口输入参数定义(input_schema)不是合法 JSON Schema:{exc.message}")
+
+    def _check_edges_and_degrees(self) -> None:
+        for edge in self.ir.edges:
+            if edge.source not in self.nodes or edge.target not in self.nodes:
+                self.add(
+                    "edge_unknown_node",
+                    f"连线「{edge.id}」指向了不存在的节点 ({edge.source} → {edge.target})",
+                )
+                continue
+            self.out_edges[edge.source].append(edge.target)
+            self.in_edges[edge.target].append(edge.source)
+            if edge.source == edge.target:
+                self.add("self_loop", f"节点「{self.label(edge.source)}」不能连线到自己", node_id=edge.source)
+        starts = [n for n in self.ir.nodes if n.type == "start"]
+        ends = [n for n in self.ir.nodes if n.type == "end"]
+        if len(starts) != 1:
+            self.add("start_count", f"流程必须有且仅有 1 个「开始」节点, 当前有 {len(starts)} 个")
+        if not ends:
+            self.add("end_count", "流程至少需要一个「结束」节点")
+        for node in self.ir.nodes:
+            if node.type == "start" and self.in_edges[node.id]:
+                self.add("start_incoming", f"开始节点「{node.display_name()}」不能有入边", node_id=node.id)
+            if node.type == "end" and self.out_edges[node.id]:
+                self.add("end_outgoing", f"结束节点「{node.display_name()}」不能有出边", node_id=node.id)
+            if node.type != "end" and not self.out_edges[node.id]:
+                self.add(
+                    "missing_outgoing",
+                    f"节点「{node.display_name()}」后面没有连接任何下游节点, 流程走不到结束",
+                    node_id=node.id,
+                    suggestion_zh="在画布上从该节点输出端口连一条线到下游节点或结束节点",
+                )
+
+    def _check_topology(self) -> None:
+        self._check_edges_and_degrees()
+        node_ids = list(self.nodes)
+        order = topological_order(self.out_edges, self.in_edges, node_ids)
+        if order is None:
+            cyclic = find_cycle_members(self.out_edges, node_ids)
+            names = "、".join(self.label(nid) for nid in cyclic)
+            self.add(
+                "cycle_detected",
+                f"流程存在循环连线 (回边), 涉及节点: {names}; 固定工作流不允许死循环, 请调整连线方向",
+                suggestion_zh="断开指回前面节点的连线, 让流程按 DAG 顺序向结束节点前进",
+            )
+            return
+        self.ancestors = compute_ancestors(self.in_edges, node_ids)
+        starts = [n for n in self.ir.nodes if n.type == "start"]
+        self._check_reachability(starts)
+
+    def _check_reachability(self, starts: list[IRNode]) -> None:
+        if len(starts) != 1:
+            return
+        self.reachable = reachable_nodes(self.out_edges, starts[0].id)
+        for node in self.ir.nodes:
+            if node.id not in self.reachable:
+                self.add(
+                    "unreachable_node",
+                    f"节点「{node.display_name()}」从开始节点走不到, 属于孤立分支",
+                    node_id=node.id,
+                    suggestion_zh="将该节点接入开始节点之后的连线, 或从画布删除",
+                )
+
+    def _output_schema_of(self, node: IRNode) -> dict[str, Any] | None:
+        if node.output_schema is not None:
+            return node.output_schema
+        if node.type == "agent":
+            tpl = self.agents.get(str(node.config.get("agent_ref") or ""))
+            return tpl.output_schema if tpl else None
+        if node.type == "tool":
+            tool = self.tools.get(str(node.config.get("tool_id") or ""))
+            return tool.output_schema if tool else None
+        return None
+
+    def _check_node_configs(self) -> None:
+        for node in self.ir.nodes:
+            if node.type == "agent":
+                self._check_agent_node(node)
+            elif node.type == "tool":
+                self._check_tool_node(node)
+            elif node.type == "assign":
+                values = node.config.get("values")
+                if not isinstance(values, Mapping) or not values:
+                    self.add("assign_values_invalid", f"汇总节点「{node.display_name()}」至少要配置一项赋值字段", node_id=node.id)
+                else:
+                    self._check_bindings(node, values, "values")
+            elif node.type == "end":
+                outputs = node.config.get("outputs", {})
+                if not isinstance(outputs, Mapping):
+                    self.add("end_outputs_invalid", f"结束节点「{node.display_name()}」的 outputs 必须是对象", node_id=node.id)
+                else:
+                    self._check_bindings(node, outputs, "outputs")
+
+    def _check_agent_node(self, node: IRNode) -> None:
+        ref = str(node.config.get("agent_ref") or "")
+        tpl = self.agents.get(ref)
+        if tpl is None:
+            available = "、".join(sorted(self.agents.names())) or "(暂无已注册模板)"
+            self.add(
+                "unknown_agent_ref",
+                f"AI 助手节点「{node.display_name()}」选择的模板「{ref}」不存在,可选模板:{available}",
+                node_id=node.id,
+                field_path="config.agent_ref",
+            )
+        inputs = node.config.get("inputs")
+        if not isinstance(inputs, Mapping):
+            self.add("inputs_invalid", f"AI 助手节点「{node.display_name()}」的输入映射 inputs 格式不正确", node_id=node.id)
+            return
+        if tpl is not None:
+            self._check_required_inputs(node, inputs, tpl.input_schema.get("required", []), tpl.input_schema)
+        self._check_bindings(node, inputs, "inputs")
+
+    def _check_tool_node(self, node: IRNode) -> None:
+        tool_id = str(node.config.get("tool_id") or "")
+        tool = self.tools.get(tool_id)
+        if tool is None:
+            available = "、".join(sorted(self.tools.names())) or "(暂无已注册工具)"
+            self.add(
+                "unknown_tool",
+                f"业务操作节点「{node.display_name()}」选择的工具「{tool_id}」未在后端白名单注册,可选工具:{available}",
+                node_id=node.id,
+                field_path="config.tool_id",
+            )
+        version = node.config.get("tool_version")
+        if tool is not None and version is not None and version != tool.version:
+            self.add(
+                "tool_version_mismatch",
+                f"节点「{node.display_name()}」引用的工具版本 {version} 与已注册版本 {tool.version} 不一致",
+                node_id=node.id,
+            )
+        timeout = node.config.get("timeout_seconds", tool.timeout_seconds if tool else 30)
+        if not self._positive_number(timeout):
+            self.add("timeout_invalid", f"节点「{node.display_name()}」的 timeout_seconds 必须是大于 0 的数字", node_id=node.id)
+        inputs = node.config.get("inputs")
+        if not isinstance(inputs, Mapping):
+            self.add("inputs_invalid", f"业务操作节点「{node.display_name()}」的输入映射 inputs 格式不正确", node_id=node.id)
+            return
+        if tool is not None:
+            self._check_required_inputs(node, inputs, tool.input_schema.get("required", []), tool.input_schema)
+        self._check_bindings(node, inputs, "inputs")
+
+    def _check_required_inputs(self, node: IRNode, inputs: Mapping[str, Any], required: object, schema: Mapping[str, Any]) -> None:
+        if not isinstance(required, list):
+            return
+        props = schema.get("properties")
+        props_map = props if isinstance(props, Mapping) else {}
+        for key in required:
+            binding = inputs.get(key)
+            missing = binding is None
+            if isinstance(binding, Mapping) and binding.get("type") == "constant":
+                missing = binding.get("content") in (None, "")
+            label = key
+            prop = props_map.get(key)
+            if isinstance(prop, Mapping) and isinstance(prop.get("title"), str):
+                label = f"{prop['title']}({key})"
+            if missing:
+                self.add(
+                    "required_input_unbound",
+                    f"节点「{node.display_name()}」的必填参数「{label}」还没有绑定变量或填写常量",
+                    node_id=node.id,
+                    field_path=f"config.inputs.{key}",
+                    suggestion_zh="在该字段下拉框选择一个上游变量,或填入常量值",
+                )
+
+    def _check_bindings(self, node: IRNode, bindings: Mapping[str, Any], prefix: str) -> None:
+        input_schema: Mapping[str, Any] = {}
+        if node.type == "agent":
+            tpl = self.agents.get(str(node.config.get("agent_ref") or ""))
+            if tpl is not None:
+                input_schema = tpl.input_schema
+        elif node.type == "tool":
+            tool = self.tools.get(str(node.config.get("tool_id") or ""))
+            if tool is not None:
+                input_schema = tool.input_schema
+        props = input_schema.get("properties")
+        props_map = props if isinstance(props, Mapping) else {}
+        for key, spec in bindings.items():
+            expected_types: list[str] = []
+            prop = props_map.get(key)
+            if isinstance(prop, Mapping):
+                expected_types = _type_list(prop.get("type"))
+            self._check_flow_value(node, spec, f"{prefix}.{key}", expected_types)
+
+    def _check_flow_value(self, node: IRNode, spec: object, field_path: str, expected_types: list[str]) -> None:
+        if not isinstance(spec, Mapping):
+            self.add("invalid_value", f"节点「{node.display_name()}」字段 {field_path} 的绑定格式不正确", node_id=node.id, field_path=field_path)
+            return
+        kind = spec.get("type")
+        if kind == "expression":
+            self.add(
+                "expression_forbidden",
+                f"节点「{node.display_name()}」字段 {field_path} 使用了脚本表达式(expression),平台禁止任意代码执行,请改用常量、引用变量或文本模板",
+                node_id=node.id,
+                field_path=field_path,
+            )
+            return
+        if kind not in SUPPORTED_VALUE_TYPES:
+            self.add(
+                "invalid_value_type",
+                f"节点「{node.display_name()}」字段 {field_path} 的变量类型「{kind}」不受支持(仅支持 constant/ref/template)",
+                node_id=node.id,
+                field_path=field_path,
+            )
+            return
+        content = spec.get("content")
+        if kind == "constant":
+            return
+        if kind == "ref":
+            self._check_ref(node, content, field_path, expected_types)
+        elif kind == "template":
+            self._check_template(node, content, field_path)
+
+    def _check_ref(self, node: IRNode, content: object, field_path: str, expected_types: list[str]) -> None:
+        if not isinstance(content, list) or len(content) < _MIN_REF_PARTS or not all(isinstance(item, str) and item for item in content):
+            self.add(
+                "invalid_ref",
+                f"节点「{node.display_name()}」字段 {field_path} 的引用格式应为 [节点ID, 字段名]",
+                node_id=node.id,
+                field_path=field_path,
+            )
+            return
+        target_id = content[0]
+        target_node = self.nodes.get(target_id)
+        if target_node is None:
+            self.add(
+                "ref_unknown_node",
+                f"节点「{node.display_name()}」字段 {field_path} 引用了不存在的节点「{target_id}」",
+                node_id=node.id,
+                field_path=field_path,
+            )
+            return
+        self._check_ref_scope(node, target_id, field_path)
+        actual_type = self._lookup_field_type(target_node, content[1:])
+        if actual_type and expected_types and not (set(actual_type) & set().union(*[_TYPE_COMPAT.get(t, {t}) for t in expected_types])):
+            self.add(
+                "ref_type_mismatch",
+                (
+                    f"节点「{node.display_name()}」字段 {field_path} 需要「{'/'.join(expected_types)}」类型,"
+                    f"但引用变量「{target_node.display_name()}.{'.'.join(content[1:])}」是「{'/'.join(actual_type)}」类型"
+                ),
+                node_id=node.id,
+                field_path=field_path,
+                suggestion_zh="选择同类型的上游字段,或改用文本模板拼接",
+            )
+
+    def _lookup_field_type(self, target_node: IRNode, path: list[str]) -> list[str]:
+        schema = self.ir.input_schema if target_node.type == "start" else self._output_schema_of(target_node)
+        if schema is None:
+            return []
+        current: Mapping[str, Any] = schema
+        for idx, segment in enumerate(path):
+            props = current.get("properties")
+            prop = props.get(segment) if isinstance(props, Mapping) else None
+            if not isinstance(prop, Mapping):
+                return []
+            if idx == len(path) - 1:
+                return _type_list(prop.get("type"))
+            current = prop
+        return []
+
+    def _check_ref_scope(self, node: IRNode, ref_node: str, field_path: str) -> None:
+        if ref_node not in self.ancestors.get(node.id, set()):
+            self.add(
+                "ref_not_upstream",
+                f"节点「{node.display_name()}」不能引用「{self.label(ref_node)}」:该节点不是当前节点的上游,执行到这里时它可能尚未运行",
+                node_id=node.id,
+                field_path=field_path,
+            )
+
+    def _check_template(self, node: IRNode, content: object, field_path: str) -> None:
+        if not isinstance(content, str):
+            self.add("template_invalid", f"节点「{node.display_name()}」字段 {field_path} 的模板必须是字符串", node_id=node.id, field_path=field_path)
+            return
+        tokens = list(TOKEN_RE.finditer(content))
+        if content.count("{{") != len(tokens) or content.count("}}") != len(tokens):
+            self.add("template_invalid", f"节点「{node.display_name()}」字段 {field_path} 的模板括号未闭合", node_id=node.id, field_path=field_path)
+            return
+        for token in tokens:
+            expr = token.group(1).strip()
+            if not is_valid_placeholder(expr):
+                self.add(
+                    "template_placeholder_forbidden",
+                    (
+                        f"节点「{node.display_name()}」字段 {field_path} 模板中的「{{{{{token.group(1)}}}}}」不是合法占位符,"
+                        "只支持 {{节点.字段}},不支持函数调用或属性穿透"
+                    ),
+                    node_id=node.id,
+                    field_path=field_path,
+                )
+        for ref_node in [expr.split(".")[0].strip() for expr in template_placeholders(content) if is_valid_placeholder(expr)]:
+            if ref_node not in self.nodes:
+                self.add(
+                    "ref_unknown_node", f"节点「{node.display_name()}」模板引用了不存在的节点「{ref_node}」", node_id=node.id, field_path=field_path
+                )
+            else:
+                self._check_ref_scope(node, ref_node, field_path)
+
+    def _check_limits(self) -> None:
+        run_timeout = self.ir.limits.get("run_timeout_seconds", DEFAULT_LIMITS["run_timeout_seconds"])
+        max_exec = self.ir.limits.get("max_node_executions", DEFAULT_LIMITS["max_node_executions"])
+        if not self._positive_number(run_timeout):
+            self.add("limits_invalid", "全局运行超时 limits.run_timeout_seconds 必须是大于 0 的数字")
+        if isinstance(max_exec, bool) or not isinstance(max_exec, int) or max_exec <= 0:
+            self.add("limits_invalid", "全局节点执行上限 limits.max_node_executions 必须是大于 0 的整数")
+
+    @staticmethod
+    def _positive_number(value: object) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
+
+def validate_workflow(
+    ir_input: WorkflowIR | Mapping[str, Any],
+    *,
+    agent_registry: AgentRegistry | None = None,
+    tool_registry: ToolRegistry | None = None,
+) -> ValidationReport:
+    """Validate a Workflow IR and return a structured Chinese report.
+
+    Args:
+        ir_input: `WorkflowIR` model or raw mapping.
+        agent_registry: Optional agent registry (defaults to built-in templates).
+        tool_registry: Optional tool registry (defaults to built-in tools).
+
+    Returns:
+        `ValidationReport` with `valid` and deduplicated Chinese `issues`.
+    """
+    try:
+        ir = ir_input if isinstance(ir_input, WorkflowIR) else WorkflowIR.model_validate(dict(ir_input))
+    except (ValidationError, TypeError, ValueError) as exc:
+        return ValidationReport(
+            valid=False,
+            issues=[
+                ValidationIssue(
+                    code="ir_schema_invalid",
+                    message_zh=f"工作流 IR 结构格式不正确:{str(exc).splitlines()[0][:200]}",
+                    suggestion_zh="检查 schema_version、workflow_id、nodes 和 edges 字段是否完整",
+                )
+            ],
+        )
+    validator = _IRValidator(
+        ir,
+        agent_registry or default_agent_registry(),
+        tool_registry or default_tool_registry(),
+    )
+    return validator.run()
+
+
+__all__ = [
+    "DEFAULT_LIMITS",
+    "build_variable_catalog",
+    "compute_ir_sha256",
+    "validate_workflow",
+]

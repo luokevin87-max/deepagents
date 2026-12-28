@@ -1,4 +1,5 @@
-"""FastAPI server: runs API, SSE stream, drafts, and approval endpoints.
+"""FastAPI thin execution service for workflow platform."""
 
-Lands with the minimal linear-workflow ticket; placeholder for now.
-"""
+from workflow_platform.server.app import PlatformSettings, create_app
+
+__all__ = ["PlatformSettings", "create_app"]

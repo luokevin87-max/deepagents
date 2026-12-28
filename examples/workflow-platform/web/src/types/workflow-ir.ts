@@ -1,0 +1,77 @@
+export type FlowValueType = 'constant' | 'ref' | 'template';
+
+export interface IFlowValue {
+  type: string;
+  content?: unknown;
+}
+
+export interface IRNode {
+  id: string;
+  type: string;
+  config: Record<string, unknown>;
+  output_schema?: Record<string, unknown>;
+  ui?: Record<string, unknown>;
+}
+
+export interface IREdge {
+  id: string;
+  source: string;
+  target: string;
+  source_handle?: string;
+}
+
+export interface WorkflowIR {
+  schema_version: string;
+  workflow_id: string;
+  title: string;
+  description?: string;
+  input_schema: Record<string, unknown>;
+  output_schema: Record<string, unknown>;
+  nodes: IRNode[];
+  edges: IREdge[];
+  limits?: Record<string, unknown>;
+  ui?: {
+    positions?: Record<string, { x: number; y: number }>;
+    [key: string]: unknown;
+  };
+}
+
+export type NodeRunStatus = 'pending' | 'running' | 'succeeded' | 'failed';
+
+export interface NodeRunState {
+  status: NodeRunStatus;
+  output?: unknown;
+  error?: string;
+  duration_ms?: number;
+}
+
+export interface RunEventEnvelope {
+  seq: number;
+  run_id: string;
+  ts: string;
+  type: string;
+  data: Record<string, unknown>;
+}
+
+export interface ValidationIssue {
+  code: string;
+  severity: string;
+  node_id?: string | null;
+  field_path?: string | null;
+  message_zh: string;
+  suggestion_zh?: string;
+}
+
+export interface ValidationReport {
+  valid: boolean;
+  issues: ValidationIssue[];
+  ir_sha256?: string;
+}
+
+export interface VariableOption {
+  node_id: string;
+  node_title: string;
+  field: string;
+  type: string;
+  label: string;
+}
