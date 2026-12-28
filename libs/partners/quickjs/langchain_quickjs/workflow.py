@@ -23,14 +23,18 @@ Isolation and governance:
 from __future__ import annotations
 
 import asyncio
+import copy
+import hashlib
 import json
+import logging
 import re
 import time
 import uuid
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypeAlias, TypedDict
 
 from langgraph.errors import GraphBubbleUp
 from typing_extensions import override
@@ -44,6 +48,7 @@ from langchain_quickjs._workflow_meta import (
     ALLOWED_GLOBALS,
     WorkflowMeta,
     WorkflowValidationError,
+    extract_workflow_subagent_types,
     parse_workflow_meta,
     validate_workflow_script,
 )
@@ -56,13 +61,16 @@ __all__ = [
     "WorkflowResult",
     "WorkflowValidationError",
     "arun_workflow",
+    "extract_workflow_subagent_roster",
+    "extract_workflow_subagent_types",
     "parse_workflow_meta",
     "run_workflow",
     "validate_workflow_script",
+    "workflow_task_cache_key",
 ]
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping, Sequence
+    from collections.abc import Collection
 
     from deepagents.backends.protocol import BackendProtocol
     from langchain_core.tools import BaseTool
@@ -82,7 +90,13 @@ _DEFAULT_MAX_CONCURRENCY = 32
 _DEFAULT_VM_TIMEOUT = 30.0
 _CLOSE_TIMEOUT_SECONDS = 5.0
 _RESULT_TRUNCATED_SUFFIX = "… [workflow result truncated]"
-_TASK_DESC_LINE_RE = re.compile(r"^- ([A-Za-z0-9][A-Za-z0-9_-]*): ", re.MULTILINE)
+_TASK_DESC_LINE_RE = re.compile(
+    r"^- ([A-Za-z0-9][A-Za-z0-9_-]*): ([^\n]+)$", re.MULTILINE
+)
+_TASK_DESC_END_MARKER = "Specify subagent_type"
+logger = logging.getLogger(__name__)
+
+_TaskCompleteCallback: TypeAlias = Callable[[str, str | None, Any], Awaitable[None]]
 
 _SUBAGENT_REFUSAL_PREFIX = "We cannot invoke subagent "
 _SUBAGENT_REFUSAL_MISSING = " because it does not exist"
@@ -191,6 +205,12 @@ class WorkflowErrorInfo(TypedDict):
     expected: NotRequired[Any]
     """Expected values (such as allowed phases or subagent names), when applicable."""
 
+    stage: NotRequired[str]
+    """Workflow phase active (or attempted) when the failure occurred."""
+
+    subagent_type: NotRequired[str]
+    """Subagent type whose `task()` call failed, when applicable."""
+
 
 class WorkflowResult(TypedDict):
     """Outcome envelope of a workflow run."""
@@ -225,6 +245,61 @@ class WorkflowResult(TypedDict):
     stdout: str
     """Captured `log`/`console` output."""
 
+    failed_phase: NotRequired[str | None]
+    """Phase active or attempted at failure (`None` on success)."""
+
+    task_cache_hits: NotRequired[int]
+    """Number of `task()` calls served from a resumed completed-phase cache."""
+
+    completed_phases: NotRequired[list[str]]
+    """Declared phases fully completed by this run (used for stage resume)."""
+
+
+def extract_workflow_subagent_roster(
+    tools: Sequence[BaseTool],
+) -> list[dict[str, str]]:
+    """Return registered subagent names and descriptions from `task` tools.
+
+    Args:
+        tools: Parent agent tools among which a Deep Agents `task` tool lives.
+
+    Returns:
+        List of `{"name", "description"}` dicts in roster order (empty when no
+        `task` tool is present).
+    """
+    task_tool = find_subagent_task_tool(tools)
+    if task_tool is None:
+        return []
+    desc = getattr(task_tool, "description", "") or ""
+    listing = desc.split(_TASK_DESC_END_MARKER, maxsplit=1)[0]
+    return [
+        {"name": name, "description": detail.strip()}
+        for name, detail in _TASK_DESC_LINE_RE.findall(listing)
+    ]
+
+
+def workflow_task_cache_key(dispatch_ordinal: int, payload: Mapping[str, Any]) -> str:
+    """Compute the deterministic cache key for one `task()` dispatch.
+
+    Includes the host-assigned `dispatch_ordinal` (reproduced on deterministic
+    script replay) plus the task payload digest so an edited script never
+    receives stale cached results.
+
+    Args:
+        dispatch_ordinal: Zero-based position of this call in the eval.
+        payload: Raw `task()` input payload from JavaScript.
+
+    Returns:
+        Hex digest string used as the resume cache key.
+    """
+    raw = json.dumps(
+        [dispatch_ordinal, dict(payload)],
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(raw.encode()).hexdigest()
+
 
 class _GovernanceError(Exception):
     """Sticky workflow governance violation that JS try/catch cannot suppress."""
@@ -239,6 +314,17 @@ class _GovernanceError(Exception):
 
 class _PhaseViolationError(_GovernanceError):
     error_type = "WorkflowPhaseError"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        rule: str,
+        expected: object = None,
+        attempted_phase: str | None = None,
+    ) -> None:
+        super().__init__(message, rule=rule, expected=expected)
+        self.attempted_phase = attempted_phase
 
 
 class _TaskBudgetError(_GovernanceError):
@@ -297,6 +383,8 @@ class _WorkflowSlot(_Slot):
         allowed_subagents: Collection[str] | None,
         dry_run: bool,
         inputs: Any,
+        task_cache: Mapping[str, Any] | None = None,
+        on_task_complete: _TaskCompleteCallback | None = None,
     ) -> None:
         super().__init__(name, config)
         self._wf_phases_declared = list(phases)
@@ -308,6 +396,13 @@ class _WorkflowSlot(_Slot):
         )
         self._wf_dry_run = dry_run
         self._wf_inputs = inputs
+        self._wf_task_cache = dict(task_cache or {})
+        self._wf_on_task_complete = on_task_complete
+        self._wf_cache_hits = 0
+        self._wf_current_phase: str | None = None
+        self._wf_completed_phases: list[str] = []
+        self._wf_failed_phase: str | None = None
+        self._wf_task_failure: dict[str, Any] | None = None
         self._wf_phases_entered: list[str] = []
         self._wf_max_phase_idx = -1
         self._wf_task_calls = 0
@@ -335,6 +430,31 @@ class _WorkflowSlot(_Slot):
         """Return any sticky governance or interrupt error recorded on this slot."""
         return self._wf_fatal
 
+    @property
+    def cache_hits(self) -> int:
+        """Number of `task()` calls served from the resume cache."""
+        return self._wf_cache_hits
+
+    @property
+    def current_phase(self) -> str | None:
+        """Most recently entered workflow phase title."""
+        return self._wf_current_phase
+
+    @property
+    def completed_phases(self) -> list[str]:
+        """Phases fully exited (completed) before the currently active phase."""
+        return list(self._wf_completed_phases)
+
+    @property
+    def failed_phase(self) -> str | None:
+        """Phase active or attempted when a failure occurred."""
+        return self._wf_failed_phase
+
+    @property
+    def task_failure(self) -> dict[str, Any] | None:
+        """Attribution details of the most recent failed `task()` dispatch."""
+        return self._wf_task_failure
+
     def _set_fatal(self, exc: _GovernanceError) -> None:
         if self._wf_fatal is None:
             self._wf_fatal = exc
@@ -343,27 +463,39 @@ class _WorkflowSlot(_Slot):
         if self._wf_fatal is not None:
             raise self._wf_fatal
         if not isinstance(title, str) or title not in self._wf_phase_map:
+            self._wf_failed_phase = (
+                title if isinstance(title, str) else self._wf_current_phase
+            )
             exc = _PhaseViolationError(
                 f"phase({title!r}) is not declared in meta.phases "
                 f"{self._wf_phases_declared}",
                 rule="phase_undeclared",
                 expected=list(self._wf_phases_declared),
+                attempted_phase=self._wf_failed_phase,
             )
             self._set_fatal(exc)
             raise exc
         idx = self._wf_phase_map[title]
         if idx < self._wf_max_phase_idx:
+            self._wf_failed_phase = title
             exc = _PhaseViolationError(
                 f"phase({title!r}) cannot go backward from index "
                 f"{self._wf_max_phase_idx} to {idx}",
                 rule="phase_order",
                 expected=list(self._wf_phases_declared),
+                attempted_phase=title,
             )
             self._set_fatal(exc)
             raise exc
         if idx == self._wf_max_phase_idx:
             return
+        if (
+            self._wf_current_phase is not None
+            and self._wf_current_phase not in self._wf_completed_phases
+        ):
+            self._wf_completed_phases.append(self._wf_current_phase)
         self._wf_max_phase_idx = idx
+        self._wf_current_phase = title
         self._wf_phases_entered.append(title)
         outer_runtime = (
             self._ptc_state.outer_runtime if self._ptc_state is not None else None
@@ -373,11 +505,22 @@ class _WorkflowSlot(_Slot):
             {
                 "type": "workflow_phase",
                 "workflow_name": self._wf_name,
+                "workflow_id": self._group_id(outer_runtime),
                 "phase": title,
                 "index": idx,
                 "total_phases": len(self._wf_phases_declared),
             },
         )
+
+    def _group_id(self, outer_runtime: Any) -> str:
+        """Stable workflow-group identifier for panel/event correlation."""
+        config = getattr(outer_runtime, "config", None)
+        conf = config.get("configurable") if isinstance(config, Mapping) else None
+        tid = conf.get("thread_id") if isinstance(conf, Mapping) else None
+        if isinstance(tid, str) and tid:
+            return tid
+        tool_call_id = getattr(outer_runtime, "tool_call_id", None)
+        return str(tool_call_id or self._wf_name)
 
     @override
     async def _aprepare_for_eval(
@@ -421,9 +564,27 @@ class _WorkflowSlot(_Slot):
         task_tool = find_subagent_task_tool(getattr(runtime, "tools", ()) or ())
         if task_tool is None:
             return None
-        names = _TASK_DESC_LINE_RE.findall(getattr(task_tool, "description", "") or "")
+        listing = (getattr(task_tool, "description", "") or "").split(
+            _TASK_DESC_END_MARKER, maxsplit=1
+        )[0]
+        names = [name for name, _ in _TASK_DESC_LINE_RE.findall(listing)]
         self._wf_roster_cache = frozenset(names) if names else None
         return self._wf_roster_cache
+
+    async def _record_task_result(
+        self,
+        cache_key: str,
+        result: Any,
+        *,
+        stage: str | None,
+    ) -> None:
+        self._wf_task_cache[cache_key] = result
+        if self._wf_on_task_complete is None:
+            return
+        try:
+            await self._wf_on_task_complete(cache_key, stage, copy.deepcopy(result))
+        except Exception:  # noqa: BLE001 — cache persistence must not fail runs
+            logger.debug("Workflow task cache callback failed", exc_info=True)
 
     @override
     async def _ainvoke_task_on_outer_loop(
@@ -435,8 +596,13 @@ class _WorkflowSlot(_Slot):
     ) -> Any:
         if self._wf_fatal is not None:
             raise self._wf_fatal
+        cache_key = workflow_task_cache_key(dispatch_ordinal, payload)
+        if cache_key in self._wf_task_cache:
+            self._wf_cache_hits += 1
+            return copy.deepcopy(self._wf_task_cache[cache_key])
         self._wf_task_calls += 1
         if self._wf_task_calls > self._wf_budget.max_tasks:
+            self._wf_failed_phase = self._wf_current_phase
             exc = _TaskBudgetError(
                 f"Workflow exceeded max_tasks budget of {self._wf_budget.max_tasks}",
                 rule="max_tasks",
@@ -448,6 +614,7 @@ class _WorkflowSlot(_Slot):
         subagent_type = payload.get("subagentType")
         allowed = self._resolve_allowed_roster(state)
         if allowed is not None and subagent_type not in allowed:
+            self._wf_failed_phase = self._wf_current_phase
             exc = _SubagentRosterError(
                 f"subagentType {subagent_type!r} is not registered; "
                 f"allowed: {sorted(allowed)}",
@@ -461,24 +628,39 @@ class _WorkflowSlot(_Slot):
             return {"ok": True}
 
         self._wf_dispatches += 1
+        stage = self._wf_current_phase
         try:
             result = await super()._ainvoke_task_on_outer_loop(
                 payload, state=state, dispatch_ordinal=dispatch_ordinal
             )
         except GraphBubbleUp as exc:
             self._wf_fatal = exc
+            self._wf_failed_phase = stage
+            raise
+        except Exception:
+            self._wf_failed_phase = stage
+            self._wf_task_failure = {
+                "stage": stage,
+                "subagent_type": subagent_type,
+            }
             raise
         if (
             isinstance(result, str)
             and result.startswith(_SUBAGENT_REFUSAL_PREFIX)
             and _SUBAGENT_REFUSAL_MISSING in result
         ):
+            self._wf_failed_phase = stage
+            self._wf_task_failure = {
+                "stage": stage,
+                "subagent_type": subagent_type,
+            }
             exc = _SubagentRosterError(
                 result,
                 rule="unregistered_subagent",
             )
             self._set_fatal(exc)
             raise exc
+        await self._record_task_result(cache_key, result, stage=stage)
         return result
 
 
@@ -490,6 +672,61 @@ def _wrap_script(script: str) -> str:
     return f'JSON.stringify(await (async () => {{\n"use strict";\n{script}\n}})())'
 
 
+def _apply_error_diagnostics(
+    info: WorkflowErrorInfo,
+    slot: _WorkflowSlot | None,
+) -> tuple[WorkflowErrorInfo, str | None]:
+    """Attach stage/subagent attribution to an error dict and return failed phase."""
+    if slot is None:
+        return info, None
+    failed_phase = slot.failed_phase or slot.current_phase
+    failure = slot.task_failure
+    if isinstance(slot.fatal_error, _PhaseViolationError):
+        failed_phase = slot.fatal_error.attempted_phase or failed_phase
+    elif failure is not None:
+        stage = failure.get("stage")
+        sub_type = failure.get("subagent_type")
+        if isinstance(stage, str) and stage:
+            info["stage"] = stage
+        if isinstance(sub_type, str) and sub_type:
+            info["subagent_type"] = sub_type
+    if failed_phase and "stage" not in info:
+        info["stage"] = failed_phase
+    return info, failed_phase
+
+
+def _enrich_envelope(
+    envelope: WorkflowResult,
+    slot: _WorkflowSlot | None,
+) -> WorkflowResult:
+    """Populate optional M3 resume/diagnostic fields from slot state."""
+    if slot is None:
+        return envelope
+    envelope["task_cache_hits"] = slot.cache_hits
+    if envelope["outcome"] == "success":
+        envelope["completed_phases"] = list(dict.fromkeys(slot.phases_entered))
+        envelope["failed_phase"] = None
+        return envelope
+    completed = slot.completed_phases
+    if (
+        isinstance(slot.fatal_error, _PhaseViolationError)
+        and slot.current_phase
+        and slot.current_phase not in completed
+    ):
+        completed.append(slot.current_phase)
+    envelope["completed_phases"] = completed
+    raw_error = envelope["error"]
+    info = (
+        raw_error.copy()
+        if raw_error is not None
+        else WorkflowErrorInfo(type="WorkflowRunError", message="failed")
+    )
+    error, failed_phase = _apply_error_diagnostics(info, slot)
+    envelope["error"] = error
+    envelope["failed_phase"] = failed_phase
+    return envelope
+
+
 def _error_envelope(
     *,
     name: str | None,
@@ -498,8 +735,9 @@ def _error_envelope(
     phases: list[str] | None = None,
     task_count: int = 0,
     stdout: str = "",
+    slot: _WorkflowSlot | None = None,
 ) -> WorkflowResult:
-    return {
+    envelope: WorkflowResult = {
         "result": None,
         "phases": list(phases or []),
         "cost": None,
@@ -511,6 +749,7 @@ def _error_envelope(
         "result_truncated": False,
         "stdout": stdout,
     }
+    return _enrich_envelope(envelope, slot)
 
 
 def _validation_error_envelope(exc: Exception, *, start: float) -> WorkflowResult:
@@ -580,6 +819,8 @@ def _make_slot(
     allowed_subagents: Collection[str] | None,
     dry_run: bool,
     inputs: Any,
+    task_cache: Mapping[str, Any] | None = None,
+    on_task_complete: _TaskCompleteCallback | None = None,
 ) -> _WorkflowSlot:
     slot_cfg = _SlotConfig(
         timeout=cfg.vm_timeout,
@@ -597,6 +838,8 @@ def _make_slot(
         allowed_subagents=allowed_subagents,
         dry_run=dry_run,
         inputs=inputs,
+        task_cache=task_cache,
+        on_task_complete=on_task_complete,
     )
 
 
@@ -618,6 +861,7 @@ def _result_from_outcome(
             phases=slot.phases_entered,
             task_count=slot.dispatch_count,
             stdout=outcome.stdout,
+            slot=slot,
         )
     if outcome.error_type is not None:
         return _error_envelope(
@@ -627,9 +871,10 @@ def _result_from_outcome(
             phases=slot.phases_entered,
             task_count=slot.dispatch_count,
             stdout=outcome.stdout,
+            slot=slot,
         )
     value, truncated = _parse_return_value(outcome, cfg.max_result_chars)
-    return {
+    envelope: WorkflowResult = {
         "result": value,
         "phases": slot.phases_entered,
         "cost": None,
@@ -641,6 +886,7 @@ def _result_from_outcome(
         "result_truncated": truncated,
         "stdout": outcome.stdout,
     }
+    return _enrich_envelope(envelope, slot)
 
 
 async def arun_workflow(
@@ -652,6 +898,8 @@ async def arun_workflow(
     allowed_subagents: Collection[str] | None = None,
     inputs: Any = None,
     dry_run: bool = False,
+    task_cache: Mapping[str, Any] | None = None,
+    on_task_complete: _TaskCompleteCallback | None = None,
 ) -> WorkflowResult:
     """Validate and execute a workflow script asynchronously.
 
@@ -676,11 +924,18 @@ async def arun_workflow(
         dry_run: When `True`, `task()` returns `{ok: true}` without dispatching
             subagents or incurring model cost, while `phase()`, budget, and
             subagent-roster checks still run.
+        task_cache: Optional resume cache mapping `workflow_task_cache_key`
+            keys to prior `task()` results. Cache hits return the stored value
+            without dispatching a subagent or consuming `task_count` budget.
+        on_task_complete: Optional async callback invoked after each real
+            `task()` succeeds with `(cache_key, phase_title, result)` for
+            durable checkpoint/store persistence.
 
     Returns:
         A `WorkflowResult` dict with `result`, `phases`, `cost`, `error`,
         `outcome`, `task_count`, `duration_ms`, `workflow_name`,
-        `result_truncated`, and `stdout`.
+        `result_truncated`, and `stdout`, plus optional `failed_phase`,
+        `task_cache_hits`, and `completed_phases`.
 
     Raises:
         GraphBubbleUp: Propagated unchanged so interrupts bubble up to
@@ -701,6 +956,8 @@ async def arun_workflow(
         allowed_subagents=allowed_subagents,
         dry_run=dry_run,
         inputs=inputs,
+        task_cache=task_cache,
+        on_task_complete=on_task_complete,
     )
     outer_loop = asyncio.get_running_loop()
     code = _wrap_script(script)
@@ -730,6 +987,7 @@ async def arun_workflow(
             },
             phases=slot.phases_entered,
             task_count=slot.dispatch_count,
+            slot=slot,
         )
     except (_GovernanceError, RuntimeError, ValueError) as exc:
         if isinstance(slot.fatal_error, GraphBubbleUp):
@@ -742,6 +1000,7 @@ async def arun_workflow(
             error=info,
             phases=slot.phases_entered,
             task_count=slot.dispatch_count,
+            slot=slot,
         )
     finally:
         await _close_slot_quietly(slot)
@@ -758,6 +1017,8 @@ def run_workflow(
     allowed_subagents: Collection[str] | None = None,
     inputs: Any = None,
     dry_run: bool = False,
+    task_cache: Mapping[str, Any] | None = None,
+    on_task_complete: _TaskCompleteCallback | None = None,
 ) -> WorkflowResult:
     """Synchronous wrapper around `arun_workflow`.
 
@@ -776,6 +1037,11 @@ def run_workflow(
         allowed_subagents: Optional allowed `subagentType` roster.
         inputs: JSON-serializable value exposed to the script as global `input`.
         dry_run: When `True`, stub `task()` with `{ok: true}` (no subagents run).
+        task_cache: Optional resume cache mapping `workflow_task_cache_key`
+            keys to prior `task()` results (no subagent dispatched on hit).
+        on_task_complete: Optional async callback invoked after each real
+            `task()` succeeds with `(cache_key, phase_title, result)` for
+            durable persistence.
 
     Returns:
         A `WorkflowResult` dict (same schema as `arun_workflow`).
@@ -792,6 +1058,8 @@ def run_workflow(
                     allowed_subagents=allowed_subagents,
                     inputs=inputs,
                     dry_run=dry_run,
+                    task_cache=task_cache,
+                    on_task_complete=on_task_complete,
                 )
             )
         )

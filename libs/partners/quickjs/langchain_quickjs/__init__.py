@@ -17,9 +17,12 @@ from langchain_quickjs.workflow import (
     WorkflowResult,
     WorkflowValidationError,
     arun_workflow,
+    extract_workflow_subagent_roster,
+    extract_workflow_subagent_types,
     parse_workflow_meta,
     run_workflow,
     validate_workflow_script,
+    workflow_task_cache_key,
 )
 
 __all__ = [
@@ -37,7 +40,10 @@ __all__ = [
     "WorkflowResult",
     "WorkflowValidationError",
     "arun_workflow",
+    "extract_workflow_subagent_roster",
+    "extract_workflow_subagent_types",
     "parse_workflow_meta",
     "run_workflow",
     "validate_workflow_script",
+    "workflow_task_cache_key",
 ]
