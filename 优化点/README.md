@@ -18,7 +18,7 @@
 | 编号 | 主题 | 优先级 | 状态 | 核心结论 |
 |---|---|---|---|---|
 | 01 | [记忆系统与离线巩固](01-记忆系统与离线巩固.md) | P0 | 已分析 v3 | deepagents 有两套成熟的**外部知识**整理机制（代码 wiki、文档知识 wiki），但**没有任何一处以业务场景为组织键沉淀智能体自己的运行时经验**。经验三要素（计划/过程/结果）分散三处且都不完整，场景键根本不存在。子项 OP-01.1、01.9 ~ 01.16 |
-| 02 | [动态工作流后台 Run](02-动态工作流后台Run.md) | P1 | M1 已合入 main（PR #6）；M2–M4 已设计 v3 待实现 | 把 Claude Code 式动态工作流落到 deepagents：脚本一等对象 + 独立 thread 后台 run + 阶段契约。三个硬阻塞（多图注册 / `task` 依赖活 `ToolRuntime` / 事件与成本桥）与 M1–M4 落地顺序已定；M1 已落脚本存储、meta 校验、`run_workflow` 内核与前台 `/workflow` 命令，尚未实现后台 run |
+| 02 | [动态工作流后台 Run](02-动态工作流后台Run.md) | P1 | M1（PR #6）与 M2（PR #9）已合入 main；M3–M4 已设计 v3 待实现 | 把 Claude Code 式动态工作流落到 deepagents：脚本一等对象 + 独立 thread 后台 run + 阶段契约。三个硬阻塞（多图注册 / `task` 依赖活 `ToolRuntime` / 事件与成本桥）与 M1–M4 落地顺序已定；M1 落脚本存储、meta 校验与 `run_workflow` 内核，M2 已切后台运行并打通多图注册、`workflow_runner` 图与事件/成本桥，M3/M4 待实现 |
 | 03 | [Agent Server 层架构设计](03-Agent Server架构设计.html) | — | 背景资料 | 业务智能体平台的 Agent Server 层设计：七职责域、数据面六层、控制面四件；内网私有化、FastAPI + langgraph + checkpoint-postgres、HITL 端到端透传。作为 04 的关联上下文 |
 | 04 | [评测与可观测能力调研](04-评测与可观测能力调研.md) | P1 | 已调研 | `deep` 档一手调研：观测是数据面旁路，评测是控制面第五件；10–15 条 case 的「降幅 ≤5%」在统计上无分辨力；步骤级自动归因准确率仅 14.2%，不应写进设计 |
 | 05 | [死循环与异常拦截](05-死循环与异常拦截.md) | P0/P1 | P0（PR #1）与 P1（PR #4）均已实现并合入 main（P1 默认阈值待 eval 标定） | `deep` 档调研（`docs/research/2026-12-21-...`）支撑：默认 `recursion_limit=9999` 等于无护栏、默认栈无任何调用限制。P0 用现成 Limit middleware 配置级补护栏 + 异常分层文档化；P1 新增无进展检测中间件。挂载位固定用户 `middleware=[...]`，不动核心 |
@@ -28,7 +28,7 @@
 
 - [整体落地计划 v0.3](docs/plans/2026-12-25-optimization-portfolio-plan.md)：覆盖 01 记忆、02 动态工作流、03 平台底座、05 护栏与可视化固定工作流（本期明确排除 04 评测观测与 06 意图识别），拆为 Phase 0–4、共 22 张主票。
 - [可视化工作流子计划 v0.3](docs/plans/2026-12-25-visual-workflow-platform-plan.md)：FlowGram 自由布局（pin `1.0.16`）→ 扁平 DAG IR → LangGraph StateGraph，薄 FastAPI + Postgres 底座。
-- [Tickets 索引](tickets/optimization-portfolio/README.md)：22 张票的阻塞关系与实时状态（01、02、03 已合入 `main`；Day-0 实测报告见 `examples/workflow-platform/docs/day0/`）。
+- [Tickets 索引](tickets/optimization-portfolio/README.md)：22 张票的阻塞关系与实时状态（01–05 已合入 `main`；Day-0 实测报告见 `examples/workflow-platform/docs/day0/`）。
 
 ### 01 的附属文档
 
@@ -47,6 +47,7 @@
 - **整体落地归档（2026-12-25）**：补入两份 12-25 计划、`tickets/optimization-portfolio/`（22 张主票）与 `02` 的 §12 最新官方源码对齐备注；票 01（PR #2）、票 02（PR #1）已合入 `main`，05 状态更新为「P0 已实现并合入 main，P1 待实现」。
 - **票 03 合入（2026-12-25）**：05 P1 `NoProgressMiddleware` 合入 `main`（PR #4）；票 03 状态回写（eval 标定与默认阈值校准留作后续可选项），05 更新为 P0+P1 均已实现，下一批推进票 04 与票 12。
 - **票 04 合入（2026-12-28）**：02 动态工作流 M1 合入 `main`（PR #6）：`.deepagents/workflows` 存储（`workflow_store`）、`_workflow_meta` 静态解析与白名单校验、`langchain_quickjs` 的 `run_workflow`/`arun_workflow` 内核（复用 `_Slot` task 桥、`phase()` 前进校验与治理错误粘性、`max_tasks`/`max_wall_clock` 预算与 `dry_run`），以及 CLI `/workflow list|validate|save|run`（前台经服务端路由 `/dcode/threads/{thread_id}/workflows/run` 执行，M2 切后台）。注：fork 的 GitHub Actions 被 GitHub 按使用量规模自动停用，本 PR 以本地全量 ruff/ty 与单测验证。下一批推进票 05 与票 12。
+- **票 05 合入（2026-12-28）**：02 动态工作流 M2 合入 `main`（PR #9）：B1 `generate_langgraph_json` 支持 `extra_graphs` 且保留含 `disable_mcp: True` 的 `http` 段（另修复 `langgraph dev` 默认 `N_JOBS_PER_WORKER=1` 串行阻塞主会话的问题，显式传 `--n-jobs-per-worker 10`）；B2 `workflow_runner` 单工具图工厂（结构化强制调用、真实 `ToolRuntime`、逐字脚本）并以 checkpoint receipts 结算子代理成本；`/workflow run` 切后台立即返回 `run_id`（原子流订阅防丢早期事件）、新增 `/workflow cancel` 与 `/workflows`、移除 M1 前台路由；B3 原生 `subagent` 事件进面板、成本按 `run_id` 幂等归入会话桶恰好一次。注：fork Actions 仍停用，本 PR 以本地全量 ruff/ty 与单测（11,808 passed，仅基线既有 13 个安装脚本沙箱失败）及真实服务端集成测试验证。下一批推进票 06 与票 12。
 
 ## 优先级口径
 
