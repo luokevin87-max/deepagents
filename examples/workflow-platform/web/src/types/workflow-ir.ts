@@ -49,13 +49,45 @@ export interface ConditionBranch {
   conditions: ConditionRule[];
 }
 
-export type NodeRunStatus = 'pending' | 'running' | 'succeeded' | 'failed';
+export type NodeRunStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'waiting';
 
 export interface NodeRunState {
   status: NodeRunStatus;
   output?: unknown;
   error?: string;
   duration_ms?: number;
+  interrupt_id?: string;
+}
+
+export type ApprovalDecision = 'approve' | 'reject';
+
+export interface ApprovalNodeConfig {
+  title: string;
+  approver_role: string;
+  payload_fields: string[];
+  allowed_decisions?: ApprovalDecision[];
+  timeout_hours?: number;
+}
+
+export interface ApprovalInterrupt {
+  interrupt_id: string;
+  run_id: string;
+  node_id: string;
+  title: string;
+  approver_role: string;
+  payload: Record<string, unknown>;
+  status: string;
+  decision?: string | null;
+  comment?: string | null;
+  request_id?: string | null;
+}
+
+export interface DraftRecord {
+  workflow_id: string;
+  title: string;
+  draft_ir: WorkflowIR;
+  revision: number;
+  updated_at?: string;
 }
 
 export interface RunEventEnvelope {

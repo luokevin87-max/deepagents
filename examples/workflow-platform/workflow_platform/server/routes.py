@@ -11,13 +11,18 @@ from pydantic import BaseModel, Field
 
 from workflow_platform.executor.runner import RunInputValidationError, WorkflowRunManager
 from workflow_platform.ir.schema import WorkflowIRValidationError
-from workflow_platform.ir.template_data import CONDITION_INVOICE_TEMPLATE_IR, INVOICE_TEMPLATE_IR
+from workflow_platform.ir.template_data import (
+    CONDITION_INVOICE_TEMPLATE_IR,
+    INVOICE_APPROVAL_TEMPLATE_IR,
+    INVOICE_TEMPLATE_IR,
+)
 from workflow_platform.ir.validate import (
     build_variable_catalog,
     compute_ir_sha256,
     validate_workflow,
 )
-from workflow_platform.storage.base import DraftConflictError
+from workflow_platform.registry import default_approver_registry
+from workflow_platform.storage.base import DraftConflictError, InterruptConflictError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -33,6 +38,14 @@ class DraftSaveRequest(BaseModel):
     draft_ir: dict[str, Any]
     expected_revision: int | None = None
     title: str | None = None
+
+
+class ResumeRequest(BaseModel):
+    """Body for approving or rejecting one pending workflow interrupt."""
+
+    decision: str
+    comment: str = ""
+    request_id: str | None = None
 
 
 class ValidateRequest(BaseModel):
@@ -67,11 +80,11 @@ async def registries(request: Request) -> dict[str, Any]:
     """List registered agent templates and whitelist business tools."""
     agents = request.app.state.agent_registry
     tools = request.app.state.tool_registry
-    return {"agents": agents.catalog(), "tools": tools.catalog()}
+    return {"agents": agents.catalog(), "tools": tools.catalog(), "approver_roles": default_approver_registry().catalog()}
 
 
 def _builtin_template(workflow_id: str) -> dict[str, Any] | None:
-    for template in (INVOICE_TEMPLATE_IR, CONDITION_INVOICE_TEMPLATE_IR):
+    for template in (INVOICE_TEMPLATE_IR, CONDITION_INVOICE_TEMPLATE_IR, INVOICE_APPROVAL_TEMPLATE_IR):
         if template["workflow_id"] == workflow_id:
             return dict(template)
     return None
@@ -87,6 +100,12 @@ async def invoice_template() -> dict[str, Any]:
 async def condition_template() -> dict[str, Any]:
     """Return the built-in invoice condition-branch template IR."""
     return {"ir": CONDITION_INVOICE_TEMPLATE_IR}
+
+
+@router.get("/templates/approval")
+async def approval_template() -> dict[str, Any]:
+    """Return the invoice approval template IR (`workflow_id="invoice_approval"`)."""
+    return {"ir": INVOICE_APPROVAL_TEMPLATE_IR}
 
 
 @router.get("/workflows")
@@ -186,8 +205,54 @@ async def get_run(request: Request, run_id: str) -> dict[str, Any]:
     if run is None:
         msg = f"运行记录「{run_id}」不存在"
         raise HTTPException(status_code=404, detail=msg)
-    run["output"] = run.get("output_json")
-    return run
+    return _runner(request).run_detail_payload(run)
+
+
+@router.get("/interrupts")
+async def list_interrupts(
+    request: Request,
+    status: str | None = "pending",
+    run_id: str | None = None,
+    approver_role: str | None = None,
+) -> dict[str, Any]:
+    """List approval todos; defaults to `status="pending"` (`status=all` for all)."""
+    effective_status = None if status in (None, "", "all") else status
+    items = await _storage(request).list_interrupts(status=effective_status, run_id=run_id, approver_role=approver_role)
+    return {"interrupts": items}
+
+
+@router.get("/runs/{run_id}/interrupts")
+async def list_run_interrupts(request: Request, run_id: str) -> dict[str, Any]:
+    """List all interrupt records belonging to one run."""
+    if await _storage(request).get_run(run_id) is None:
+        msg = f"运行记录「{run_id}」不存在"
+        raise HTTPException(status_code=404, detail=msg)
+    items = await _storage(request).list_interrupts(run_id=run_id)
+    return {"interrupts": items}
+
+
+@router.post("/runs/{run_id}/interrupts/{interrupt_id}/resume")
+async def resume_interrupt(request: Request, run_id: str, interrupt_id: str, body: ResumeRequest) -> JSONResponse:
+    """Resume an interrupted run once; idempotent for repeated same `request_id`."""
+    if body.decision not in ("approve", "reject"):
+        return JSONResponse(status_code=400, content={"detail": "decision 必须是 approve 或 reject"})
+    try:
+        result = await _runner(request).resume_run(
+            run_id,
+            interrupt_id,
+            decision=body.decision,
+            comment=body.comment,
+            request_id=body.request_id,
+        )
+    except KeyError:
+        return JSONResponse(status_code=404, content={"detail": f"运行或审批待办不存在: run={run_id}, interrupt={interrupt_id}"})
+    except InterruptConflictError as exc:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+    except (RuntimeError, TypeError) as exc:
+        return JSONResponse(status_code=500, content={"detail": str(exc)})
+    return JSONResponse(status_code=200, content=result)
 
 
 async def _sse_frames(runner: WorkflowRunManager, run_id: str, after_seq: int) -> AsyncIterator[str]:

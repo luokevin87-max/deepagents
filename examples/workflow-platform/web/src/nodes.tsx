@@ -60,6 +60,9 @@ const approvalPorts: WorkflowPort[] = [
   { type: 'output', portID: 'reject' },
 ];
 
+/** IR 审批节点固定输出 handle（与后端 `approve`/`reject` 一致）。 */
+export const APPROVAL_OUTPUT_HANDLES = ['approve', 'reject'] as const;
+
 /** 中文表单：原生 select/input 渲染，校验规则返回中文错误（数据与渲染分离）。 */
 export const approvalFormMeta: FormMeta<ApprovalFormValues> = {
   render: () => (
@@ -140,6 +143,7 @@ const IR_TITLE_FALLBACK: Record<string, string> = {
   tool: '业务工具',
   assign: '结果汇总',
   condition: '条件分支',
+  approval: '审批节点',
   end: '结束',
 };
 
@@ -213,6 +217,16 @@ export const nodeRegistries: WorkflowNodeRegistry[] = [
   approvalNodeRegistry,
 ];
 
+/** 工作台画布使用的审批 registry：不在节点卡片里塞表单控件，由右侧审批编辑器配置。 */
+export const appNodeRegistries: WorkflowNodeRegistry[] = nodeRegistries.map((registry) =>
+  registry.type === 'approval'
+    ? {
+        ...registry,
+        formMeta: { render: () => <div className="wf-ir-node-hint">人工审批路由 (右侧配置)</div> },
+      }
+    : registry,
+);
+
 function nodeTitle(node: WorkflowNodeEntity): string {
   if (String(node.flowNodeType) in IR_TITLE_FALLBACK) {
     try {
@@ -231,6 +245,12 @@ function nodeTitle(node: WorkflowNodeEntity): string {
 function branchLabelForPort(node: WorkflowNodeEntity, portID: string): string | undefined {
   try {
     const values = node.getData(FlowNodeFormData).formModel.toJSON() as Record<string, unknown>;
+    if (String(node.flowNodeType) === 'approval' && portID === 'approve') {
+      return '通过';
+    }
+    if (String(node.flowNodeType) === 'approval' && portID === 'reject') {
+      return '驳回';
+    }
     if (Array.isArray(values.branches)) {
       for (const item of values.branches) {
         if (item && typeof item === 'object' && (item as ConditionBranch).handle === portID) {
@@ -276,6 +296,7 @@ const STATUS_TEXT: Record<NodeRunStatus | 'idle', string> = {
   running: '运行中',
   succeeded: '已完成',
   failed: '失败',
+  waiting: '等待审批',
 };
 
 function formatOutputPreview(output: unknown): string {

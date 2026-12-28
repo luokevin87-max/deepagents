@@ -6,8 +6,25 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-SUPPORTED_NODE_TYPES = frozenset({"start", "agent", "tool", "assign", "condition", "end"})
+SUPPORTED_NODE_TYPES = frozenset({"start", "agent", "tool", "assign", "condition", "approval", "end"})
 SUPPORTED_VALUE_TYPES = frozenset({"constant", "ref", "template"})
+TYPE_COMPAT: dict[str, set[str]] = {
+    "integer": {"integer", "number"},
+    "number": {"number"},
+    "string": {"string"},
+    "boolean": {"boolean"},
+    "object": {"object"},
+    "array": {"array"},
+}
+
+
+def type_list(value: object) -> list[str]:
+    """Normalize JSON Schema `type` string or list into a string list."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, str)]
+    return []
 
 
 class FlowValue(BaseModel):

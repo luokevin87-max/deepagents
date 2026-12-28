@@ -6,7 +6,7 @@ import asyncio
 import copy
 from typing import Any
 
-from workflow_platform.storage.base import DraftConflictError, utc_now_iso
+from workflow_platform.storage.base import DraftConflictError, InterruptConflictError, utc_now_iso
 
 
 class InMemoryStorage:
@@ -17,6 +17,7 @@ class InMemoryStorage:
         self._drafts: dict[str, dict[str, Any]] = {}
         self._runs: dict[str, dict[str, Any]] = {}
         self._events: dict[str, list[dict[str, Any]]] = {}
+        self._interrupts: dict[str, dict[str, Any]] = {}
         self._lock = asyncio.Lock()
 
     async def init(self) -> None:
@@ -96,6 +97,7 @@ class InMemoryStorage:
         error: str | None = None,
         node_states: dict[str, Any] | None = None,
         finished_at: str | None = None,
+        interrupt_id: str | None = None,
     ) -> None:
         """Update non-null fields of a stored run."""
         async with self._lock:
@@ -112,12 +114,15 @@ class InMemoryStorage:
                 record["node_states"] = copy.deepcopy(node_states)
             if finished_at is not None:
                 record["finished_at"] = finished_at
+            if interrupt_id is not None:
+                record["interrupt_id"] = interrupt_id
+            record["updated_at"] = utc_now_iso()
 
     async def append_event(self, run_id: str, *, event_type: str, ts: str, data: dict[str, Any]) -> dict[str, Any]:
         """Assign monotonically increasing `seq` and store the envelope."""
         async with self._lock:
             events = self._events.setdefault(run_id, [])
-            seq = len(events) + 1
+            seq = max((int(e["seq"]) for e in events), default=0) + 1
             envelope = {
                 "seq": seq,
                 "run_id": run_id,
@@ -132,4 +137,85 @@ class InMemoryStorage:
         """Return stored events with `seq > after_seq` in ascending order."""
         async with self._lock:
             items = [e for e in self._events.get(run_id, []) if e["seq"] > after_seq]
+            items.sort(key=lambda e: int(e["seq"]))
             return copy.deepcopy(items)
+
+    async def create_interrupt(self, record: dict[str, Any]) -> dict[str, Any]:
+        """Insert a new interrupt record (defaults status to `pending`)."""
+        async with self._lock:
+            item = copy.deepcopy(record)
+            item.setdefault("status", "pending")
+            self._interrupts[record["interrupt_id"]] = item
+            return copy.deepcopy(item)
+
+    async def get_interrupt(self, interrupt_id: str) -> dict[str, Any] | None:
+        """Fetch one interrupt record by primary key."""
+        async with self._lock:
+            record = self._interrupts.get(interrupt_id)
+            return copy.deepcopy(record) if record is not None else None
+
+    async def list_interrupts(
+        self,
+        *,
+        status: str | None = None,
+        run_id: str | None = None,
+        approver_role: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List interrupts filtered by optional status, run id, and role."""
+        async with self._lock:
+            rows = [
+                r
+                for r in self._interrupts.values()
+                if (status is None or r.get("status") == status)
+                and (run_id is None or r.get("run_id") == run_id)
+                and (approver_role is None or r.get("approver_role") == approver_role)
+            ]
+            rows.sort(key=lambda r: (str(r.get("created_at") or ""), str(r["interrupt_id"])))
+            return copy.deepcopy(rows)
+
+    async def claim_interrupt(
+        self,
+        interrupt_id: str,
+        *,
+        decision: str,
+        comment: str,
+        request_id: str | None,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Atomically claim a `pending` interrupt with same-`request_id` idempotency."""
+        async with self._lock:
+            record = self._interrupts.get(interrupt_id)
+            if record is None:
+                return None, False
+            if record["status"] == "resolved":
+                if request_id is not None and record.get("request_id") == request_id:
+                    return copy.deepcopy(record), False
+                msg = "该审批待办已处理, 不能重复提交不同请求"
+                raise InterruptConflictError(msg)
+            if record["status"] != "pending":
+                msg = f"该审批待办当前状态为 {record['status']}, 正在处理或已取消, 请稍后刷新"
+                raise InterruptConflictError(msg)
+            record.update(
+                status="resuming",
+                decision=decision,
+                comment=comment,
+                request_id=request_id,
+                resume_started_at=utc_now_iso(),
+                resume_error=None,
+            )
+            return copy.deepcopy(record), True
+
+    async def complete_interrupt(self, interrupt_id: str, *, decision: str, comment: str) -> dict[str, Any] | None:
+        """Mark interrupt `resolved` after successful graph advance."""
+        async with self._lock:
+            record = self._interrupts.get(interrupt_id)
+            if record is None:
+                return None
+            record.update(status="resolved", decision=decision, comment=comment, resolved_at=utc_now_iso())
+            return copy.deepcopy(record)
+
+    async def release_interrupt(self, interrupt_id: str, *, error: str) -> None:
+        """Revert failed resume back to `pending` with `resume_error`."""
+        async with self._lock:
+            record = self._interrupts.get(interrupt_id)
+            if record is not None:
+                record.update(status="pending", resume_started_at=None, resume_error=error)

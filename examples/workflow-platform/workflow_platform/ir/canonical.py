@@ -7,6 +7,7 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
+from workflow_platform.ir.approval import APPROVAL_OUTPUT_SCHEMA
 from workflow_platform.ir.dominator import compute_dominators, dominator_upstream
 from workflow_platform.ir.schema import WorkflowIR
 from workflow_platform.ir.topology import topological_order
@@ -27,17 +28,20 @@ def _output_schema_of(
     node = next((n for n in ir.nodes if n.id == node_id), None)
     if node is None:
         return None
+    schema: dict[str, Any] | None = None
     if node.type == "start":
-        return ir.input_schema
-    if node.output_schema is not None:
-        return node.output_schema
-    if node.type == "agent":
+        schema = ir.input_schema
+    elif node.output_schema is not None:
+        schema = node.output_schema
+    elif node.type == "approval":
+        schema = APPROVAL_OUTPUT_SCHEMA
+    elif node.type == "agent":
         tpl = agents.get(str(node.config.get("agent_ref") or ""))
-        return tpl.output_schema if tpl else None
-    if node.type == "tool":
+        schema = tpl.output_schema if tpl else None
+    elif node.type == "tool":
         tool = tools.get(str(node.config.get("tool_id") or ""))
-        return tool.output_schema if tool else None
-    return None
+        schema = tool.output_schema if tool else None
+    return schema
 
 
 def _field_type_text(schema: dict[str, Any] | None, field_name: str) -> str:
