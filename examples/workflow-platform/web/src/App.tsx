@@ -1,10 +1,12 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FlowNodeFormData,
   FreeLayoutEditor,
   isFormModelV2,
 } from '@flowgram.ai/free-layout-editor';
 import type { FreeLayoutPluginContext, WorkflowJSON } from '@flowgram.ai/free-layout-editor';
+import { ApprovalEditor } from './approval-editor';
+import { ApprovalTodoPanel } from './approval-todo-panel';
 import { ConditionEditor, fieldPathMatches } from './condition-editor';
 import {
   createCycleGuardCanAddLine,
@@ -12,15 +14,24 @@ import {
   freeLayoutIsErrorLine,
 } from './cycle-guard';
 import type { LineRejectInfo } from './cycle-guard';
-import { conditionPortsForBranches, nodeRegistries, RenderDefaultNode } from './nodes';
+import { appNodeRegistries, conditionPortsForBranches, RenderDefaultNode } from './nodes';
 import { NodeStatusContext } from './node-status-context';
 import {
   DEFAULT_API_BASE,
   consumeRunSse,
+  getWorkflowDraft,
+  listInterruptTodos,
+  resumeApprovalInterrupt,
+  saveWorkflowDraft,
   startWorkflowRun,
   validateWorkflowIr,
 } from './api/workflow-api';
-import { CONDITION_INVOICE_IR, DEFAULT_RUN_INPUT_TEXT, INVOICE_IR } from './templates/invoice';
+import {
+  CONDITION_INVOICE_IR,
+  DEFAULT_RUN_INPUT_TEXT,
+  INVOICE_APPROVAL_IR,
+  INVOICE_IR,
+} from './templates/invoice';
 import {
   bindingGroupForType,
   cloneJson,
@@ -30,12 +41,16 @@ import {
   getNodeBindings,
   parseConstantInput,
   toCanvasJSON,
+  updateApprovalConfigInIR,
   updateBindingInIR,
   updateConditionBranchesInIR,
 } from './workflow-adapter/adapter';
 import type {
+  ApprovalDecision,
+  ApprovalInterrupt,
   ConditionBranch,
   IFlowValue,
+  IRNode,
   NodeRunState,
   RunEventEnvelope,
   ValidationIssue,
@@ -46,6 +61,19 @@ import './styles.css';
 
 const INITIAL_TEMPLATE: WorkflowIR = cloneJson(CONDITION_INVOICE_IR);
 const INITIAL_CANVAS: WorkflowJSON = toCanvasJSON(INITIAL_TEMPLATE);
+
+function mergeInterruptTodos(prev: ApprovalInterrupt[], incoming: ApprovalInterrupt[]): ApprovalInterrupt[] {
+  const byId = new Map<string, ApprovalInterrupt>();
+  for (const item of prev) {
+    byId.set(item.interrupt_id, item);
+  }
+  for (const item of incoming) {
+    if (item && typeof item.interrupt_id === 'string' && item.interrupt_id) {
+      byId.set(item.interrupt_id, item);
+    }
+  }
+  return Array.from(byId.values());
+}
 const MAPPING_LABELS: Record<string, string> = {
   invoice_no: '发票号码',
   amount: '发票金额',
@@ -77,6 +105,29 @@ export function App() {
   const [validationSummary, setValidationSummary] = useState<string>('');
   const [highlightedFieldPath, setHighlightedFieldPath] = useState<string | null>(null);
   const [serverCatalog, setServerCatalog] = useState<Record<string, VariableOption[]> | undefined>(undefined);
+  const [initialCanvas, setInitialCanvas] = useState<WorkflowJSON>(INITIAL_CANVAS);
+  const [canvasKey, setCanvasKey] = useState<number>(0);
+  const [todos, setTodos] = useState<ApprovalInterrupt[]>([]);
+  const [draftStatus, setDraftStatus] = useState<string>('');
+  const lastSeqRef = useRef<number>(0);
+  const sseGenRef = useRef<number>(0);
+  const sseOpenRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    listInterruptTodos(DEFAULT_API_BASE, 'pending')
+      .then((items) => {
+        if (!cancelled && items.length > 0) {
+          setTodos((prev) => mergeInterruptTodos(prev, items));
+        }
+      })
+      .catch(() => {
+        // Ignore initial fetch failure when backend is not running or mocked.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const canAddLine = useMemo(
     () => createCycleGuardCanAddLine((info) => setRejectInfo(info)),
@@ -95,7 +146,49 @@ export function App() {
   }, [ir]);
 
   const handleEvent = useCallback((event: RunEventEnvelope) => {
+    if (typeof event.seq === 'number' && event.seq > lastSeqRef.current) {
+      lastSeqRef.current = event.seq;
+    }
     const data = event.data;
+    if (event.type === 'interrupt') {
+      const nodeId = typeof data.node_id === 'string' ? data.node_id : '';
+      const interruptId = typeof data.interrupt_id === 'string' ? data.interrupt_id : '';
+      if (nodeId && interruptId) {
+        setNodeStates((prev) => ({
+          ...prev,
+          [nodeId]: { ...prev[nodeId], status: 'waiting', interrupt_id: interruptId },
+        }));
+        const rawPayload = data.payload && typeof data.payload === 'object' ? (data.payload as Record<string, unknown>) : {};
+        setTodos((prev) =>
+          mergeInterruptTodos(prev, [
+            {
+              interrupt_id: interruptId,
+              run_id: event.run_id,
+              node_id: nodeId,
+              title: typeof data.title === 'string' ? data.title : nodeId,
+              approver_role: typeof data.approver_role === 'string' ? data.approver_role : '',
+              payload: rawPayload,
+              status: 'pending',
+            },
+          ]),
+        );
+      }
+      setRunStatusText('等待审批');
+      setIsRunning(false);
+      return;
+    }
+    if (event.type === 'run.resumed') {
+      setNodeStates((prev) => {
+        const next: Record<string, NodeRunState> = {};
+        for (const [nid, st] of Object.entries(prev)) {
+          next[nid] = st.status === 'waiting' ? { ...st, status: 'running' } : st;
+        }
+        return next;
+      });
+      setRunStatusText('运行中');
+      setIsRunning(true);
+      return;
+    }
     if (
       event.type === 'node.started' ||
       event.type === 'node.completed' ||
@@ -128,13 +221,50 @@ export function App() {
       setRunOutput(data.output);
       setRunStatusText('已完成');
       setRunError(null);
+      setIsRunning(false);
     } else if (event.type === 'run.failed') {
       setRunError(typeof data.error === 'string' ? data.error : '工作流运行失败');
       setRunStatusText('运行失败');
+      setIsRunning(false);
     } else if (event.type === 'run.started') {
       setRunStatusText('运行中');
     }
   }, []);
+
+  const openRunStream = useCallback(
+    async (runId: string, lastEventId?: number): Promise<void> => {
+      const generation = ++sseGenRef.current;
+      sseOpenRef.current = true;
+      let terminalSeen = false;
+      try {
+        await consumeRunSse(
+          DEFAULT_API_BASE,
+          runId,
+          (event) => {
+            if (event.type === 'run.completed' || event.type === 'run.failed' || event.type === 'run.cancelled') {
+              terminalSeen = true;
+            }
+            handleEvent(event);
+          },
+          lastEventId !== undefined ? { lastEventId } : {},
+        );
+        if (!terminalSeen && generation === sseGenRef.current) {
+          // Stream ended early (e.g. proxy disconnect or test finite stream); resume action will reconnect.
+          setIsRunning(false);
+        }
+      } catch (error) {
+        if (generation === sseGenRef.current) {
+          const message = error instanceof Error ? error.message : String(error);
+          setRunError(message);
+        }
+      } finally {
+        if (sseGenRef.current === generation) {
+          sseOpenRef.current = false;
+        }
+      }
+    },
+    [handleEvent],
+  );
 
   const handleTrialRun = async () => {
     const currentIr = exportCurrentIr();
@@ -167,7 +297,8 @@ export function App() {
         inputPayload,
       );
       setRunStatusText('运行中');
-      await consumeRunSse(DEFAULT_API_BASE, handle.run_id, handleEvent);
+      lastSeqRef.current = 0;
+      await openRunStream(handle.run_id);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       setRunError(message);
@@ -192,14 +323,10 @@ export function App() {
     }
   };
 
-  const handleTemplateChange = (templateId: string) => {
-    const source = templateId === 'invoice_minimal' ? INVOICE_IR : CONDITION_INVOICE_IR;
-    const nextTemplate = cloneJson(source);
+  const applyTemplateToCanvas = (nextTemplate: WorkflowIR) => {
     setIr(nextTemplate);
-    const ctx = ctxRef.current;
-    if (ctx) {
-      ctx.operation.fromJSON(toCanvasJSON(nextTemplate));
-    }
+    setInitialCanvas(toCanvasJSON(nextTemplate));
+    setCanvasKey((prev) => prev + 1);
     setSelectedNodeId('verify_invoice');
     setNodeStates({});
     setRunOutput(undefined);
@@ -210,6 +337,120 @@ export function App() {
     setHighlightedFieldPath(null);
     setServerCatalog(undefined);
     setRejectInfo(null);
+  };
+
+  const handleTemplateChange = (templateId: string) => {
+    const source =
+      templateId === 'invoice_minimal'
+        ? INVOICE_IR
+        : templateId === 'invoice_approval'
+          ? INVOICE_APPROVAL_IR
+          : CONDITION_INVOICE_IR;
+    applyTemplateToCanvas(cloneJson(source));
+  };
+
+  const handleAddApprovalNode = () => {
+    const currentIr = exportCurrentIr();
+    const existingIds = new Set(currentIr.nodes.map((node) => node.id));
+    let counter = currentIr.nodes.filter((node) => node.type === 'approval').length + 1;
+    let nodeId = `approval_${counter}`;
+    while (existingIds.has(nodeId)) {
+      counter += 1;
+      nodeId = `approval_${counter}`;
+    }
+    const preferred = ['invoice_no', 'amount'];
+    const newNode: IRNode = {
+      id: nodeId,
+      type: 'approval',
+      config: {
+        title: '人工审批',
+        approver_role: 'finance_lead',
+        payload_fields: Array.from(new Set(preferred)).slice(0, 4),
+      },
+      output_schema: {
+        type: 'object',
+        properties: { decision: { type: 'string' }, comment: { type: 'string' } },
+      },
+    };
+    const positions = { ...(currentIr.ui?.positions ?? {}) };
+    positions[nodeId] = { x: 620, y: 60 + counter * 40 };
+    const nextIr: WorkflowIR = {
+      ...currentIr,
+      nodes: [...currentIr.nodes, newNode],
+      ui: { ...(currentIr.ui ?? {}), positions },
+    };
+    setIr(nextIr);
+    setInitialCanvas(toCanvasJSON(nextIr));
+    setCanvasKey((prev) => prev + 1);
+    setSelectedNodeId(nodeId);
+  };
+
+  const handleSaveDraft = async () => {
+    const currentIr = exportCurrentIr();
+    setIr(currentIr);
+    setDraftStatus('草稿保存中…');
+    try {
+      const saved = await saveWorkflowDraft(DEFAULT_API_BASE, currentIr.workflow_id, currentIr, {
+        title: currentIr.title,
+      });
+      setDraftStatus(`草稿已保存 (revision ${saved.revision})`);
+    } catch (error) {
+      setDraftStatus(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const handleLoadDraft = async () => {
+    setDraftStatus('草稿加载中…');
+    try {
+      const record = await getWorkflowDraft(DEFAULT_API_BASE, ir.workflow_id);
+      const loaded = cloneJson(record.draft_ir);
+      applyTemplateToCanvas(loaded);
+      setDraftStatus(`草稿已加载 (revision ${record.revision})`);
+    } catch (error) {
+      setDraftStatus(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const handleResumeTodo = async (
+    item: ApprovalInterrupt,
+    decision: ApprovalDecision,
+    comment: string,
+    requestId: string,
+  ) => {
+    await resumeApprovalInterrupt(
+      DEFAULT_API_BASE,
+      item.run_id,
+      item.interrupt_id,
+      decision,
+      comment,
+      requestId,
+    );
+    setTodos((prev) => prev.filter((t) => t.interrupt_id !== item.interrupt_id));
+    setNodeStates((prev) => {
+      const current = prev[item.node_id];
+      return current && current.status === 'waiting'
+        ? { ...prev, [item.node_id]: { ...current, status: 'running' } }
+        : prev;
+    });
+    if (!sseOpenRef.current) {
+      void openRunStream(item.run_id, lastSeqRef.current);
+    }
+  };
+
+  const handleApprovalConfigChange = (configKey: string, value: unknown) => {
+    if (!selectedNode || selectedNode.type !== 'approval') {
+      return;
+    }
+    const nodeId = selectedNode.id;
+    setIr((prev) => updateApprovalConfigInIR(prev, nodeId, { [configKey]: value }));
+    const ctx = ctxRef.current;
+    const entity = ctx?.document.getNode(nodeId);
+    if (entity) {
+      const formModel = entity.getData(FlowNodeFormData).formModel;
+      if (isFormModelV2(formModel)) {
+        formModel.setValueIn(configKey, value);
+      }
+    }
   };
 
   const handleMappingChange = (key: string, nextValue: IFlowValue) => {
@@ -466,13 +707,52 @@ export function App() {
           <select
             aria-label="选择工作流模板"
             data-testid="wf.template.select"
-            value={ir.workflow_id === 'invoice_minimal' ? 'invoice_minimal' : 'invoice_condition'}
+            value={
+              ir.workflow_id === 'invoice_minimal' ||
+              ir.workflow_id === 'invoice_condition' ||
+              ir.workflow_id === 'invoice_approval'
+                ? ir.workflow_id
+                : 'invoice_condition'
+            }
             onChange={(e) => handleTemplateChange(e.target.value)}
           >
             <option value="invoice_condition">条件分支审核（含金额分级）</option>
             <option value="invoice_minimal">最小线性模板</option>
+            <option value="invoice_approval">发票人工审批（含通过/驳回）</option>
           </select>
         </label>
+        <button
+          type="button"
+          className="wf-btn"
+          data-testid="wf.approval.template-button"
+          onClick={() => handleTemplateChange('invoice_approval')}
+        >
+          加载发票审批模板
+        </button>
+        <button
+          type="button"
+          className="wf-btn"
+          data-testid="wf.approval.add-node"
+          onClick={handleAddApprovalNode}
+        >
+          添加审批节点
+        </button>
+        <button
+          type="button"
+          className="wf-btn"
+          data-testid="wf.draft.save"
+          onClick={() => void handleSaveDraft()}
+        >
+          保存草稿
+        </button>
+        <button
+          type="button"
+          className="wf-btn"
+          data-testid="wf.draft.load"
+          onClick={() => void handleLoadDraft()}
+        >
+          加载草稿
+        </button>
         <label className="wf-input-item">
           发票号码
           <input
@@ -514,6 +794,9 @@ export function App() {
         <span className="wf-reject-reason" data-testid="wf.reject-reason">
           {rejectInfo?.reason ?? ''}
         </span>
+        <span className="wf-draft-status" data-testid="wf.draft.status">
+          {draftStatus}
+        </span>
       </div>
 
       <div className="wf-body">
@@ -521,17 +804,20 @@ export function App() {
           <div className="wf-canvas">
             <NodeStatusContext.Provider value={statusContextValue}>
               <FreeLayoutEditor
+                key={canvasKey}
                 ref={ctxRef}
-                nodeRegistries={nodeRegistries}
+                nodeRegistries={appNodeRegistries}
                 materials={{ renderDefaultNode: RenderDefaultNode }}
                 nodeEngine={{ enable: true }}
                 canAddLine={canAddLine}
                 isErrorLine={freeLayoutIsErrorLine}
                 isDisabledPort={freeLayoutIsDisabledPort}
-                initialData={INITIAL_CANVAS}
+                initialData={initialCanvas}
               />
             </NodeStatusContext.Provider>
           </div>
+
+          <ApprovalTodoPanel todos={todos} onAction={handleResumeTodo} />
 
           <div className="wf-output-strip" data-testid="wf.output.panel">
             <div className="wf-panel-title">试运行输出</div>
@@ -575,6 +861,13 @@ export function App() {
                   upstreamOptions={upstreamOptions}
                   highlightedFieldPath={highlightedFieldPath}
                   onChange={handleBranchesChange}
+                />
+              ) : selectedNode.type === 'approval' ? (
+                <ApprovalEditor
+                  node={selectedNode}
+                  upstreamOptions={upstreamOptions}
+                  highlightedFieldPath={highlightedFieldPath}
+                  onChange={handleApprovalConfigChange}
                 />
               ) : (
                 <>

@@ -375,6 +375,18 @@ export function updateConditionBranchesInIR(ir: WorkflowIR, nodeId: string, bran
   };
 }
 
+/** Immutable update of `approval` node config fields (`title`, `approver_role`, `payload_fields`, ...). */
+export function updateApprovalConfigInIR(ir: WorkflowIR, nodeId: string, patch: Record<string, unknown>): WorkflowIR {
+  return {
+    ...ir,
+    nodes: ir.nodes.map((node) =>
+      node.id === nodeId && node.type === 'approval'
+        ? { ...node, config: { ...node.config, ...cloneJson(patch) } }
+        : node,
+    ),
+  };
+}
+
 function sortKeysDeep(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map(sortKeysDeep);

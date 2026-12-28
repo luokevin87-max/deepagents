@@ -9,6 +9,7 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 from pydantic import ValidationError
 
+from workflow_platform.ir.approval import APPROVAL_OUTPUT_SCHEMA, validate_approvals
 from workflow_platform.ir.canonical import (
     build_variable_catalog,
     compute_ir_sha256,
@@ -24,10 +25,12 @@ from workflow_platform.ir.dominator import (
 from workflow_platform.ir.schema import (
     SUPPORTED_NODE_TYPES,
     SUPPORTED_VALUE_TYPES,
+    TYPE_COMPAT,
     IRNode,
     ValidationIssue,
     ValidationReport,
     WorkflowIR,
+    type_list,
 )
 from workflow_platform.ir.topology import (
     find_cycle_members,
@@ -41,6 +44,7 @@ from workflow_platform.ir.values import (
 )
 from workflow_platform.registry import (
     AgentRegistry,
+    ApproverRoleRegistry,
     ToolRegistry,
     default_agent_registry,
     default_tool_registry,
@@ -52,22 +56,6 @@ DEFAULT_LIMITS: dict[str, Any] = {
     "run_timeout_seconds": 1800,
     "max_node_executions": 200,
 }
-_TYPE_COMPAT: dict[str, set[str]] = {
-    "integer": {"integer", "number"},
-    "number": {"number"},
-    "string": {"string"},
-    "boolean": {"boolean"},
-    "object": {"object"},
-    "array": {"array"},
-}
-
-
-def _type_list(value: object) -> list[str]:
-    if isinstance(value, str):
-        return [value]
-    if isinstance(value, list):
-        return [item for item in value if isinstance(item, str)]
-    return []
 
 
 class _IRValidator:
@@ -78,8 +66,10 @@ class _IRValidator:
         ir: WorkflowIR,
         agent_registry: AgentRegistry | None = None,
         tool_registry: ToolRegistry | None = None,
+        approver_registry: ApproverRoleRegistry | None = None,
     ) -> None:
         self.ir = ir
+        self.approvers = approver_registry
         self.agents = agent_registry or default_agent_registry()
         self.tools = tool_registry or default_tool_registry()
         self.issues: list[ValidationIssue] = []
@@ -117,6 +107,15 @@ class _IRValidator:
         self._check_structure()
         self._check_topology()
         self._check_node_configs()
+        validate_approvals(
+            self.ir,
+            dominators=self.dominators,
+            add_issue=self.add,
+            label=self.label,
+            agent_registry=self.agents,
+            tool_registry=self.tools,
+            approver_registry=self.approvers,
+        )
         self._check_limits()
         unique: list[ValidationIssue] = []
         seen: set[tuple[str, str | None, str | None]] = set()
@@ -141,7 +140,7 @@ class _IRValidator:
             if node.type not in SUPPORTED_NODE_TYPES:
                 self.add(
                     "unsupported_node_type",
-                    f"节点「{node.display_name()}」类型「{node.type}」暂不支持,当前仅支持开始、AI 助手、业务工具、结果汇总、条件分支、结束",
+                    f"节点「{node.display_name()}」类型「{node.type}」暂不支持,当前仅支持开始、AI 助手、业务工具、结果汇总、条件分支、人工审批、结束",
                     node_id=node.id,
                 )
         try:
@@ -210,6 +209,8 @@ class _IRValidator:
                 )
 
     def _output_schema_of(self, node: IRNode) -> dict[str, Any] | None:
+        if node.type == "approval" and node.output_schema is None:
+            return APPROVAL_OUTPUT_SCHEMA
         if node.output_schema is not None:
             return node.output_schema
         if node.type == "agent":
@@ -328,7 +329,7 @@ class _IRValidator:
             expected_types: list[str] = []
             prop = props_map.get(key)
             if isinstance(prop, Mapping):
-                expected_types = _type_list(prop.get("type"))
+                expected_types = type_list(prop.get("type"))
             self._check_flow_value(node, spec, f"{prefix}.{key}", expected_types)
 
     def _check_flow_value(self, node: IRNode, spec: object, field_path: str, expected_types: list[str]) -> None:
@@ -381,7 +382,7 @@ class _IRValidator:
             return
         self._check_ref_scope(node, target_id, field_path)
         actual_type = self._lookup_field_type(target_node, content[1:])
-        if actual_type and expected_types and not (set(actual_type) & set().union(*[_TYPE_COMPAT.get(t, {t}) for t in expected_types])):
+        if actual_type and expected_types and not (set(actual_type) & set().union(*[TYPE_COMPAT.get(t, {t}) for t in expected_types])):
             self.add(
                 "ref_type_mismatch",
                 (
@@ -404,7 +405,7 @@ class _IRValidator:
             if not isinstance(prop, Mapping):
                 return []
             if idx == len(path) - 1:
-                return _type_list(prop.get("type"))
+                return type_list(prop.get("type"))
             current = prop
         return []
 
@@ -464,6 +465,7 @@ def validate_workflow(
     *,
     agent_registry: AgentRegistry | None = None,
     tool_registry: ToolRegistry | None = None,
+    approver_registry: ApproverRoleRegistry | None = None,
 ) -> ValidationReport:
     """Validate a Workflow IR and return a structured Chinese report.
 
@@ -471,6 +473,7 @@ def validate_workflow(
         ir_input: `WorkflowIR` model or raw mapping.
         agent_registry: Optional agent registry (defaults to built-in templates).
         tool_registry: Optional tool registry (defaults to built-in tools).
+        approver_registry: Optional approver role registry.
 
     Returns:
         `ValidationReport` with `valid` and deduplicated Chinese `issues`.
@@ -484,7 +487,7 @@ def validate_workflow(
             suggestion_zh="检查 schema_version、workflow_id、nodes 和 edges 字段是否完整",
         )
         return ValidationReport(valid=False, issues=[issue])
-    validator = _IRValidator(ir, agent_registry or default_agent_registry(), tool_registry or default_tool_registry())
+    validator = _IRValidator(ir, agent_registry, tool_registry, approver_registry)
     return validator.run()
 
 

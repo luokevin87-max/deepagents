@@ -2,6 +2,7 @@
 
 from workflow_platform.storage.base import (
     DraftConflictError,
+    InterruptConflictError,
     PlatformStorage,
     utc_now_iso,
 )
@@ -12,6 +13,7 @@ __all__ = [
     "POSTGRES_SCHEMA_SQL",
     "DraftConflictError",
     "InMemoryStorage",
+    "InterruptConflictError",
     "PlatformStorage",
     "PostgresStorage",
     "utc_now_iso",

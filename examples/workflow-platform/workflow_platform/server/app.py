@@ -36,8 +36,8 @@ class PlatformSettings:
 
 
 def create_app(
-    *,
     settings: PlatformSettings | None = None,
+    *,
     storage: PlatformStorage | None = None,
     checkpointer: BaseCheckpointSaver | None = None,
     agent_registry: AgentRegistry | None = None,
@@ -81,13 +81,16 @@ def create_app(
             else:
                 saver = MemorySaver()
 
-            app.state.storage = active_storage
-            app.state.runner = WorkflowRunManager(
+            runner_manager = WorkflowRunManager(
                 storage=active_storage,
                 checkpointer=saver,
                 agent_registry=agents,
                 tool_registry=tools,
             )
+            stack.push_async_callback(runner_manager.aclose)
+            app.state.storage = active_storage
+            app.state.runner = runner_manager
+            app.state.checkpointer = saver
             app.state.agent_registry = agents
             app.state.tool_registry = tools
             yield

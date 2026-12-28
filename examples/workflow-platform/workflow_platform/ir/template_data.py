@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from workflow_platform.ir.approval_template import INVOICE_APPROVAL_TEMPLATE_IR as INVOICE_APPROVAL_TEMPLATE_IR
+
 INVOICE_TEMPLATE_IR: dict[str, Any] = {
     "schema_version": "1.0",
     "workflow_id": "invoice_minimal",

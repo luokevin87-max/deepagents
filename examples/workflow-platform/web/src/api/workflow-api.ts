@@ -1,4 +1,11 @@
-import type { RunEventEnvelope, ValidationReport, WorkflowIR } from '../types/workflow-ir';
+import type {
+  ApprovalDecision,
+  ApprovalInterrupt,
+  DraftRecord,
+  RunEventEnvelope,
+  ValidationReport,
+  WorkflowIR,
+} from '../types/workflow-ir';
 
 export const DEFAULT_API_BASE =
   (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? 'http://127.0.0.1:8000';
@@ -143,4 +150,98 @@ export async function consumeRunSse(
     handleBlock(tail);
   }
   return events;
+}
+
+function rootUrl(baseUrl: string): string {
+  return baseUrl.replace(/\/$/, '');
+}
+
+/** Save workflow draft IR via `PUT /api/v1/workflows/{id}/draft`. */
+export async function saveWorkflowDraft(
+  baseUrl: string,
+  workflowId: string,
+  draftIr: WorkflowIR,
+  options: { title?: string; expectedRevision?: number } = {},
+  fetchImpl: typeof fetch = fetch,
+): Promise<DraftRecord> {
+  const body: Record<string, unknown> = { draft_ir: draftIr };
+  if (options.title !== undefined) {
+    body.title = options.title;
+  }
+  if (options.expectedRevision !== undefined) {
+    body.expected_revision = options.expectedRevision;
+  }
+  const response = await fetchImpl(`${rootUrl(baseUrl)}/api/v1/workflows/${encodeURIComponent(workflowId)}/draft`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const payload = (await response.json().catch(() => ({}))) as unknown;
+  if (!response.ok) {
+    throw new Error(detailMessage(payload, response.status));
+  }
+  return payload as DraftRecord;
+}
+
+/** Load workflow draft IR via `GET /api/v1/workflows/{id}/draft`. */
+export async function getWorkflowDraft(
+  baseUrl: string,
+  workflowId: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<DraftRecord> {
+  const response = await fetchImpl(`${rootUrl(baseUrl)}/api/v1/workflows/${encodeURIComponent(workflowId)}/draft`);
+  const payload = (await response.json().catch(() => ({}))) as unknown;
+  if (!response.ok) {
+    throw new Error(detailMessage(payload, response.status));
+  }
+  return payload as DraftRecord;
+}
+
+function extractInterruptList(payload: unknown): ApprovalInterrupt[] {
+  if (Array.isArray(payload)) {
+    return payload as ApprovalInterrupt[];
+  }
+  if (payload && typeof payload === 'object' && Array.isArray((payload as { interrupts?: unknown }).interrupts)) {
+    return (payload as { interrupts: ApprovalInterrupt[] }).interrupts;
+  }
+  return [];
+}
+
+/** Fetch interrupt todos (defaults to `status=pending`). */
+export async function listInterruptTodos(
+  baseUrl: string,
+  status: string = 'pending',
+  fetchImpl: typeof fetch = fetch,
+): Promise<ApprovalInterrupt[]> {
+  const response = await fetchImpl(
+    `${rootUrl(baseUrl)}/api/v1/interrupts?status=${encodeURIComponent(status)}`,
+  );
+  const payload = (await response.json().catch(() => ({}))) as unknown;
+  if (!response.ok) {
+    throw new Error(detailMessage(payload, response.status));
+  }
+  return extractInterruptList(payload);
+}
+
+/** Resume one pending interrupt with decision, comment, and idempotency `request_id`. */
+export async function resumeApprovalInterrupt(
+  baseUrl: string,
+  runId: string,
+  interruptId: string,
+  decision: ApprovalDecision,
+  comment: string,
+  requestId: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<Record<string, unknown>> {
+  const url = `${rootUrl(baseUrl)}/api/v1/runs/${encodeURIComponent(runId)}/interrupts/${encodeURIComponent(interruptId)}/resume`;
+  const response = await fetchImpl(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ decision, comment, request_id: requestId }),
+  });
+  const payload = (await response.json().catch(() => ({}))) as unknown;
+  if (!response.ok) {
+    throw new Error(detailMessage(payload, response.status));
+  }
+  return (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>;
 }

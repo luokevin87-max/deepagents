@@ -9,10 +9,14 @@ from typing import TYPE_CHECKING, Annotated, Any, cast
 
 from jsonschema import ValidationError as JsonSchemaError, validate as jsonschema_validate
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.errors import GraphBubbleUp
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import interrupt
 from typing_extensions import TypedDict
 
+from workflow_platform.ir.approval import APPROVAL_HANDLES, build_payload_for_node, build_payload_mapping
 from workflow_platform.ir.condition import DEFAULT_HANDLE, choose_branch_handle
+from workflow_platform.ir.dominator import compute_dominators
 from workflow_platform.ir.schema import WorkflowIR, WorkflowIRValidationError
 from workflow_platform.ir.validate import validate_workflow
 from workflow_platform.ir.values import resolve_flow_value
@@ -88,7 +92,36 @@ async def _run_tool_node(node: IRNode, state: WorkflowState, start_id: str, tool
     return await tool.run(resolved)
 
 
-async def _compute_node(node: IRNode, state: WorkflowState, start_id: str, agents: AgentRegistry, tools: ToolRegistry) -> dict[str, Any]:
+def _run_approval_node(node: IRNode, state: WorkflowState, start_id: str, payload_mapping: Mapping[str, list[str]]) -> dict[str, Any]:
+    """Pause via LangGraph `interrupt` and return resume decision/comment output."""
+    role = str(node.config.get("approver_role") or "")
+    resume = interrupt(
+        {
+            "kind": "approval",
+            "node_id": node.id,
+            "title": node.display_name(),
+            "approver_role": role,
+            "payload": build_payload_for_node(payload_mapping, state, start_id),
+        }
+    )
+    decision = resume.get("decision") if isinstance(resume, Mapping) else None
+    comment = resume.get("comment", "") if isinstance(resume, Mapping) else ""
+    allowed = node.config.get("allowed_decisions", list(APPROVAL_HANDLES))
+    allowed_list = allowed if isinstance(allowed, list) and allowed else list(APPROVAL_HANDLES)
+    if decision not in allowed_list:
+        msg = f"审批恢复决策「{decision}」不在审批节点「{node.display_name()}」允许的决策范围内"
+        raise ValueError(msg)
+    return {"decision": str(decision), "comment": str(comment or "")}
+
+
+async def _compute_node(
+    node: IRNode,
+    state: WorkflowState,
+    start_id: str,
+    agents: AgentRegistry,
+    tools: ToolRegistry,
+    approval_mapping: Mapping[str, list[str]] | None = None,
+) -> dict[str, Any]:
     if node.type == "start":
         return dict(state.get("inputs") or {})
     if node.type == "agent":
@@ -97,12 +130,12 @@ async def _compute_node(node: IRNode, state: WorkflowState, start_id: str, agent
         return await _run_tool_node(node, state, start_id, tools)
     if node.type == "condition":
         return {"branch": choose_branch_handle(node, state, start_id)}
-    key = "values" if node.type == "assign" else "outputs"
-    mapping = node.config.get(key)
-    resolved = _resolve_mapping(mapping if isinstance(mapping, Mapping) else {}, state, start_id)
-    if node.type == "end":
-        return {"__end_outputs__": resolved}
-    return resolved
+    if node.type in ("assign", "end"):
+        key = "values" if node.type == "assign" else "outputs"
+        mapping = node.config.get(key)
+        resolved = _resolve_mapping(mapping if isinstance(mapping, Mapping) else {}, state, start_id)
+        return {"__end_outputs__": resolved} if node.type == "end" else resolved
+    return _run_approval_node(node, state, start_id, approval_mapping or {})
 
 
 def _node_timeout(node: IRNode, agents: AgentRegistry, tools: ToolRegistry) -> float:
@@ -123,12 +156,18 @@ def _wrap_node(
     agents: AgentRegistry,
     tools: ToolRegistry,
     on_event: NodeEventCallback | None,
+    approval_mapping: Mapping[str, list[str]] | None = None,
 ) -> Callable[[WorkflowState], Awaitable[dict[str, Any]]]:
     timeout = _node_timeout(node, agents, tools)
+    emitted_start = False
 
     async def run_node(state: WorkflowState) -> dict[str, Any]:
+        nonlocal emitted_start
         started = time.monotonic()
-        if on_event is not None:
+        should_emit_start = node.type != "approval" or not emitted_start
+        if node.type == "approval":
+            emitted_start = True
+        if on_event is not None and should_emit_start:
             await on_event(
                 {
                     "kind": "node.started",
@@ -138,7 +177,9 @@ def _wrap_node(
                 }
             )
         try:
-            raw = await asyncio.wait_for(_compute_node(node, state, start_id, agents, tools), timeout=timeout)
+            raw = await asyncio.wait_for(_compute_node(node, state, start_id, agents, tools, approval_mapping), timeout=timeout)
+        except GraphBubbleUp:
+            raise
         except Exception as exc:
             wrapped = exc if isinstance(exc, NodeExecutionError) else NodeExecutionError(node.id, node.display_name(), exc)
             if on_event is not None:
@@ -186,6 +227,37 @@ def _add_condition_router(builder: StateGraph, node: IRNode, edges: list[IREdge]
     builder.add_conditional_edges(node.id, route, mapping)
 
 
+def _add_approval_router(builder: StateGraph, node: IRNode, edges: list[IREdge]) -> None:
+    """Attach `add_conditional_edges` routing strictly on `approve`/`reject` handles."""
+    mapping: dict[Hashable, str] = {
+        str(edge.source_handle): edge.target for edge in edges if edge.source == node.id and edge.source_handle in APPROVAL_HANDLES
+    }
+
+    def route(state: WorkflowState) -> str:
+        output = (state.get("node_outputs") or {}).get(node.id)
+        decision = output.get("decision") if isinstance(output, Mapping) else None
+        return str(decision) if decision in mapping else APPROVAL_HANDLES[0]
+
+    builder.add_conditional_edges(node.id, route, mapping)
+
+
+def _approval_payload_mappings(ir: WorkflowIR, agents: AgentRegistry, tools: ToolRegistry) -> dict[str, dict[str, list[str]]]:
+    node_ids = [n.id for n in ir.nodes]
+    in_edges: dict[str, list[str]] = {nid: [] for nid in node_ids}
+    out_edges: dict[str, list[str]] = {nid: [] for nid in node_ids}
+    for edge in ir.edges:
+        if edge.source in out_edges and edge.target in in_edges:
+            out_edges[edge.source].append(edge.target)
+            in_edges[edge.target].append(edge.source)
+    start_id = next((n.id for n in ir.nodes if n.type == "start"), "")
+    dominators = compute_dominators(out_edges, in_edges, node_ids, start_id)
+    return {
+        node.id: build_payload_mapping(ir, node, dominators, agent_registry=agents, tool_registry=tools)
+        for node in ir.nodes
+        if node.type == "approval"
+    }
+
+
 def compile_workflow(
     ir_input: WorkflowIR | Mapping[str, Any],
     *,
@@ -218,6 +290,7 @@ def compile_workflow(
     ir = ir_input if isinstance(ir_input, WorkflowIR) else WorkflowIR.model_validate(dict(ir_input))
     start_node = next(node for node in ir.nodes if node.type == "start")
 
+    approval_mappings = _approval_payload_mappings(ir, agents, tools)
     builder: Any = StateGraph(cast("Any", WorkflowState))
     for node in ir.nodes:
         runner = _wrap_node(
@@ -226,17 +299,20 @@ def compile_workflow(
             agents=agents,
             tools=tools,
             on_event=on_node_event,
+            approval_mapping=approval_mappings.get(node.id),
         )
         builder.add_node(node.id, runner)
     nodes_by_id = {node.id: node for node in ir.nodes}
     builder.add_edge(START, start_node.id)
     for edge in ir.edges:
         source_type = nodes_by_id[edge.source].type if edge.source in nodes_by_id else ""
-        if source_type != "condition":
+        if source_type not in ("condition", "approval"):
             builder.add_edge(edge.source, edge.target)
     for node in ir.nodes:
         if node.type == "condition":
             _add_condition_router(builder, node, ir.edges)
+        elif node.type == "approval":
+            _add_approval_router(builder, node, ir.edges)
         if node.type == "end":
             builder.add_edge(node.id, END)
 

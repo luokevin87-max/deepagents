@@ -15,6 +15,10 @@ class DraftConflictError(RuntimeError):
     """Raised when a draft update carries a stale `expected_revision`."""
 
 
+class InterruptConflictError(RuntimeError):
+    """Raised when an approval interrupt cannot be resumed in its current state."""
+
+
 class PlatformStorage(Protocol):
     """Async persistence contract for drafts, runs, and run events."""
 
@@ -66,6 +70,7 @@ class PlatformStorage(Protocol):
         error: str | None = None,
         node_states: dict[str, Any] | None = None,
         finished_at: str | None = None,
+        interrupt_id: str | None = None,
     ) -> None:
         """Update non-null fields of a run record."""
         ...
@@ -76,4 +81,41 @@ class PlatformStorage(Protocol):
 
     async def list_events(self, run_id: str, *, after_seq: int = 0) -> list[dict[str, Any]]:
         """Return persisted event envelopes with `seq > after_seq` in order."""
+        ...
+
+    async def create_interrupt(self, record: dict[str, Any]) -> dict[str, Any]:
+        """Persist a new pending approval interrupt record."""
+        ...
+
+    async def get_interrupt(self, interrupt_id: str) -> dict[str, Any] | None:
+        """Fetch one interrupt record by primary key."""
+        ...
+
+    async def list_interrupts(
+        self,
+        *,
+        status: str | None = None,
+        run_id: str | None = None,
+        approver_role: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List interrupts filtered by optional status, run id, and role."""
+        ...
+
+    async def claim_interrupt(
+        self,
+        interrupt_id: str,
+        *,
+        decision: str,
+        comment: str,
+        request_id: str | None,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Atomically transition `pending` -> `resuming`; idempotent for same `request_id`."""
+        ...
+
+    async def complete_interrupt(self, interrupt_id: str, *, decision: str, comment: str) -> dict[str, Any] | None:
+        """Mark a claimed interrupt `resolved` with its decision and comment."""
+        ...
+
+    async def release_interrupt(self, interrupt_id: str, *, error: str) -> None:
+        """Roll back a failed resume claim back to `pending` with error note."""
         ...

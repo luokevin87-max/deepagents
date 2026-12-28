@@ -222,6 +222,38 @@ def default_agent_registry() -> AgentRegistry:
     )
 
 
+class ApproverRoleRegistry:
+    """In-process registry mapping `approver_role` codes to eligible approvers."""
+
+    def __init__(self, roles: Mapping[str, list[str]] | None = None) -> None:
+        """Index role codes to their non-empty approver user id lists."""
+        self._roles: dict[str, list[str]] = {code: list(users) for code, users in (roles or {}).items()}
+
+    def approvers_for(self, role: str) -> list[str]:
+        """Return eligible approver ids for a role (empty when unknown)."""
+        return list(self._roles.get(role, []))
+
+    def roles(self) -> set[str]:
+        """Return configured role codes."""
+        return set(self._roles)
+
+    def catalog(self) -> list[dict[str, Any]]:
+        """Return JSON-safe role catalog for dropdowns and registries API."""
+        labels = {"finance_lead": "财务主管", "dept_manager": "部门经理", "general_manager": "总经理"}
+        return [{"approver_role": code, "label": labels.get(code, code), "approvers": list(users)} for code, users in sorted(self._roles.items())]
+
+
+def default_approver_registry() -> ApproverRoleRegistry:
+    """Build default approver role registry with pre-assigned business users."""
+    return ApproverRoleRegistry(
+        {
+            "finance_lead": ["user_finance_zhang", "user_finance_wang"],
+            "dept_manager": ["user_dept_li"],
+            "general_manager": ["user_gm_chen"],
+        }
+    )
+
+
 def default_tool_registry() -> ToolRegistry:
     """Build the default whitelist tool registry (offline-friendly)."""
     return ToolRegistry(

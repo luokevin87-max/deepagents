@@ -1,3 +1,4 @@
+import { FlowNodeFormData } from '@flowgram.ai/free-layout-editor';
 import type {
   FreeLayoutProps,
   WorkflowLineEntity,
@@ -22,6 +23,14 @@ const ROUTE_NODE_TYPES = new Set(['condition', 'approval']);
 const PARALLEL_NODE_TYPES = new Set(['parallel_fork', 'parallel_join', 'parallel']);
 
 function nodeLabel(node: WorkflowNodeEntity): string {
+  try {
+    const values = node.getData(FlowNodeFormData).formModel.toJSON() as Record<string, unknown>;
+    if (typeof values.title === 'string' && values.title.trim()) {
+      return values.title;
+    }
+  } catch {
+    // fall back to registry meta title
+  }
   const title = node.getNodeMeta<Record<string, unknown>>().title;
   return typeof title === 'string' && title.length > 0 ? title : node.id;
 }
@@ -129,7 +138,14 @@ export function checkCanAddLine(
   if (isRouteNode(fromNode) && !hasNamedPort(fromPort)) {
     return `条件/审批路由节点「${nodeLabel(fromNode)}」必须从命名输出端口（分支端口）出线，不能绕过端口直接连线`;
   }
-  if (fromNode.flowNodeType === 'condition' && hasNamedPort(fromPort)) {
+  if (
+    fromNode.flowNodeType === 'approval' &&
+    String(fromPort.portID) !== 'approve' &&
+    String(fromPort.portID) !== 'reject'
+  ) {
+    return `审批节点「${nodeLabel(fromNode)}」只能从通过 (approve) 或驳回 (reject) 两个端口出线`;
+  }
+  if ((fromNode.flowNodeType === 'condition' || fromNode.flowNodeType === 'approval') && hasNamedPort(fromPort)) {
     const occupied = linesManager.getAllLines().some((line) => {
       const existingFrom = line.fromPort;
       if (existingFrom?.id === fromPort.id) {
@@ -141,12 +157,16 @@ export function checkCanAddLine(
       );
     });
     if (occupied) {
-      return `条件分支「${nodeLabel(fromNode)}」的端口「${String(fromPort.portID)}」已经连接了下游，每个分支端口只能连一条线，请换其他分支端口或先删除原连线`;
+      const kindLabel = fromNode.flowNodeType === 'approval' ? '审批节点' : '条件分支';
+      return `${kindLabel}「${nodeLabel(fromNode)}」的端口「${String(fromPort.portID)}」已经连接了下游，每个端口只能连一条线，请换其他端口或先删除原连线`;
     }
   }
   const lines = linesManager.getAllLines();
   const path = findNodePath(lines, toNode.id, fromNode.id);
   if (path) {
+    if (fromNode.flowNodeType === 'approval' && String(fromPort.portID) === 'reject') {
+      return `审批驳回线不能连回上游形成死循环（会形成环）: ${pathLabels({ getNodeById }, path)} 之后再连「${nodeLabel(fromNode)}」→「${nodeLabel(toNode)}」将成环，请把驳回连到结束/通知节点`;
+    }
     return `会形成环，已拒绝：${pathLabels({ getNodeById }, path)} 之后再连「${nodeLabel(fromNode)}」→「${nodeLabel(toNode)}」将成环`;
   }
   return undefined;
@@ -179,7 +199,10 @@ export function isErrorLineEntity(
   if (isRouteNode(fromNode) && !hasNamedPort(fromPort)) {
     return true;
   }
-  if (fromNode.flowNodeType === 'condition' && hasNamedPort(fromPort)) {
+  if (fromNode.flowNodeType === 'approval' && String(fromPort.portID) !== 'approve' && String(fromPort.portID) !== 'reject') {
+    return true;
+  }
+  if ((fromNode.flowNodeType === 'condition' || fromNode.flowNodeType === 'approval') && hasNamedPort(fromPort)) {
     const sameHandleCount = linesManager
       .getAllLines()
       .filter((other) => other.id !== line.id && other.fromPort?.id === fromPort.id).length;

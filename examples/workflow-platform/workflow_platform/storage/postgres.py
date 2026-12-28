@@ -10,6 +10,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from workflow_platform.storage.base import DraftConflictError
+from workflow_platform.storage.postgres_approvals import PostgresInterruptMixin
 
 POSTGRES_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS workflow_drafts (
@@ -29,8 +30,14 @@ CREATE TABLE IF NOT EXISTS runs (
     error TEXT,
     node_states JSONB NOT NULL,
     started_at TIMESTAMPTZ NOT NULL,
-    finished_at TIMESTAMPTZ
+    finished_at TIMESTAMPTZ,
+    ir_snapshot JSONB,
+    interrupt_id TEXT,
+    updated_at TIMESTAMPTZ
 );
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS ir_snapshot JSONB;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS interrupt_id TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ;
 CREATE TABLE IF NOT EXISTS run_events (
     run_id TEXT NOT NULL,
     seq BIGINT NOT NULL,
@@ -40,6 +47,23 @@ CREATE TABLE IF NOT EXISTS run_events (
     PRIMARY KEY (run_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_run_events_run_seq ON run_events (run_id, seq);
+CREATE TABLE IF NOT EXISTS interrupts (
+    interrupt_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    approver_role TEXT NOT NULL,
+    payload JSONB NOT NULL,
+    status TEXT NOT NULL,
+    decision TEXT,
+    comment TEXT,
+    request_id TEXT,
+    resume_started_at TIMESTAMPTZ,
+    resume_error TEXT,
+    created_at TIMESTAMPTZ NOT NULL,
+    resolved_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_interrupts_status_run ON interrupts (status, run_id);
 """
 
 _INSERT_DRAFT_SQL = (
@@ -53,11 +77,12 @@ _SELECT_DRAFT_ONE_SQL = "SELECT workflow_id, title, draft_ir, revision, updated_
 _SELECT_DRAFTS_ALL_SQL = "SELECT workflow_id, title, draft_ir, revision, updated_at FROM workflow_drafts ORDER BY workflow_id"
 _INSERT_RUN_SQL = (
     "INSERT INTO runs (run_id, thread_id, workflow_id, status, input_json, output_json, "
-    "error, node_states, started_at, finished_at) "
-    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+    "error, node_states, started_at, finished_at, ir_snapshot, interrupt_id, updated_at) "
+    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 _SELECT_RUN_SQL = (
-    "SELECT run_id, thread_id, workflow_id, status, input_json, output_json, error, node_states, started_at, finished_at FROM runs WHERE run_id=%s"
+    "SELECT run_id, thread_id, workflow_id, status, input_json, output_json, error, node_states, "
+    "started_at, finished_at, ir_snapshot, interrupt_id, updated_at FROM runs WHERE run_id=%s"
 )
 
 
@@ -89,10 +114,13 @@ def _run_row(row: tuple[Any, ...]) -> dict[str, Any]:
         "node_states": row[7],
         "started_at": _iso(row[8]),
         "finished_at": _iso(row[9]),
+        "ir_snapshot": row[10],
+        "interrupt_id": row[11],
+        "updated_at": _iso(row[12]),
     }
 
 
-class PostgresStorage:
+class PostgresStorage(PostgresInterruptMixin):
     """Short-lived sync-`psycopg` transactions wrapped via `asyncio.to_thread`.
 
     Row locks (`FOR UPDATE`) serialize draft revision checks and per-run `seq`
@@ -204,6 +232,9 @@ class PostgresStorage:
                     Jsonb(record["node_states"]),
                     record["started_at"],
                     record["finished_at"],
+                    Jsonb(record["ir_snapshot"]) if record.get("ir_snapshot") is not None else None,
+                    record.get("interrupt_id"),
+                    record.get("updated_at") or record["started_at"],
                 ),
             )
             conn.commit()
@@ -227,6 +258,7 @@ class PostgresStorage:
         error: str | None = None,
         node_states: dict[str, Any] | None = None,
         finished_at: str | None = None,
+        interrupt_id: str | None = None,
     ) -> None:
         """Update provided run columns using literal SQL updates."""
         await asyncio.to_thread(
@@ -237,6 +269,7 @@ class PostgresStorage:
             error,
             node_states,
             finished_at,
+            interrupt_id,
         )
 
     def _update_run_sync(
@@ -247,6 +280,7 @@ class PostgresStorage:
         error: str | None,
         node_states: dict[str, Any] | None,
         finished_at: str | None,
+        interrupt_id: str | None,
     ) -> None:
         with (
             psycopg.connect(self._dsn) as conn,
@@ -263,6 +297,8 @@ class PostgresStorage:
                 cur.execute("UPDATE runs SET node_states=%s WHERE run_id=%s", (Jsonb(node_states), run_id))
             if finished_at is not None:
                 cur.execute("UPDATE runs SET finished_at=%s WHERE run_id=%s", (finished_at, run_id))
+            if interrupt_id is not None:
+                cur.execute("UPDATE runs SET interrupt_id=%s WHERE run_id=%s", (interrupt_id, run_id))
 
     def _append_event_sync(self, run_id: str, event_type: str, ts: str, data: dict[str, Any]) -> dict[str, Any]:
         with (
