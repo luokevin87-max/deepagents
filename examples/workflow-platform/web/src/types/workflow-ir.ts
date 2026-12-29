@@ -81,6 +81,17 @@ export interface ApprovalInterrupt {
   decision?: string | null;
   comment?: string | null;
   request_id?: string | null;
+  kind?: string;
+  created_by?: string | null;
+  resolved_by?: string | null;
+  created_at?: string;
+  resolved_at?: string | null;
+}
+
+export interface MeInfo {
+  user_id: string;
+  roles: string[];
+  permissions: string[];
 }
 
 export interface DraftRecord {

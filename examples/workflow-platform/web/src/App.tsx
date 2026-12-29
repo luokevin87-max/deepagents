@@ -5,6 +5,7 @@ import {
   isFormModelV2,
 } from '@flowgram.ai/free-layout-editor';
 import type { FreeLayoutPluginContext, WorkflowContentChangeEvent, WorkflowJSON } from '@flowgram.ai/free-layout-editor';
+import { ApprovalCenter } from './approval-center';
 import { ApprovalEditor } from './approval-editor';
 import { ApprovalTodoPanel } from './approval-todo-panel';
 import { ConditionEditor } from './condition-editor';
@@ -31,6 +32,8 @@ import {
   nextNodeId,
   nextNodePosition,
 } from './node-library';
+import { IDENTITY_PRESETS, buildIdentitySelection, createAuthFetch } from './identity';
+import { ALL_PERMISSION_NAMES } from './identity';
 import { defaultRegistryCatalog, roleOptionsFromCatalog } from './registry-catalog';
 import type { JsonSchema, RegistryCatalog } from './registry-catalog';
 import { isEditableTarget, undoRedoShortcut } from './undo-redo';
@@ -39,6 +42,7 @@ import {
   DEFAULT_API_BASE,
   cancelWorkflowRun,
   consumeRunSseWithReconnect,
+  fetchMe,
   fetchRegistryCatalog,
   getWorkflowDraft,
   getWorkflowVersion,
@@ -171,7 +175,53 @@ export function App() {
   const redoStackRef = useRef<WorkflowIR[]>([]);
   const restoringRef = useRef<boolean>(true);
   const suppressCanvasSyncRef = useRef<boolean>(false);
-  const readonly = previewVersion !== null || isRunning;
+  const [activeView, setActiveView] = useState<'designer' | 'approval-center'>('designer');
+  const [presetId, setPresetId] = useState<string>('local');
+  const [customUserId, setCustomUserId] = useState<string>('');
+  const [customRolesText, setCustomRolesText] = useState<string>('');
+  const identity = useMemo(
+    () => buildIdentitySelection(presetId, customUserId, customRolesText),
+    [presetId, customUserId, customRolesText],
+  );
+  const identityHeadersRef = useRef<Record<string, string>>(identity.headers);
+  identityHeadersRef.current = identity.headers;
+  const authFetch = useMemo(() => createAuthFetch(() => identityHeadersRef.current), []);
+  const [meInfo, setMeInfo] = useState<{ user_id: string; roles: string[]; permissions: string[] } | null>(null);
+  const [permissions, setPermissions] = useState<string[]>(() => [...ALL_PERMISSION_NAMES]);
+  const canEdit = permissions.includes('edit');
+  const canPublish = permissions.includes('publish');
+  const canTrialRun = permissions.includes('run') || permissions.includes('edit');
+  const readonly = previewVersion !== null || isRunning || !canEdit;
+
+  useEffect(() => {
+    let cancelled = false;
+    // Optimistic local preset permissions; /me is authoritative once it responds.
+    setPermissions(identity.permissions);
+    setMeInfo(null);
+    fetchMe(DEFAULT_API_BASE, authFetch)
+      .then((me) => {
+        if (!cancelled && me && Array.isArray(me.permissions)) {
+          setMeInfo(me);
+          setPermissions(me.permissions);
+        }
+      })
+      .catch(() => {
+        // Backend unavailable or legacy mock without /me: keep derived preset permissions.
+      });
+    setTodos([]);
+    listInterruptTodos(DEFAULT_API_BASE, 'pending', authFetch)
+      .then((items) => {
+        if (!cancelled) {
+          setTodos(items);
+        }
+      })
+      .catch(() => {
+        // Ignore todo refresh failure when backend is not running or mocked.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [identity, authFetch]);
 
   useEffect(() => {
     return () => {
@@ -185,7 +235,7 @@ export function App() {
 
   useEffect(() => {
     let cancelled = false;
-    fetchRegistryCatalog(DEFAULT_API_BASE)
+    fetchRegistryCatalog(DEFAULT_API_BASE, authFetch)
       .then((next) => {
         if (!cancelled) {
           setCatalog(next);
@@ -197,32 +247,16 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    listInterruptTodos(DEFAULT_API_BASE, 'pending')
-      .then((items) => {
-        if (!cancelled && items.length > 0) {
-          setTodos((prev) => mergeInterruptTodos(prev, items));
-        }
-      })
-      .catch(() => {
-        // Ignore initial fetch failure when backend is not running or mocked.
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  }, [authFetch]);
 
   const refreshVersions = useCallback(async (workflowId: string) => {
     try {
-      const items = await listWorkflowVersions(DEFAULT_API_BASE, workflowId);
+      const items = await listWorkflowVersions(DEFAULT_API_BASE, workflowId, authFetch);
       setVersions(items);
     } catch {
       setVersions([]);
     }
-  }, []);
+  }, [authFetch]);
 
   useEffect(() => {
     void refreshVersions(ir.workflow_id);
@@ -291,22 +325,22 @@ export function App() {
   }, []);
 
   const performUndo = useCallback(() => {
-    if (undoStackRef.current.length === 0) {
+    if (readonly || undoStackRef.current.length === 0) {
       return;
     }
     const previous = undoStackRef.current.pop() as WorkflowIR;
     redoStackRef.current.push(lastSnapshotRef.current);
     restoreSnapshot(previous);
-  }, [restoreSnapshot]);
+  }, [readonly, restoreSnapshot]);
 
   const performRedo = useCallback(() => {
-    if (redoStackRef.current.length === 0) {
+    if (readonly || redoStackRef.current.length === 0) {
       return;
     }
     const next = redoStackRef.current.pop() as WorkflowIR;
     undoStackRef.current.push(lastSnapshotRef.current);
     restoreSnapshot(next);
-  }, [restoreSnapshot]);
+  }, [readonly, restoreSnapshot]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -471,6 +505,7 @@ export function App() {
       try {
         await consumeRunSseWithReconnect(DEFAULT_API_BASE, runId, handleEvent, {
           lastEventId,
+          fetchImpl: authFetch,
           signal: controller.signal,
           maxReconnectAttempts: 6,
           reconnectDelayMs: 400,
@@ -491,7 +526,7 @@ export function App() {
         }
       }
     },
-    [handleEvent],
+    [handleEvent, authFetch],
   );
 
   const handleCancelRun = async () => {
@@ -500,7 +535,7 @@ export function App() {
     }
     setCancelPending(true);
     try {
-      await cancelWorkflowRun(DEFAULT_API_BASE, activeRunId);
+      await cancelWorkflowRun(DEFAULT_API_BASE, activeRunId, authFetch);
       waitingApprovalRef.current = false;
       sseGenRef.current += 1;
       sseAbortRef.current?.abort();
@@ -528,6 +563,10 @@ export function App() {
   };
 
   const handleTrialRun = async () => {
+    if (!canTrialRun) {
+      setRunError('当前角色无试运行权限（需要 run 或 edit 权限）');
+      return;
+    }
     // Pin a deep snapshot at the click moment so later canvas edits never affect this run.
     const currentIr = pinTrialSnapshot(exportCurrentIr());
     setIr(currentIr);
@@ -557,7 +596,7 @@ export function App() {
     // 未走到的分支不进入 pending 高亮，仅标记实际产生 node.started 的节点。
     setNodeStates({});
     try {
-      const handle = await startDraftTrialRun(DEFAULT_API_BASE, currentIr, inputPayload);
+      const handle = await startDraftTrialRun(DEFAULT_API_BASE, currentIr, inputPayload, authFetch);
       setActiveRunId(handle.run_id);
       setRunStatusText('运行中');
       lastSeqRef.current = 0;
@@ -579,7 +618,7 @@ export function App() {
     setHighlightedIssueKey(null);
     setValidationSummary('校验中…');
     try {
-      const report = await validateWorkflowIr(DEFAULT_API_BASE, currentIr.workflow_id, currentIr);
+      const report = await validateWorkflowIr(DEFAULT_API_BASE, currentIr.workflow_id, currentIr, authFetch);
       setValidationIssues(report.issues);
       setServerCatalog(report.variable_catalog);
       setValidationValid(report.valid);
@@ -736,7 +775,7 @@ export function App() {
       if (draftRevision !== null) {
         options.expectedRevision = draftRevision;
       }
-      const saved = await saveWorkflowDraft(DEFAULT_API_BASE, currentIr.workflow_id, currentIr, options);
+      const saved = await saveWorkflowDraft(DEFAULT_API_BASE, currentIr.workflow_id, currentIr, options, authFetch);
       setDraftRevision(saved.revision);
       setDraftConflict(false);
       setDraftStatus(`草稿已保存 (revision ${saved.revision})`);
@@ -750,7 +789,7 @@ export function App() {
   const handleLoadDraft = async () => {
     setDraftStatus('草稿加载中…');
     try {
-      const record = await getWorkflowDraft(DEFAULT_API_BASE, ir.workflow_id);
+      const record = await getWorkflowDraft(DEFAULT_API_BASE, ir.workflow_id, authFetch);
       const loaded = cloneJson(record.draft_ir);
       applyTemplateToCanvas(loaded);
       setDraftRevision(record.revision);
@@ -787,7 +826,7 @@ export function App() {
         const detail =
           cached && cached.ir_snapshot
             ? cached
-            : await getWorkflowVersion(DEFAULT_API_BASE, ir.workflow_id, value);
+            : await getWorkflowVersion(DEFAULT_API_BASE, ir.workflow_id, value, authFetch);
         if (!previewVersion) {
           const ctx = ctxRef.current;
           const canvasDoc = ctx ? ctx.document.toJSON() : toCanvasJSON(ir);
@@ -815,7 +854,7 @@ export function App() {
   };
 
   const handleOpenPublish = () => {
-    if (readonly) {
+    if (readonly || !canPublish) {
       return;
     }
     const currentIr = exportCurrentIr();
@@ -843,7 +882,7 @@ export function App() {
       if (publishNote.trim()) {
         options.changeNote = publishNote.trim();
       }
-      const published = await publishWorkflow(DEFAULT_API_BASE, ir.workflow_id, options);
+      const published = await publishWorkflow(DEFAULT_API_BASE, ir.workflow_id, options, authFetch);
       setPublishModalOpen(false);
       setPublishResult(published);
       await refreshVersions(ir.workflow_id);
@@ -869,6 +908,7 @@ export function App() {
       decision,
       comment,
       requestId,
+      authFetch,
     );
     waitingApprovalRef.current = false;
     setTodos((prev) => prev.filter((t) => t.interrupt_id !== item.interrupt_id));
@@ -1123,6 +1163,79 @@ export function App() {
 
   return (
     <div className="wf-app">
+      <div className="wf-topbar">
+        <div className="wf-view-tabs" role="tablist" aria-label="工作台视图切换">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeView === 'designer'}
+            className={`wf-view-tab${activeView === 'designer' ? ' wf-view-tab-active' : ''}`}
+            data-testid="wf.view-tab.designer"
+            onClick={() => setActiveView('designer')}
+          >
+            流程编排
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeView === 'approval-center'}
+            className={`wf-view-tab${activeView === 'approval-center' ? ' wf-view-tab-active' : ''}`}
+            data-testid="wf.view-tab.approval-center"
+            onClick={() => setActiveView('approval-center')}
+          >
+            审批中心
+          </button>
+        </div>
+        <div className="wf-identity-bar">
+          <label className="wf-input-item">
+            当前身份
+            <select
+              aria-label="切换当前身份"
+              data-testid="wf.identity.preset"
+              value={presetId}
+              onChange={(event) => setPresetId(event.target.value)}
+            >
+              {IDENTITY_PRESETS.map((option) => (
+                <option key={option.id} value={option.id}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          {presetId === 'custom' ? (
+            <>
+              <input
+                className="wf-identity-input"
+                aria-label="自定义用户 ID"
+                placeholder="用户 ID（X-User-Id）"
+                data-testid="wf.identity.user-id"
+                value={customUserId}
+                onChange={(event) => setCustomUserId(event.target.value)}
+              />
+              <input
+                className="wf-identity-input"
+                aria-label="自定义角色列表"
+                placeholder="角色（逗号分隔，如 finance_lead）"
+                data-testid="wf.identity.roles"
+                value={customRolesText}
+                onChange={(event) => setCustomRolesText(event.target.value)}
+              />
+            </>
+          ) : null}
+          <span className="wf-identity-current" data-testid="wf.identity.current">
+            {meInfo?.user_id ?? identity.userId} · 角色:{' '}
+            {(meInfo?.roles ?? identity.roles).join(', ') || '本地默认'} · 权限: {permissions.join(', ') || '无'}
+          </span>
+        </div>
+      </div>
+      {activeView === 'approval-center' ? (
+        <ApprovalCenter
+          apiBase={DEFAULT_API_BASE}
+          fetchImpl={authFetch}
+          permissions={permissions}
+        />
+      ) : (
+      <div className="wf-designer-view" data-testid="wf.designer.view">
       <div className="wf-toolbar">
         <span className="wf-toolbar-title">工作流工作台 · {ir.title}</span>
         <label className="wf-input-item">
@@ -1276,7 +1389,8 @@ export function App() {
           type="button"
           className="wf-btn wf-btn-primary"
           data-testid="wf.run.button"
-          disabled={isRunning}
+          disabled={isRunning || !canTrialRun}
+          title={!canTrialRun ? '当前角色无 run 或 edit 权限，不可试运行' : undefined}
           onClick={() => void handleTrialRun()}
         >
           {isRunning ? '运行中…' : '试运行'}
@@ -1341,7 +1455,8 @@ export function App() {
             type="button"
             className="wf-btn wf-btn-publish"
             data-testid="wf.publish.button"
-            disabled={readonly}
+            disabled={readonly || !canPublish}
+            title={!canPublish ? '当前角色无 publish 权限，不可发布上线' : undefined}
             onClick={handleOpenPublish}
           >
             发布上线
@@ -1390,6 +1505,16 @@ export function App() {
       {isRunning ? (
         <div className="wf-readonly-banner" data-testid="wf.readonly.banner">
           试运行进行中：画布已切换为只读，运行结束后可继续编辑
+        </div>
+      ) : null}
+      {!canEdit ? (
+        <div className="wf-readonly-banner" data-testid="wf.rbac.readonly-banner">
+          当前角色无编辑权限，画布为只读模式
+        </div>
+      ) : null}
+      {canEdit && !canPublish ? (
+        <div className="wf-readonly-banner" data-testid="wf.rbac.no-publish-hint">
+          当前角色无发布权限（publish），发布按钮已禁用
         </div>
       ) : null}
 
@@ -1611,6 +1736,8 @@ export function App() {
           }}
         />
       ) : null}
+      </div>
+      )}
     </div>
   );
 }

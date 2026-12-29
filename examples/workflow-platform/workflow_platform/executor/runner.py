@@ -17,6 +17,7 @@ from workflow_platform.ir.canonical import compute_ir_sha256
 from workflow_platform.ir.schema import WorkflowIR, WorkflowIRValidationError
 from workflow_platform.ir.validate import validate_workflow
 from workflow_platform.limits import DEFAULT_LIMITS, NodeExecutionLimitExceededError
+from workflow_platform.redact import mask_sensitive, redact_event_data
 from workflow_platform.storage.base import InterruptConflictError, PlatformStorage, RunConflictError, utc_now_iso
 
 if TYPE_CHECKING:
@@ -58,13 +59,15 @@ class WorkflowRunManager:
         agent_registry: AgentRegistry,
         tool_registry: ToolRegistry,
         heartbeat_interval: float = _DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+        resume_lease_seconds: float = 60.0,
     ) -> None:
-        """Bind storage, shared checkpointer, registries, and SSE heartbeat interval."""
+        """Bind storage, shared checkpointer, registries, and SSE/resume settings."""
         self._storage = storage
         self._checkpointer = checkpointer
         self._agents = agent_registry
         self._tools = tool_registry
         self._heartbeat_interval = heartbeat_interval
+        self._resume_lease_seconds = resume_lease_seconds
         self._tasks: set[asyncio.Task[Any]] = set()
         self._run_tasks: dict[str, asyncio.Task[Any]] = {}
         self._cancelled_runs: set[str] = set()
@@ -95,6 +98,7 @@ class WorkflowRunManager:
         version: int | None = None,
         draft_revision: int | None = None,
         workflow_id: str | None = None,
+        created_by: str = "local-user",
     ) -> dict[str, Any]:
         """Validate IR and inputs, pin an immutable IR snapshot, and schedule execution.
 
@@ -145,13 +149,14 @@ class WorkflowRunManager:
             "node_states": node_states,
             "ir_snapshot": ir,
             "interrupt_id": None,
+            "created_by": created_by,
             "started_at": now,
             "updated_at": now,
             "finished_at": None,
         }
         await self._storage.create_run(record)
         task = asyncio.create_task(
-            self._execute(run_id, thread_id, ir, dict(input_data), node_states),
+            self._execute(run_id, thread_id, ir, dict(input_data), node_states, created_by=created_by),
             name=f"workflow-run:{run_id}",
         )
         self._run_tasks[run_id] = task
@@ -177,10 +182,23 @@ class WorkflowRunManager:
 
         task.add_done_callback(_cleanup)
 
-    async def _publish(self, run_id: str, event_type: str, data: dict[str, Any]) -> dict[str, Any]:
-        """Persist event and fan out under one lock so queue order matches `seq`."""
+    async def _publish(
+        self,
+        run_id: str,
+        event_type: str,
+        data: dict[str, Any],
+        *,
+        extra_fields: tuple[str, ...] = (),
+        field_schemas: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Persist redacted event and fan out under one lock so queue order matches `seq`.
+
+        Redaction returns a fresh structure without mutating `data`, keeping
+        `node_states` and run detail records intact.
+        """
+        safe_data = redact_event_data(data, extra_fields=extra_fields, field_schemas=field_schemas)
         async with self._pub_lock:
-            envelope = await self._storage.append_event(run_id, event_type=event_type, ts=utc_now_iso(), data=data)
+            envelope = await self._storage.append_event(run_id, event_type=event_type, ts=utc_now_iso(), data=safe_data)
             for queue in list(self._subscribers.get(run_id, ())):
                 queue.put_nowait(envelope)
             return envelope
@@ -256,6 +274,39 @@ class WorkflowRunManager:
             return [*batch, *tail], last_sent, True
         return batch, last_sent, False
 
+    def _node_redact_hints(
+        self,
+        ir: Mapping[str, Any] | None,
+        node_id: str,
+    ) -> tuple[tuple[str, ...], dict[str, Mapping[str, Any]]]:
+        """Collect `sensitive_fields` and output JSON schema for a node's events."""
+        if not ir:
+            return (), {}
+        node = next(
+            (n for n in ir.get("nodes") or [] if isinstance(n, Mapping) and str(n.get("id")) == node_id),
+            None,
+        )
+        if node is None:
+            return (), {}
+        config = node.get("config") if isinstance(node.get("config"), Mapping) else {}
+        extra = tuple(str(f) for f in config.get("sensitive_fields") or ())
+        raw_schema = node.get("output_schema")
+        schema = dict(raw_schema) if isinstance(raw_schema, Mapping) else None
+        node_type = node.get("type")
+        if node_type == "tool":
+            tool = self._tools.get(str(config.get("tool_id") or ""))
+            if tool is not None:
+                extra = (*extra, *(str(f) for f in tool.extra.get("sensitive_fields") or ()))
+                schema = schema or tool.output_schema
+        elif node_type == "agent":
+            tpl = self._agents.get(str(config.get("agent_ref") or ""))
+            if tpl is not None:
+                schema = schema or tpl.output_schema
+        elif node_type == "start" and schema is None:
+            raw_input_schema = ir.get("input_schema")
+            schema = dict(raw_input_schema) if isinstance(raw_input_schema, Mapping) else None
+        return extra, ({"output": schema} if schema else {})
+
     async def _handle_node_event(
         self,
         run_id: str,
@@ -264,6 +315,7 @@ class WorkflowRunManager:
         *,
         dedupe_start_node_id: str | None = None,
         max_exec: int | None = None,
+        ir: Mapping[str, Any] | None = None,
     ) -> None:
         node_id = str(event.get("node_id") or "")
         kind = str(event.get("kind") or "")
@@ -289,7 +341,8 @@ class WorkflowRunManager:
         if kind == "node.started" and node_id == dedupe_start_node_id and previous_status == "waiting":
             return
         data = {key: value for key, value in event.items() if key != "kind"}
-        await self._publish(run_id, kind, data)
+        extra_fields, field_schemas = self._node_redact_hints(ir, node_id)
+        await self._publish(run_id, kind, data, extra_fields=extra_fields, field_schemas=field_schemas)
 
     def _graph_config(self, ir: dict[str, Any], thread_id: str) -> RunnableConfig:
         max_exec = int((ir.get("limits") or {}).get("max_node_executions", DEFAULT_LIMITS["max_node_executions"]))
@@ -306,7 +359,14 @@ class WorkflowRunManager:
         max_exec = int((ir.get("limits") or {}).get("max_node_executions", DEFAULT_LIMITS["max_node_executions"]))
 
         async def on_node_event(event: dict[str, Any]) -> None:
-            await self._handle_node_event(run_id, node_states, event, dedupe_start_node_id=dedupe_node, max_exec=max_exec)
+            await self._handle_node_event(
+                run_id,
+                node_states,
+                event,
+                dedupe_start_node_id=dedupe_node,
+                max_exec=max_exec,
+                ir=ir,
+            )
 
         return compile_workflow(
             ir,
@@ -321,6 +381,9 @@ class WorkflowRunManager:
         run_id: str,
         state: Mapping[str, Any],
         node_states: dict[str, dict[str, Any]],
+        *,
+        ir: Mapping[str, Any] | None = None,
+        created_by: str | None = None,
     ) -> None:
         if run_id in self._cancelled_runs:
             return
@@ -329,7 +392,7 @@ class WorkflowRunManager:
             item.value for item in (interrupts or []) if isinstance(getattr(item, "value", None), Mapping) and item.value.get("kind") == "approval"
         ]
         if approval_items:
-            await self._persist_interrupts(run_id, approval_items, node_states)
+            await self._persist_interrupts(run_id, approval_items, node_states, ir=ir, created_by=created_by)
             return
 
         result = state.get("result") if isinstance(state, Mapping) else {}
@@ -342,13 +405,17 @@ class WorkflowRunManager:
             finished_at=utc_now_iso(),
         )
         if run_id not in self._cancelled_runs:
-            await self._publish(run_id, "run.completed", {"output": result_dict})
+            output_schema = ir.get("output_schema") if ir and isinstance(ir.get("output_schema"), Mapping) else None
+            await self._publish(run_id, "run.completed", {"output": result_dict}, field_schemas={"output": output_schema} if output_schema else None)
 
     async def _persist_interrupts(
         self,
         run_id: str,
         approval_items: list[Mapping[str, Any]],
         node_states: dict[str, dict[str, Any]],
+        *,
+        ir: Mapping[str, Any] | None = None,
+        created_by: str | None = None,
     ) -> None:
         first_interrupt_id = ""
         for item in approval_items:
@@ -358,7 +425,8 @@ class WorkflowRunManager:
             node_id = str(item.get("node_id") or "")
             title = str(item.get("title") or node_id)
             role = str(item.get("approver_role") or "")
-            payload = dict(item.get("payload") or {})
+            extra_fields, _ = self._node_redact_hints(ir, node_id)
+            payload = mask_sensitive(dict(item.get("payload") or {}), extra_fields=extra_fields)
             record = {
                 "interrupt_id": interrupt_id,
                 "run_id": run_id,
@@ -367,6 +435,8 @@ class WorkflowRunManager:
                 "approver_role": role,
                 "payload": payload,
                 "status": "pending",
+                "kind": str(item.get("kind") or "approval"),
+                "created_by": created_by,
                 "created_at": utc_now_iso(),
             }
             await self._storage.create_interrupt(record)
@@ -457,12 +527,21 @@ class WorkflowRunManager:
         ir: dict[str, Any],
         input_data: dict[str, Any],
         node_states: dict[str, dict[str, Any]],
+        *,
+        created_by: str = "local-user",
     ) -> None:
         if run_id in self._cancelled_runs:
             await self._mark_cancelled_once(run_id, node_states, "工作流运行被取消")
             return
         await self._storage.update_run(run_id, status="running")
-        await self._publish(run_id, "run.started", {"workflow_id": ir["workflow_id"], "title": ir.get("title", ""), "input": input_data})
+        raw_input_schema = ir.get("input_schema")
+        input_schema = dict(raw_input_schema) if isinstance(raw_input_schema, Mapping) else None
+        await self._publish(
+            run_id,
+            "run.started",
+            {"workflow_id": ir["workflow_id"], "title": ir.get("title", ""), "input": input_data},
+            field_schemas={"input": input_schema} if input_schema else None,
+        )
         graph = self._compile_for_run(run_id, ir, node_states, None)
         initial = {"inputs": input_data, "node_outputs": {}, "meta": {"run_id": run_id}, "result": {}}
         run_timeout = float((ir.get("limits") or {}).get("run_timeout_seconds", DEFAULT_LIMITS["run_timeout_seconds"]))
@@ -479,7 +558,7 @@ class WorkflowRunManager:
             await self._mark_failed(run_id, node_states, exc)
             return
         if run_id not in self._cancelled_runs:
-            await self._process_graph_result(run_id, state, node_states)
+            await self._process_graph_result(run_id, state, node_states, ir=ir, created_by=created_by)
 
     async def resume_run(
         self,
@@ -489,6 +568,7 @@ class WorkflowRunManager:
         decision: str,
         comment: str = "",
         request_id: str | None = None,
+        actor_id: str | None = None,
     ) -> dict[str, Any]:
         """Resume an interrupted run once from checkpoint with decision payload."""
         if decision not in ("approve", "reject"):
@@ -504,6 +584,7 @@ class WorkflowRunManager:
                 decision=decision,
                 comment=comment,
                 request_id=request_id,
+                lease_seconds=self._resume_lease_seconds,
             )
             if not should_invoke:
                 result = self.run_detail_payload(run)
@@ -515,7 +596,15 @@ class WorkflowRunManager:
                 msg = f"运行记录当前状态为 {run.get('status')}, 不能从审批恢复"
                 raise InterruptConflictError(msg)
             node_id = str(interrupt_record.get("node_id") or "")
-        return await self._invoke_resume(run_id, interrupt_id, run, node_id=node_id, decision=decision, comment=comment)
+        return await self._invoke_resume(
+            run_id,
+            interrupt_id,
+            run,
+            node_id=node_id,
+            decision=decision,
+            comment=comment,
+            actor_id=actor_id,
+        )
 
     async def _rollback_resume(
         self,
@@ -544,6 +633,7 @@ class WorkflowRunManager:
         node_id: str,
         decision: str,
         comment: str,
+        actor_id: str | None = None,
     ) -> dict[str, Any]:
         node_states = copy.deepcopy(run.get("node_states") or {})
         ir = run.get("ir_snapshot")
@@ -585,10 +675,24 @@ class WorkflowRunManager:
 
         if run_id in self._cancelled_runs:
             return self.run_detail_payload(await self._storage.get_run(run_id) or run)
-        await self._storage.complete_interrupt(interrupt_id, decision=decision, comment=comment)
-        await self._process_graph_result(run_id, state, node_states)
+        completed = await self._storage.complete_interrupt(
+            interrupt_id,
+            decision=decision,
+            comment=comment,
+            resolved_by=actor_id or "local-user",
+        )
+        raw_ir = run.get("ir_snapshot")
+        await self._process_graph_result(
+            run_id,
+            state,
+            node_states,
+            ir=raw_ir if isinstance(raw_ir, dict) else None,
+            created_by=run.get("created_by"),
+        )
         updated = await self._storage.get_run(run_id)
-        return self.run_detail_payload(updated or run)
+        result = self.run_detail_payload(updated or run)
+        result["interrupt"] = completed
+        return result
 
     @staticmethod
     def run_detail_payload(run: dict[str, Any]) -> dict[str, Any]:

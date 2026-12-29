@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import psycopg
 from psycopg.types.json import Jsonb
 
-from workflow_platform.storage.base import InterruptConflictError, utc_now_iso
+from workflow_platform.storage.base import assert_interrupt_claimable, utc_now_iso
 
 INTERRUPTS_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS interrupts (
@@ -26,36 +26,42 @@ CREATE TABLE IF NOT EXISTS interrupts (
     resume_started_at TIMESTAMPTZ,
     resume_error TEXT,
     created_at TIMESTAMPTZ NOT NULL,
-    resolved_at TIMESTAMPTZ
+    resolved_at TIMESTAMPTZ,
+    resolved_by TEXT,
+    kind TEXT NOT NULL DEFAULT 'approval',
+    created_by TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_interrupts_status_run ON interrupts (status, run_id);
+ALTER TABLE interrupts ADD COLUMN IF NOT EXISTS resolved_by TEXT;
+ALTER TABLE interrupts ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'approval';
+ALTER TABLE interrupts ADD COLUMN IF NOT EXISTS created_by TEXT;
 """
 
-_SELECT_ONE = (
-    "SELECT interrupt_id, run_id, node_id, title, approver_role, payload, status, decision, comment, "
-    "request_id, resume_started_at, resume_error, created_at, resolved_at FROM interrupts WHERE interrupt_id=%s"
+_INTERRUPT_COLS = (
+    "interrupt_id, run_id, node_id, title, approver_role, payload, status, decision, comment, "
+    "request_id, resume_started_at, resume_error, created_at, resolved_at, resolved_by, kind, created_by"
 )
+_SELECT_ONE = f"SELECT {_INTERRUPT_COLS} FROM interrupts WHERE interrupt_id=%s"  # noqa: S608 - static column list
 _SELECT_FILTERED = (
-    "SELECT interrupt_id, run_id, node_id, title, approver_role, payload, status, decision, comment, "
-    "request_id, resume_started_at, resume_error, created_at, resolved_at FROM interrupts "
+    f"SELECT {_INTERRUPT_COLS} FROM interrupts "  # noqa: S608 - static column list
     "WHERE (%s::text IS NULL OR status=%s) AND (%s::text IS NULL OR run_id=%s) "
     "AND (%s::text IS NULL OR approver_role=%s) ORDER BY created_at ASC, interrupt_id ASC"
 )
 _INSERT = (
-    "INSERT INTO interrupts (interrupt_id, run_id, node_id, title, approver_role, payload, status, decision, comment, "
-    "request_id, resume_started_at, resume_error, created_at, resolved_at) "
-    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+    f"INSERT INTO interrupts ({_INTERRUPT_COLS}) "  # noqa: S608 - static column list
+    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
-_LOCK_ONE = (
-    "SELECT interrupt_id, run_id, node_id, title, approver_role, payload, status, decision, comment, "
-    "request_id, resume_started_at, resume_error, created_at, resolved_at FROM interrupts WHERE interrupt_id=%s FOR UPDATE"
-)
+_LOCK_ONE = f"SELECT {_INTERRUPT_COLS} FROM interrupts WHERE interrupt_id=%s FOR UPDATE"  # noqa: S608 - static column list
 
 
 def _ts(value: object) -> str | None:
     if value is None:
         return None
     return value.isoformat() if isinstance(value, datetime) else str(value)
+
+
+def _at(row: tuple[Any, ...], idx: int) -> object:
+    return row[idx] if len(row) > idx else None
 
 
 def _row_to_dict(row: tuple[Any, ...] | None) -> dict[str, Any] | None:
@@ -76,6 +82,9 @@ def _row_to_dict(row: tuple[Any, ...] | None) -> dict[str, Any] | None:
         "resume_error": row[11],
         "created_at": _ts(row[12]),
         "resolved_at": _ts(row[13]),
+        "resolved_by": _at(row, 14),
+        "kind": _at(row, 15) or "approval",
+        "created_by": _at(row, 16),
     }
 
 
@@ -95,6 +104,9 @@ def _record_params(record: dict[str, Any]) -> tuple[object, ...]:
         record.get("resume_error"),
         record["created_at"],
         record.get("resolved_at"),
+        record.get("resolved_by"),
+        record.get("kind") or "approval",
+        record.get("created_by"),
     )
 
 
@@ -148,24 +160,33 @@ class PostgresInterruptMixin:
         decision: str,
         comment: str,
         request_id: str | None,
+        lease_seconds: float = 60.0,
     ) -> tuple[dict[str, Any] | None, bool]:
-        """Atomically claim `pending` interrupt; idempotent on matching `request_id`."""
-        return await asyncio.to_thread(self._claim_interrupt_sync, interrupt_id, decision, comment, request_id)
+        """Atomically claim `pending` or lease-expired `resuming` interrupt under row lock."""
+        return await asyncio.to_thread(
+            self._claim_interrupt_sync,
+            interrupt_id,
+            decision,
+            comment,
+            request_id,
+            lease_seconds,
+        )
 
-    def _claim_interrupt_sync(self, interrupt_id: str, decision: str, comment: str, request_id: str | None) -> tuple[dict[str, Any] | None, bool]:
+    def _claim_interrupt_sync(
+        self,
+        interrupt_id: str,
+        decision: str,
+        comment: str,
+        request_id: str | None,
+        lease_seconds: float,
+    ) -> tuple[dict[str, Any] | None, bool]:
         with psycopg.connect(self._dsn) as conn, conn.transaction(), conn.cursor() as cur:
             cur.execute(_LOCK_ONE, (interrupt_id,))
             current = _row_to_dict(cur.fetchone())
             if current is None:
                 return None, False
-            if current["status"] == "resolved":
-                if request_id is not None and current.get("request_id") == request_id:
-                    return current, False
-                msg = "该审批待办已处理, 不能重复提交不同请求"
-                raise InterruptConflictError(msg)
-            if current["status"] != "pending":
-                msg = f"该审批待办当前状态为 {current['status']}, 正在处理或已取消, 请稍后刷新"
-                raise InterruptConflictError(msg)
+            if assert_interrupt_claimable(current, request_id=request_id, lease_seconds=lease_seconds):
+                return current, False
             started = utc_now_iso()
             cur.execute(
                 "UPDATE interrupts SET status='resuming', decision=%s, comment=%s, request_id=%s, "
@@ -175,15 +196,29 @@ class PostgresInterruptMixin:
             cur.execute(_SELECT_ONE, (interrupt_id,))
             return _row_to_dict(cur.fetchone()), True
 
-    async def complete_interrupt(self, interrupt_id: str, *, decision: str, comment: str) -> dict[str, Any] | None:
-        """Mark interrupt resolved after graph advance succeeds."""
-        return await asyncio.to_thread(self._complete_interrupt_sync, interrupt_id, decision, comment)
+    async def complete_interrupt(
+        self,
+        interrupt_id: str,
+        *,
+        decision: str,
+        comment: str,
+        resolved_by: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Mark interrupt resolved after graph advance and store first `resolved_by`."""
+        return await asyncio.to_thread(self._complete_interrupt_sync, interrupt_id, decision, comment, resolved_by)
 
-    def _complete_interrupt_sync(self, interrupt_id: str, decision: str, comment: str) -> dict[str, Any] | None:
+    def _complete_interrupt_sync(
+        self,
+        interrupt_id: str,
+        decision: str,
+        comment: str,
+        resolved_by: str | None,
+    ) -> dict[str, Any] | None:
         with psycopg.connect(self._dsn) as conn, conn.cursor() as cur:
             cur.execute(
-                "UPDATE interrupts SET status='resolved', decision=%s, comment=%s, resolved_at=%s WHERE interrupt_id=%s",
-                (decision, comment, utc_now_iso(), interrupt_id),
+                "UPDATE interrupts SET status='resolved', decision=%s, comment=%s, resolved_at=%s, "
+                "resolved_by=COALESCE(resolved_by, %s) WHERE interrupt_id=%s",
+                (decision, comment, utc_now_iso(), resolved_by, interrupt_id),
             )
             conn.commit()
         return self._get_interrupt_sync(interrupt_id)
@@ -200,6 +235,23 @@ class PostgresInterruptMixin:
             )
             conn.commit()
 
+    async def reap_stale_interrupts(self, *, lease_seconds: float = 60.0) -> int:
+        """Reset lease-expired `resuming` rows back to `pending` and return affected count."""
+        return await asyncio.to_thread(self._reap_stale_interrupts_sync, lease_seconds)
+
+    def _reap_stale_interrupts_sync(self, lease_seconds: float) -> int:
+        cutoff = datetime.now(UTC) - timedelta(seconds=lease_seconds)
+        with psycopg.connect(self._dsn) as conn, conn.cursor() as cur:
+            cur.execute(
+                "UPDATE interrupts SET status='pending', resume_started_at=NULL, "
+                "resume_error=COALESCE(resume_error, %s) "
+                "WHERE status='resuming' AND (resume_started_at IS NULL OR resume_started_at <= %s)",
+                ("恢复租约超时, 已自动回收为待审批", cutoff),
+            )
+            count = cur.rowcount
+            conn.commit()
+        return int(count)
+
     async def cancel_pending_interrupts(self, run_id: str) -> list[dict[str, Any]]:
         """Mark a run's `pending`/`resuming` interrupts `cancelled` in one transaction."""
         return await asyncio.to_thread(self._cancel_pending_interrupts_sync, run_id)
@@ -207,10 +259,8 @@ class PostgresInterruptMixin:
     def _cancel_pending_interrupts_sync(self, run_id: str) -> list[dict[str, Any]]:
         with psycopg.connect(self._dsn) as conn, conn.transaction(), conn.cursor() as cur:
             cur.execute(
-                "UPDATE interrupts SET status='cancelled', resolved_at=%s "
-                "WHERE run_id=%s AND status IN ('pending', 'resuming') "
-                "RETURNING interrupt_id, run_id, node_id, title, approver_role, payload, status, decision, comment, "
-                "request_id, resume_started_at, resume_error, created_at, resolved_at",
+                f"UPDATE interrupts SET status='cancelled', resolved_at=%s "  # noqa: S608 - static columns
+                f"WHERE run_id=%s AND status IN ('pending', 'resuming') RETURNING {_INTERRUPT_COLS}",
                 (utc_now_iso(), run_id),
             )
             return [d for r in cur.fetchall() if (d := _row_to_dict(r)) is not None]

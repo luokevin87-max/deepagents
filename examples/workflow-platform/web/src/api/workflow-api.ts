@@ -4,6 +4,7 @@ import type {
   ApprovalDecision,
   ApprovalInterrupt,
   DraftRecord,
+  MeInfo,
   ModuleItem,
   RunEventEnvelope,
   ValidationReport,
@@ -513,7 +514,7 @@ export async function listInterruptTodos(
   );
   const payload = (await response.json().catch(() => ({}))) as unknown;
   if (!response.ok) {
-    throw new Error(detailMessage(payload, response.status));
+    throw new ApiRequestError(response.status, detailMessage(payload, response.status), payload);
   }
   return extractInterruptList(payload);
 }
@@ -536,7 +537,27 @@ export async function resumeApprovalInterrupt(
   });
   const payload = (await response.json().catch(() => ({}))) as unknown;
   if (!response.ok) {
-    throw new Error(detailMessage(payload, response.status));
+    throw new ApiRequestError(response.status, detailMessage(payload, response.status), payload);
   }
   return (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>;
+}
+
+/** Fetch current caller identity and granted permissions (`GET /api/v1/me`). */
+export async function fetchMe(
+  baseUrl: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<MeInfo> {
+  const response = await fetchImpl(`${rootUrl(baseUrl)}/api/v1/me`);
+  const payload = (await response.json().catch(() => ({}))) as unknown;
+  if (!response.ok) {
+    throw new ApiRequestError(response.status, detailMessage(payload, response.status), payload);
+  }
+  if (
+    !payload ||
+    typeof payload !== 'object' ||
+    !Array.isArray((payload as { permissions?: unknown }).permissions)
+  ) {
+    throw new ApiRequestError(response.status, '身份接口返回格式无效', payload);
+  }
+  return payload as MeInfo;
 }
