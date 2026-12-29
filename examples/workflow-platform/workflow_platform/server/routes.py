@@ -117,6 +117,17 @@ def _approver_registry(request: Request) -> ApproverRoleRegistry:
     return cast("ApproverRoleRegistry", request.app.state.approver_registry)
 
 
+async def _manager_for_run(request: Request, run_id: str) -> WorkflowRunManager:
+    """Route dynamic runs (`ir_snapshot.kind == 'dynamic'`) to `dynamic_runner`."""
+    run = await _storage(request).get_run(run_id)
+    ir_snapshot = (run.get("ir_snapshot") or {}) if run is not None else {}
+    if isinstance(ir_snapshot, dict) and ir_snapshot.get("kind") == "dynamic":
+        manager = getattr(request.app.state, "dynamic_runner", None)
+        if manager is not None:
+            return cast("WorkflowRunManager", manager)
+    return _runner(request)
+
+
 @router.get("/health")
 async def health() -> dict[str, str]:
     """Health probe endpoint."""
@@ -550,7 +561,9 @@ async def get_run(request: Request, run_id: str) -> dict[str, Any]:
     if run is None:
         msg = f"运行记录「{run_id}」不存在"
         raise HTTPException(status_code=404, detail=msg)
-    detail = _runner(request).run_detail_payload(run)
+    manager = await _manager_for_run(request, run_id)
+    build_detail = getattr(manager, "build_detail_payload", None)
+    detail = cast("dict[str, Any]", await build_detail(run)) if build_detail is not None else manager.run_detail_payload(run)
     ctx = resolve_request_context(request)
     if not (ctx.permissions & {"run", "edit", "approve"}):
         return _redact_run_detail(detail)
@@ -596,7 +609,8 @@ async def _execute_resume(
     actor_id: str,
 ) -> JSONResponse:
     try:
-        result = await _runner(request).resume_run(
+        manager = await _manager_for_run(request, run_id)
+        result = await manager.resume_run(
             run_id,
             interrupt_id,
             decision=body.decision,
@@ -647,7 +661,8 @@ async def cancel_run(request: Request, run_id: str) -> JSONResponse:
     if not (ctx.permissions & {"run", "edit"}):
         return JSONResponse(status_code=403, content={"detail": f"无取消运行权限 (需要 run 或 edit 权限, 当前用户: {ctx.user_id})"})
     try:
-        result = await _runner(request).cancel_run(run_id)
+        manager = await _manager_for_run(request, run_id)
+        result = await manager.cancel_run(run_id)
     except KeyError:
         return JSONResponse(status_code=404, content={"detail": f"运行记录「{run_id}」不存在"})
     except RunConflictError as exc:
@@ -667,8 +682,9 @@ async def stream_run(request: Request, run_id: str, last_event_id: str | None = 
         after_seq = max(0, int(raw_last_id))
     except ValueError:
         after_seq = 0
+    manager = await _manager_for_run(request, run_id)
     return StreamingResponse(
-        _sse_frames(_runner(request), run_id, after_seq),
+        _sse_frames(manager, run_id, after_seq),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
