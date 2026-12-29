@@ -12,7 +12,10 @@ import {
   useNodeRender,
 } from '@flowgram.ai/free-layout-editor';
 import { useNodeStatusContext } from './node-status-context';
+import { defaultRegistryCatalog } from './registry-catalog';
 import type { ConditionBranch, NodeRunStatus } from './types/workflow-ir';
+
+const DEFAULT_CATALOG = defaultRegistryCatalog();
 
 /** 审批节点表单值。 */
 export interface ApprovalFormValues {
@@ -122,6 +125,163 @@ export const taskFormMeta: FormMeta = {
   render: () => <div className="wf-task-form">任务节点</div>,
 };
 
+/** AI 助手节点中文表单：下拉选预注册模板 + 补充要求（数据与渲染分离，校验返回中文）。 */
+export const agentFormMeta: FormMeta = {
+  render: () => (
+    <div className="wf-agent-form">
+      <Field<string>
+        name="agent_ref"
+        render={({ field, fieldState }) => {
+          const firstError = Object.values(fieldState.errors ?? {}).flat()[0];
+          return (
+            <div className="wf-field">
+              <label htmlFor={`wf-agent-ref-${field.key}`}>AI 助手模板</label>
+              <select
+                id={`wf-agent-ref-${field.key}`}
+                value={field.value ?? ''}
+                onChange={(event) => field.onChange(event.target.value)}
+              >
+                <option value="">请选择预注册模板</option>
+                {DEFAULT_CATALOG.agents.map((item) => (
+                  <option key={item.agent_ref} value={item.agent_ref}>
+                    {item.title} ({item.agent_ref})
+                  </option>
+                ))}
+              </select>
+              {firstError ? (
+                <span role="alert" className="wf-field-error">
+                  {firstError.message}
+                </span>
+              ) : null}
+            </div>
+          );
+        }}
+      />
+      <Field<string>
+        name="instructions"
+        render={({ field }) => (
+          <div className="wf-field">
+            <label htmlFor={`wf-agent-instructions-${field.key}`}>补充要求</label>
+            <textarea
+              id={`wf-agent-instructions-${field.key}`}
+              rows={2}
+              value={field.value ?? ''}
+              onChange={(event) => field.onChange(event.target.value)}
+            />
+          </div>
+        )}
+      />
+    </div>
+  ),
+  validate: {
+    agent_ref: ({ value }) =>
+      typeof value === 'string' && value.trim().length > 0
+        ? undefined
+        : '请选择预注册的 AI 助手模板',
+    instructions: ({ value }) =>
+      value === undefined || typeof value === 'string'
+        ? undefined
+        : '补充要求必须是文本',
+  },
+};
+
+/** 业务工具节点中文表单：下拉选白名单注册工具。 */
+export const toolFormMeta: FormMeta = {
+  render: () => (
+    <div className="wf-tool-form">
+      <Field<string>
+        name="tool_id"
+        render={({ field, fieldState }) => {
+          const firstError = Object.values(fieldState.errors ?? {}).flat()[0];
+          return (
+            <div className="wf-field">
+              <label htmlFor={`wf-tool-id-${field.key}`}>业务工具</label>
+              <select
+                id={`wf-tool-id-${field.key}`}
+                value={field.value ?? ''}
+                onChange={(event) => field.onChange(event.target.value)}
+              >
+                <option value="">请选择已注册工具</option>
+                {DEFAULT_CATALOG.tools.map((item) => (
+                  <option key={item.tool_id} value={item.tool_id}>
+                    {item.title} ({item.tool_id})
+                  </option>
+                ))}
+              </select>
+              {firstError ? (
+                <span role="alert" className="wf-field-error">
+                  {firstError.message}
+                </span>
+              ) : null}
+            </div>
+          );
+        }}
+      />
+    </div>
+  ),
+  validate: {
+    tool_id: ({ value }) =>
+      typeof value === 'string' && value.trim().length > 0
+        ? undefined
+        : '请选择已注册的业务工具',
+  },
+};
+
+/** 条件分支节点中文表单（右侧编辑分支规则，表单校验保证至少一个分支与条件行）。 */
+export const conditionFormMeta: FormMeta = {
+  render: () => <div className="wf-ir-node-hint">条件路由（右侧编辑分支与阈值）</div>,
+  validate: {
+    branches: ({ value }) => {
+      if (!Array.isArray(value) || value.length === 0) {
+        return '至少配置一个条件分支';
+      }
+      for (const branch of value) {
+        const conditions = (branch as { conditions?: unknown } | null)?.conditions;
+        if (!Array.isArray(conditions) || conditions.length === 0) {
+          return '每个条件分支至少要配置一行比较条件';
+        }
+      }
+      return undefined;
+    },
+  },
+};
+
+/** 结果汇总节点中文表单：校验至少一项赋值字段。 */
+export const assignFormMeta: FormMeta = {
+  render: () => <div className="wf-ir-node-hint">在右侧编辑赋值字段</div>,
+  validate: {
+    values: ({ value }) => {
+      if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length === 0) {
+        return '至少要配置一项赋值字段';
+      }
+      return undefined;
+    },
+  },
+};
+
+/** 结束节点中文表单：校验输出字段为对象。 */
+export const endFormMeta: FormMeta = {
+  render: () => <div className="wf-ir-node-hint">在右侧编辑最终输出字段</div>,
+  validate: {
+    outputs: ({ value }) =>
+      value === undefined || (typeof value === 'object' && !Array.isArray(value))
+        ? undefined
+        : '最终输出字段必须是对象',
+  },
+};
+
+const startFormMeta: FormMeta = {
+  render: () => <div className="wf-ir-node-hint">开始节点参数来自流程入口表单</div>,
+};
+
+const parallelForkFormMeta: FormMeta = {
+  render: () => <div className="wf-ir-node-hint">并行开始:从分支端口扇出至少两条并行分支 (右侧提示)</div>,
+};
+
+const parallelJoinFormMeta: FormMeta = {
+  render: () => <div className="wf-ir-node-hint">并行汇合:等齐同一并行开始的全部分支后执行一次</div>,
+};
+
 export const approvalNodeRegistry: WorkflowNodeRegistry = {
   type: 'approval',
   meta: {
@@ -151,25 +311,13 @@ const IR_TITLE_FALLBACK: Record<string, string> = {
   end: '结束',
 };
 
-const irNodeHintMeta: FormMeta = {
-  render: () => (
-    <div className="wf-ir-node-hint">在右侧编辑输入映射</div>
-  ),
-};
-
-const conditionHintFormMeta: FormMeta = {
-  render: () => (
-    <div className="wf-ir-node-hint">条件路由（右侧编辑分支与阈值）</div>
-  ),
-};
-
 export const conditionNodeRegistry: WorkflowNodeRegistry = {
   type: 'condition',
   meta: {
     title: IR_TITLE_FALLBACK.condition,
     defaultPorts: conditionPorts,
   },
-  formMeta: conditionHintFormMeta,
+  formMeta: conditionFormMeta,
 };
 
 export const startNodeRegistry: WorkflowNodeRegistry = {
@@ -179,25 +327,25 @@ export const startNodeRegistry: WorkflowNodeRegistry = {
     isStart: true,
     defaultPorts: [{ type: 'output' }] as WorkflowPort[],
   },
-  formMeta: irNodeHintMeta,
+  formMeta: startFormMeta,
 };
 
 export const agentNodeRegistry: WorkflowNodeRegistry = {
   type: 'agent',
   meta: { title: IR_TITLE_FALLBACK.agent },
-  formMeta: irNodeHintMeta,
+  formMeta: agentFormMeta,
 };
 
 export const toolNodeRegistry: WorkflowNodeRegistry = {
   type: 'tool',
   meta: { title: IR_TITLE_FALLBACK.tool },
-  formMeta: irNodeHintMeta,
+  formMeta: toolFormMeta,
 };
 
 export const assignNodeRegistry: WorkflowNodeRegistry = {
   type: 'assign',
   meta: { title: IR_TITLE_FALLBACK.assign },
-  formMeta: irNodeHintMeta,
+  formMeta: assignFormMeta,
 };
 
 export const endNodeRegistry: WorkflowNodeRegistry = {
@@ -207,7 +355,7 @@ export const endNodeRegistry: WorkflowNodeRegistry = {
     isNodeEnd: true,
     defaultPorts: [{ type: 'input' }] as WorkflowPort[],
   },
-  formMeta: irNodeHintMeta,
+  formMeta: endFormMeta,
 };
 
 const parallelForkPorts: WorkflowPort[] = [
@@ -224,13 +372,13 @@ const parallelJoinPorts: WorkflowPort[] = [
 export const parallelForkNodeRegistry: WorkflowNodeRegistry = {
   type: 'parallel_fork',
   meta: { title: IR_TITLE_FALLBACK.parallel_fork, defaultPorts: parallelForkPorts },
-  formMeta: { render: () => <div className="wf-ir-node-hint">并行开始:从分支端口扇出至少两条并行分支 (右侧提示)</div> },
+  formMeta: parallelForkFormMeta,
 };
 
 export const parallelJoinNodeRegistry: WorkflowNodeRegistry = {
   type: 'parallel_join',
   meta: { title: IR_TITLE_FALLBACK.parallel_join, defaultPorts: parallelJoinPorts },
-  formMeta: { render: () => <div className="wf-ir-node-hint">并行汇合:等齐同一并行开始的全部分支后执行一次</div> },
+  formMeta: parallelJoinFormMeta,
 };
 
 export const nodeRegistries: WorkflowNodeRegistry[] = [
@@ -246,15 +394,38 @@ export const nodeRegistries: WorkflowNodeRegistry[] = [
   parallelJoinNodeRegistry,
 ];
 
-/** 工作台画布使用的审批 registry：不在节点卡片里塞表单控件，由右侧审批编辑器配置。 */
-export const appNodeRegistries: WorkflowNodeRegistry[] = nodeRegistries.map((registry) =>
-  registry.type === 'approval'
-    ? {
-        ...registry,
-        formMeta: { render: () => <div className="wf-ir-node-hint">人工审批路由 (右侧配置)</div> },
-      }
-    : registry,
-);
+const APP_NODE_HINTS: Record<string, string> = {
+  start: '开始节点 (右侧查看入口参数)',
+  agent: 'AI 助手 (右侧选择模板与限额)',
+  tool: '业务工具 (右侧选择工具与入参)',
+  assign: '结果汇总 (右侧编辑赋值字段)',
+  condition: '条件路由 (右侧编辑分支与阈值)',
+  approval: '人工审批路由 (右侧配置)',
+  parallel_fork: '并行开始 (右侧查看提示)',
+  parallel_join: '并行汇合 (右侧查看提示)',
+  end: '结束 (右侧编辑最终输出)',
+  task: '任务节点',
+};
+
+/** 工作台画布使用的 registry：节点卡片只显示中文提示，表单控件统一放在右侧面板；保留 formMeta.validate 规则。 */
+export const appNodeRegistries: WorkflowNodeRegistry[] = nodeRegistries.map((registry) => {
+  const hint = APP_NODE_HINTS[registry.type];
+  if (!hint) {
+    return registry;
+  }
+  const base = (registry.formMeta ?? {}) as FormMeta;
+  const nextFormMeta: FormMeta = {
+    ...base,
+    render: () => <div className="wf-ir-node-hint">{hint}</div>,
+  };
+  if (registry.type === 'approval') {
+    nextFormMeta.validate = {
+      approver_role: ({ value }) =>
+        typeof value === 'string' && value.trim().length > 0 ? undefined : '审批角色不能为空',
+    };
+  }
+  return { ...registry, formMeta: nextFormMeta };
+});
 
 function nodeTitle(node: WorkflowNodeEntity): string {
   if (String(node.flowNodeType) in IR_TITLE_FALLBACK) {

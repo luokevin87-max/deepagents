@@ -10,7 +10,7 @@ exit behavior, per the loop-guard plan (optimization note 05, P0).
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -27,6 +27,10 @@ DEFAULT_LIMITS: dict[str, Any] = {
 MAX_RUN_TIMEOUT_SECONDS = 86400.0
 MAX_NODE_EXECUTIONS_LIMIT = 10000
 MAX_NODE_TIMEOUT_SECONDS = 3600.0
+MAX_AGENT_MODEL_CALLS = 30
+MAX_AGENT_TOOL_CALLS = 50
+MAX_AGENT_INSTRUCTIONS_CHARS = 2000
+AGENT_LIMIT_KEYS = ("model_call_run_limit", "tool_call_run_limit")
 
 IssueAdder = Callable[..., None]
 
@@ -72,6 +76,68 @@ def validate_workflow_limits(ir: WorkflowIR, *, add_issue: IssueAdder) -> None:
     for node in ir.nodes:
         if node.config.get("timeout_seconds") is not None:
             validate_node_timeout(node.id, node.display_name(), node.config.get("timeout_seconds"), add_issue=add_issue)
+
+
+def validate_agent_node_config(node_id: str, title: str, config: Mapping[str, Any], *, add_issue: IssueAdder) -> None:
+    """Validate optional `instructions` and per-node `limits` on an `agent` node."""
+    instructions = config.get("instructions")
+    if instructions is not None:
+        if not isinstance(instructions, str):
+            add_issue(
+                "agent_instructions_invalid",
+                f"AI 助手节点「{title}」的补充要求必须是文本",
+                node_id=node_id,
+                field_path="config.instructions",
+            )
+        elif len(instructions) > MAX_AGENT_INSTRUCTIONS_CHARS:
+            add_issue(
+                "agent_instructions_too_long",
+                f"AI 助手节点「{title}」的补充要求最多 {MAX_AGENT_INSTRUCTIONS_CHARS} 个字符,当前 {len(instructions)} 个",
+                node_id=node_id,
+                field_path="config.instructions",
+            )
+    limits = config.get("limits")
+    if limits is None:
+        return
+    if not isinstance(limits, Mapping):
+        add_issue(
+            "agent_limits_invalid",
+            f"AI 助手节点「{title}」的 limits 必须是对象",
+            node_id=node_id,
+            field_path="config.limits",
+        )
+        return
+    for key in limits:
+        if key not in AGENT_LIMIT_KEYS:
+            add_issue(
+                "agent_limit_unknown",
+                f"AI 助手节点「{title}」的限额字段「{key}」不受支持,仅支持 model_call_run_limit 与 tool_call_run_limit",
+                node_id=node_id,
+                field_path=f"config.limits.{key}",
+            )
+    _validate_agent_limit(node_id, title, limits, "model_call_run_limit", MAX_AGENT_MODEL_CALLS, add_issue=add_issue)
+    _validate_agent_limit(node_id, title, limits, "tool_call_run_limit", MAX_AGENT_TOOL_CALLS, add_issue=add_issue)
+
+
+def _validate_agent_limit(
+    node_id: str,
+    title: str,
+    limits: Mapping[str, Any],
+    key: str,
+    upper: int,
+    *,
+    add_issue: IssueAdder,
+) -> None:
+    value = limits.get(key)
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= upper:
+        add_issue(
+            "agent_limit_invalid",
+            f"AI 助手节点「{title}」的 {key} 必须是 1 到 {upper} 之间的整数",
+            node_id=node_id,
+            field_path=f"config.limits.{key}",
+        )
 
 
 ExitBehavior = Literal["end", "error"]

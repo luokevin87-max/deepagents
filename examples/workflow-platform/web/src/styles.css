@@ -620,3 +620,118 @@ body {
   font-size: 12px;
   color: #a8071a;
 }
+
+/* Ticket 17: Chinese node forms, inline field errors, undo/redo and readonly run state */
+.wf-field-invalid {
+  border-color: #f53f3f !important;
+}
+
+.wf-mapping-row.wf-field-invalid,
+.wf-condition-row.wf-field-invalid,
+.wf-condition-branch.wf-field-invalid,
+.wf-approval-fields.wf-field-invalid,
+.wf-limit-grid.wf-field-invalid {
+  border: 1px solid #ffa39e;
+  background: #fff1f0;
+}
+
+.wf-inline-errors {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.wf-inline-error {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: 1px solid #ffa39e;
+  background: #fff1f0;
+  color: #cf1322;
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.wf-validation-item--active {
+  border-color: #f53f3f;
+  background: #fff1f0;
+  box-shadow: 0 0 0 2px rgba(245, 63, 63, 0.15);
+}
+
+.wf-readonly-banner {
+  background: #f0f5ff;
+  color: #1d39c4;
+  border-bottom: 1px solid #adc6ff;
+  padding: 6px 16px;
+  font-size: 13px;
+}
+
+.wf-node-actions {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.wf-required {
+  color: #f53f3f;
+  margin-left: 2px;
+}
+
+.wf-type-tag {
+  font-size: 11px;
+  color: #4e5969;
+  background: #f2f3f5;
+  border-radius: 4px;
+  padding: 0 6px;
+  margin-left: 6px;
+}
+
+.wf-type-hint,
+.wf-field-description {
+  font-size: 11px;
+  color: #86909c;
+}
+
+.wf-mapping-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.wf-limit-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.wf-add-field-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-top: 6px;
+}
+
+.wf-add-field-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.wf-start-field-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  padding: 6px 8px;
+  border: 1px solid #f0f0f0;
+  border-radius: 6px;
+  margin-bottom: 6px;
+}
+
+.wf-node-form textarea {
+  resize: vertical;
+  font-family: inherit;
+  font-size: 12px;
+}
