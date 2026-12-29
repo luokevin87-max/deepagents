@@ -13,6 +13,7 @@ from jsonschema import ValidationError as JsonSchemaError, validate as jsonschem
 from langgraph.types import Command
 
 from workflow_platform.compiler import compile_workflow
+from workflow_platform.ir.canonical import compute_ir_sha256
 from workflow_platform.ir.schema import WorkflowIR, WorkflowIRValidationError
 from workflow_platform.ir.validate import validate_workflow
 from workflow_platform.limits import DEFAULT_LIMITS, NodeExecutionLimitExceededError
@@ -89,8 +90,20 @@ class WorkflowRunManager:
         self,
         ir_input: Mapping[str, Any] | WorkflowIR,
         input_data: Mapping[str, Any],
+        *,
+        mode: str = "draft",
+        version: int | None = None,
+        draft_revision: int | None = None,
+        workflow_id: str | None = None,
     ) -> dict[str, Any]:
-        """Validate IR and inputs, snapshot IR, and schedule background execution."""
+        """Validate IR and inputs, pin an immutable IR snapshot, and schedule execution.
+
+        The snapshot is stored on the run record and reused on resume (`resume_run`)
+        so later draft edits or version publishes never alter an in-flight run.
+        """
+        if mode not in ("draft", "published"):
+            msg = f"运行 mode 必须是 draft 或 published, 收到 {mode!r}"
+            raise ValueError(msg)
         report = validate_workflow(ir_input, agent_registry=self._agents, tool_registry=self._tools)
         if not report.valid:
             raise WorkflowIRValidationError(report)
@@ -102,12 +115,13 @@ class WorkflowRunManager:
         try:
             jsonschema_validate(instance=dict(input_data), schema=ir["input_schema"])
         except JsonSchemaError as exc:
-            msg = f"试运行输入参数不符合 input_schema 要求: {exc.message}"
+            msg = f"运行输入参数不符合 input_schema 要求: {exc.message}"
             raise RunInputValidationError(msg) from exc
 
         run_id = uuid.uuid4().hex
         thread_id = str(uuid.uuid4())
         now = utc_now_iso()
+        ir_sha256 = compute_ir_sha256(ir)
         node_states = {
             node["id"]: {
                 "status": "pending",
@@ -118,7 +132,12 @@ class WorkflowRunManager:
         record = {
             "run_id": run_id,
             "thread_id": thread_id,
-            "workflow_id": ir["workflow_id"],
+            "workflow_id": workflow_id or ir["workflow_id"],
+            "mode": mode,
+            "version": version,
+            "version_label": f"v{version}" if version is not None else None,
+            "draft_revision": draft_revision,
+            "ir_sha256": ir_sha256,
             "status": "pending",
             "input_json": dict(input_data),
             "output_json": None,
@@ -141,7 +160,11 @@ class WorkflowRunManager:
             "run_id": run_id,
             "thread_id": thread_id,
             "status": "pending",
-            "workflow_id": ir["workflow_id"],
+            "workflow_id": record["workflow_id"],
+            "mode": mode,
+            "version": version,
+            "version_label": record["version_label"],
+            "ir_sha256": ir_sha256,
         }
 
     def _track_task(self, task: asyncio.Task[Any], run_id: str | None = None) -> None:
@@ -572,6 +595,9 @@ class WorkflowRunManager:
         """Build API run detail dict with `output` and aggregated `node_outputs`."""
         payload = dict(run)
         payload["output"] = payload.get("output_json")
+        payload.setdefault("mode", "draft")
+        version = payload.get("version")
+        payload.setdefault("version_label", f"v{version}" if version is not None else None)
         payload["node_outputs"] = {
             nid: st["output"] for nid, st in (payload.get("node_states") or {}).items() if isinstance(st, dict) and "output" in st
         }

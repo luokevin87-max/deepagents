@@ -2,9 +2,11 @@ import type {
   ApprovalDecision,
   ApprovalInterrupt,
   DraftRecord,
+  ModuleItem,
   RunEventEnvelope,
   ValidationReport,
   WorkflowIR,
+  WorkflowVersion,
 } from '../types/workflow-ir';
 
 export const DEFAULT_API_BASE =
@@ -15,6 +17,26 @@ export interface RunHandle {
   thread_id: string;
   status: string;
   workflow_id?: string;
+  mode?: 'draft' | 'published';
+  version?: number | null;
+  version_label?: string | null;
+  ir_sha256?: string;
+}
+
+/** HTTP failure carrying `status` so callers can distinguish 409/403/422 handling. */
+export class ApiRequestError extends Error {
+  status: number;
+  detail: string;
+  payload: unknown;
+
+  constructor(status: number, detail: string, payload: unknown) {
+    super(detail);
+    this.name = 'ApiRequestError';
+    this.status = status;
+    this.detail = detail;
+    this.payload = payload;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
 }
 
 function detailMessage(body: unknown, status: number): string {
@@ -27,23 +49,38 @@ function detailMessage(body: unknown, status: number): string {
   return `后端请求失败 (HTTP ${status})`;
 }
 
+async function throwApiError(response: Response): Promise<never> {
+  const payload = (await response.json().catch(() => ({}))) as unknown;
+  throw new ApiRequestError(response.status, detailMessage(payload, response.status), payload);
+}
+
+export interface StartRunExtraOptions {
+  mode?: 'draft' | 'published';
+  version?: number | string;
+}
+
 export async function startWorkflowRun(
   baseUrl: string,
   workflowId: string,
   ir: WorkflowIR,
   input: Record<string, unknown>,
   fetchImpl: typeof fetch = fetch,
+  options: StartRunExtraOptions = {},
 ): Promise<RunHandle> {
+  const body: Record<string, unknown> = { ir, input, mode: options.mode ?? 'draft' };
+  if (options.version !== undefined) {
+    body.version = options.version;
+  }
   const response = await fetchImpl(
     `${baseUrl.replace(/\/$/, '')}/api/v1/workflows/${encodeURIComponent(workflowId)}/runs`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ir, input }),
+      body: JSON.stringify(body),
     },
   );
-  const payload = (await response.json().catch(() => ({}))) as unknown;
   if (!response.ok) {
+    const payload = (await response.json().catch(() => ({}))) as unknown;
     let message = detailMessage(payload, response.status);
     const report = (payload as Record<string, unknown>)?.validation_report as
       | ValidationReport
@@ -51,9 +88,19 @@ export async function startWorkflowRun(
     if (report?.issues?.length) {
       message = `${message}: ${report.issues[0].message_zh}`;
     }
-    throw new Error(message);
+    throw new ApiRequestError(response.status, message, payload);
   }
-  return payload as RunHandle;
+  return (await response.json()) as RunHandle;
+}
+
+/** Start a draft trial run pinned to the given IR snapshot (`mode: "draft"`). */
+export function startDraftTrialRun(
+  baseUrl: string,
+  ir: WorkflowIR,
+  input: Record<string, unknown>,
+  fetchImpl: typeof fetch = fetch,
+): Promise<RunHandle> {
+  return startWorkflowRun(baseUrl, ir.workflow_id, ir, input, fetchImpl, { mode: 'draft' });
 }
 
 export async function validateWorkflowIr(
@@ -299,11 +346,121 @@ export async function saveWorkflowDraft(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  const payload = (await response.json().catch(() => ({}))) as unknown;
   if (!response.ok) {
-    throw new Error(detailMessage(payload, response.status));
+    await throwApiError(response);
   }
-  return payload as DraftRecord;
+  return (await response.json()) as DraftRecord;
+}
+
+/** Publish an immutable workflow version (`POST /api/v1/workflows/{id}/publish`). */
+export async function publishWorkflow(
+  baseUrl: string,
+  workflowId: string,
+  options: { expectedRevision?: number; changeNote?: string } = {},
+  fetchImpl: typeof fetch = fetch,
+): Promise<WorkflowVersion> {
+  const body: Record<string, unknown> = {};
+  if (options.expectedRevision !== undefined) {
+    body.expected_revision = options.expectedRevision;
+  }
+  if (options.changeNote !== undefined && options.changeNote !== '') {
+    body.change_note = options.changeNote;
+  }
+  const response = await fetchImpl(
+    `${rootUrl(baseUrl)}/api/v1/workflows/${encodeURIComponent(workflowId)}/publish`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    },
+  );
+  if (!response.ok) {
+    await throwApiError(response);
+  }
+  return (await response.json()) as WorkflowVersion;
+}
+
+/** List published versions (`GET /api/v1/workflows/{id}/versions`), newest-first. */
+export async function listWorkflowVersions(
+  baseUrl: string,
+  workflowId: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<WorkflowVersion[]> {
+  const response = await fetchImpl(
+    `${rootUrl(baseUrl)}/api/v1/workflows/${encodeURIComponent(workflowId)}/versions`,
+  );
+  if (!response.ok) {
+    await throwApiError(response);
+  }
+  const payload = (await response.json()) as unknown;
+  if (Array.isArray(payload)) {
+    return payload as WorkflowVersion[];
+  }
+  if (payload && typeof payload === 'object' && Array.isArray((payload as { versions?: unknown }).versions)) {
+    return (payload as { versions: WorkflowVersion[] }).versions;
+  }
+  return [];
+}
+
+/** Read one immutable version snapshot (`GET /api/v1/workflows/{id}/versions/{version}`). */
+export async function getWorkflowVersion(
+  baseUrl: string,
+  workflowId: string,
+  version: number | string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<WorkflowVersion> {
+  const response = await fetchImpl(
+    `${rootUrl(baseUrl)}/api/v1/workflows/${encodeURIComponent(workflowId)}/versions/${encodeURIComponent(String(version))}`,
+  );
+  if (!response.ok) {
+    await throwApiError(response);
+  }
+  return (await response.json()) as WorkflowVersion;
+}
+
+/** List published business modules (`GET /api/v1/modules`). */
+export async function listPublishedModules(
+  baseUrl: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<ModuleItem[]> {
+  const response = await fetchImpl(`${rootUrl(baseUrl)}/api/v1/modules`);
+  if (!response.ok) {
+    await throwApiError(response);
+  }
+  const payload = (await response.json()) as unknown;
+  if (Array.isArray(payload)) {
+    return payload as ModuleItem[];
+  }
+  if (payload && typeof payload === 'object' && Array.isArray((payload as { modules?: unknown }).modules)) {
+    return (payload as { modules: ModuleItem[] }).modules;
+  }
+  return [];
+}
+
+/** Run a published module version (`POST /api/v1/modules/{module_id}/runs`). */
+export async function startModuleRun(
+  baseUrl: string,
+  moduleId: string,
+  input: Record<string, unknown>,
+  version?: number | string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<RunHandle> {
+  const body: Record<string, unknown> = { input };
+  if (version !== undefined) {
+    body.version = version;
+  }
+  const response = await fetchImpl(
+    `${rootUrl(baseUrl)}/api/v1/modules/${encodeURIComponent(moduleId)}/runs`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    },
+  );
+  if (!response.ok) {
+    await throwApiError(response);
+  }
+  return (await response.json()) as RunHandle;
 }
 
 /** Load workflow draft IR via `GET /api/v1/workflows/{id}/draft`. */

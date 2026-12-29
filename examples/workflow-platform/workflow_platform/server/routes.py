@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import copy
 import json
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from workflow_platform.executor.runner import RunInputValidationError, WorkflowRunManager
 from workflow_platform.ir.schema import WorkflowIRValidationError
@@ -23,6 +24,7 @@ from workflow_platform.ir.validate import (
     validate_workflow,
 )
 from workflow_platform.registry import default_approver_registry
+from workflow_platform.server.permissions import require_permission, resolve_request_context
 from workflow_platform.storage.base import DraftConflictError, InterruptConflictError, RunConflictError
 
 if TYPE_CHECKING:
@@ -56,10 +58,46 @@ class ValidateRequest(BaseModel):
 
 
 class RunStartRequest(BaseModel):
-    """Body for starting a draft run with pinned IR snapshot and inputs."""
+    """Body for starting a run pinned to a draft or published IR snapshot."""
 
     input: dict[str, Any] = Field(default_factory=dict)
     ir: dict[str, Any] | None = None
+    mode: Literal["draft", "published"] = "draft"
+    version: int | str | None = None
+
+
+class WorkflowCreateRequest(BaseModel):
+    """Body for creating a new workflow draft via `POST /workflows`."""
+
+    workflow_id: str | None = None
+    title: str | None = None
+    draft_ir: dict[str, Any]
+
+
+class PublishRequest(BaseModel):
+    """Body for publishing an immutable workflow version."""
+
+    expected_revision: int | None = None
+    change_note: str | None = None
+
+
+class DeprecateVersionRequest(BaseModel):
+    """Body for marking (or restoring) a published version as deprecated."""
+
+    deprecated: bool = True
+
+
+class ModuleRunRequest(BaseModel):
+    """Body for `POST /modules/{module_id}/runs`.
+
+    Primary contract is `{ "input": {...}, "version"?: ... }`; flat extra fields
+    are also merged into `input` for convenience (`input` keys take precedence).
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    input: dict[str, Any] | None = None
+    version: int | str | None = None
 
 
 def _storage(request: Request) -> PlatformStorage:
@@ -131,15 +169,37 @@ async def get_draft(request: Request, workflow_id: str) -> dict[str, Any]:
     return draft
 
 
+@router.post("/workflows")
+async def create_workflow(request: Request, body: WorkflowCreateRequest) -> JSONResponse:
+    """Create a new workflow draft (requires `edit` permission); 409 if id already exists."""
+    ctx = require_permission(request, "edit")
+    workflow_id = body.workflow_id or str(body.draft_ir.get("workflow_id") or "")
+    if not workflow_id:
+        return JSONResponse(status_code=400, content={"detail": "必须提供 workflow_id 或 draft_ir.workflow_id"})
+    storage = _storage(request)
+    if await storage.get_draft(workflow_id) is not None:
+        return JSONResponse(status_code=409, content={"detail": f"工作流草稿「{workflow_id}」已存在, 请使用 PUT 保存"})
+    record = await storage.save_draft(
+        workflow_id=workflow_id,
+        title=body.title,
+        draft_ir=body.draft_ir,
+        expected_revision=None,
+        updated_by=ctx.user_id,
+    )
+    return JSONResponse(status_code=200, content=record)
+
+
 @router.put("/workflows/{workflow_id}/draft")
 async def save_draft(request: Request, workflow_id: str, body: DraftSaveRequest) -> JSONResponse:
-    """Save draft IR with optional optimistic-lock `expected_revision`."""
+    """Save draft IR with optimistic-lock `expected_revision` (requires `edit` permission)."""
+    ctx = require_permission(request, "edit")
     try:
         draft = await _storage(request).save_draft(
             workflow_id=workflow_id,
             title=body.title,
             draft_ir=body.draft_ir,
             expected_revision=body.expected_revision,
+            updated_by=ctx.user_id,
         )
     except DraftConflictError as exc:
         return JSONResponse(status_code=409, content={"detail": str(exc)})
@@ -188,21 +248,261 @@ async def _ir_for_run(request: Request, workflow_id: str, body_ir: dict[str, Any
     raise HTTPException(status_code=404, detail=msg)
 
 
+def _parse_version_number(raw: int | str) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    text = str(raw).strip().lower()
+    text = text.removeprefix("v")
+    try:
+        num = int(text)
+    except ValueError:
+        return None
+    return num if num >= 1 else None
+
+
+async def _resolve_published_version(
+    storage: PlatformStorage,
+    workflow_id: str,
+    raw_version: int | str | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Resolve published snapshot: explicit `version` (incl. deprecated) or active latest."""
+    if raw_version is not None:
+        num = _parse_version_number(raw_version)
+        if num is None:
+            return None, f"无效的已发布版本号: {raw_version}"
+        item = await storage.get_version(workflow_id, num)
+        return item, (None if item is not None else f"工作流「{workflow_id}」的已发布版本 v{num} 不存在")
+    latest = await storage.get_latest_version(workflow_id)
+    return latest, (None if latest is not None else f"工作流「{workflow_id}」尚未发布任何有效已上线版本")
+
+
+def _run_error_response(exc: WorkflowIRValidationError | RunInputValidationError) -> JSONResponse:
+    if isinstance(exc, WorkflowIRValidationError):
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": "工作流定义校验未通过, 请根据 validation_report 修改画布或输入映射",
+                "validation_report": exc.report.model_dump(mode="json"),
+            },
+        )
+    return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+
 @router.post("/workflows/{workflow_id}/runs")
 async def start_run(request: Request, workflow_id: str, body: RunStartRequest) -> JSONResponse:
-    """Start a background run pinned to the submitted (or stored) IR snapshot."""
-    ir = await _ir_for_run(request, workflow_id, body.ir)
+    """Start a background run pinned to an immutable snapshot.
+
+    `mode="draft"` (default) pins the submitted `ir` or stored draft at request time;
+    `mode="published"` pins `version` (or the latest non-deprecated version when omitted)
+    and 404s if no such published version exists.
+    """
+    storage = _storage(request)
+    version_num: int | None = None
+    draft_revision: int | None = None
+    if body.mode == "published":
+        version_item, error = await _resolve_published_version(storage, workflow_id, body.version)
+        if version_item is None:
+            return JSONResponse(status_code=404, content={"detail": error or "已发布版本不存在"})
+        ir = version_item["ir_snapshot"]
+        version_num = int(version_item["version"])
+    else:
+        ir = await _ir_for_run(request, workflow_id, body.ir)
+        draft = await storage.get_draft(workflow_id)
+        draft_revision = int(draft["revision"]) if draft is not None else None
     try:
-        handle = await _runner(request).start_run(ir, body.input)
-    except WorkflowIRValidationError as exc:
-        content = {
-            "detail": "工作流定义校验未通过, 请根据 validation_report 修改画布或输入映射",
-            "validation_report": exc.report.model_dump(mode="json"),
-        }
-        return JSONResponse(status_code=422, content=content)
-    except RunInputValidationError as exc:
-        return JSONResponse(status_code=422, content={"detail": str(exc)})
+        handle = await _runner(request).start_run(
+            ir,
+            body.input,
+            mode=body.mode,
+            version=version_num,
+            draft_revision=draft_revision,
+            workflow_id=workflow_id,
+        )
+    except (WorkflowIRValidationError, RunInputValidationError) as exc:
+        return _run_error_response(exc)
     return JSONResponse(status_code=200, content=handle)
+
+
+@router.post("/workflows/{workflow_id}/publish")
+async def publish_workflow(request: Request, workflow_id: str, body: PublishRequest) -> JSONResponse:
+    """Publish a new immutable version of the stored draft (requires `publish` permission).
+
+    Idempotency policy: when the draft's canonical `ir_sha256` equals the latest active
+    published version's `ir_sha256`, returns that version with `idempotent: True`
+    without bumping the version number. Logic changes produce the next monotonic
+    integer `version` (`1`, `2`, ...) with display label `version_label` (`"v1"`, `"v2"`).
+    Existing version snapshots and hashes are never modified or deleted.
+
+    Returns 403 without `publish` permission, 404 if draft is missing, 409 on
+    `expected_revision` mismatch, and 422 with `validation_report` on invalid IR.
+    """
+    ctx = require_permission(request, "publish")
+    storage = _storage(request)
+    draft = await storage.get_draft(workflow_id)
+    if draft is None:
+        return JSONResponse(status_code=404, content={"detail": f"工作流草稿「{workflow_id}」不存在, 请先保存草稿再发布"})
+    if body.expected_revision is not None and draft["revision"] != body.expected_revision:
+        msg = f"草稿已被他人修改 (当前 revision={draft['revision']}, 期望 {body.expected_revision}), 请刷新合并后再发布"
+        return JSONResponse(status_code=409, content={"detail": msg})
+    ir = draft["draft_ir"]
+    report = validate_workflow(ir, agent_registry=request.app.state.agent_registry, tool_registry=request.app.state.tool_registry)
+    ir_sha256 = compute_ir_sha256(ir)
+    report_dict = report.model_dump(mode="json")
+    if not report.valid:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": "工作流定义校验未通过, 无法发布不可变版本",
+                "valid": False,
+                "ir_sha256": ir_sha256,
+                "issues": report_dict["issues"],
+                "validation_report": report_dict,
+            },
+        )
+    latest = await storage.get_latest_version(workflow_id)
+    if latest is not None and latest["ir_sha256"] == ir_sha256:
+        return JSONResponse(status_code=200, content={**latest, "idempotent": True})
+    try:
+        version = await storage.create_version(
+            workflow_id=workflow_id,
+            ir_snapshot=copy.deepcopy(ir),
+            ir_sha256=ir_sha256,
+            published_by=ctx.user_id,
+            change_note=body.change_note,
+            validation_report=report_dict,
+            title=draft.get("title") or ir.get("title") or workflow_id,
+            expected_revision=body.expected_revision,
+        )
+    except DraftConflictError as exc:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+    return JSONResponse(status_code=200, content={**version, "idempotent": False})
+
+
+@router.get("/workflows/{workflow_id}/versions")
+async def list_workflow_versions(
+    request: Request,
+    workflow_id: str,
+    *,
+    include_deprecated: bool = True,
+) -> dict[str, Any]:
+    """List published version snapshots newest-first (`latest_version` = active latest)."""
+    storage = _storage(request)
+    items = await storage.list_versions(workflow_id, include_deprecated=include_deprecated)
+    latest = await storage.get_latest_version(workflow_id)
+    return {
+        "workflow_id": workflow_id,
+        "versions": items,
+        "latest_version": int(latest["version"]) if latest is not None else None,
+        "latest_version_label": latest.get("version_label") if latest is not None else None,
+    }
+
+
+@router.get("/workflows/{workflow_id}/versions/{version}")
+async def get_workflow_version(request: Request, workflow_id: str, version: str) -> JSONResponse:
+    """Read one immutable published snapshot (`version` accepts `1` or `"v1"`)."""
+    num = _parse_version_number(version)
+    item = await _storage(request).get_version(workflow_id, num) if num is not None else None
+    if item is None:
+        return JSONResponse(status_code=404, content={"detail": f"工作流「{workflow_id}」的已发布版本「{version}」不存在"})
+    return JSONResponse(status_code=200, content=item)
+
+
+@router.post("/workflows/{workflow_id}/versions/{version}/deprecate")
+async def deprecate_workflow_version(
+    request: Request,
+    workflow_id: str,
+    version: str,
+    body: DeprecateVersionRequest,
+) -> JSONResponse:
+    """Mark/unmark a version `deprecated` (requires `publish`); snapshot stays immutable."""
+    require_permission(request, "publish")
+    num = _parse_version_number(version)
+    item = await _storage(request).deprecate_version(workflow_id, num, deprecated=body.deprecated) if num is not None else None
+    if item is None:
+        return JSONResponse(status_code=404, content={"detail": f"工作流「{workflow_id}」的已发布版本「{version}」不存在"})
+    return JSONResponse(status_code=200, content=item)
+
+
+@router.get("/modules")
+async def list_modules(request: Request) -> dict[str, Any]:
+    """List published business modules (`{"modules": [...]}` envelope).
+
+    Only workflows with at least one non-deprecated published version appear.
+    Mapping rule: `module_id == workflow_id`, so third parties can pass `module_id`
+    straight into `/modules/{module_id}/runs` and `/workflows/{workflow_id}/...`.
+    """
+    ctx = resolve_request_context(request)
+    storage = _storage(request)
+    modules: list[dict[str, Any]] = []
+    for draft in await storage.list_drafts():
+        wf_id = str(draft["workflow_id"])
+        latest = await storage.get_latest_version(wf_id)
+        if latest is None:
+            continue
+        ir_snapshot = latest["ir_snapshot"]
+        modules.append(
+            {
+                "module_id": wf_id,
+                "workflow_id": wf_id,
+                "title": latest.get("title") or draft.get("title") or ir_snapshot.get("title") or wf_id,
+                "version": int(latest["version"]),
+                "version_label": latest.get("version_label") or f"v{latest['version']}",
+                "mode": "workflow",
+                "input_schema": ir_snapshot.get("input_schema") or {},
+                "ui_schema": {},
+                "ir_sha256": latest["ir_sha256"],
+                "published_at": latest["published_at"],
+                "acl": {"permissions": sorted(ctx.permissions), "can_run": "run" in ctx.permissions},
+            },
+        )
+    modules.sort(key=lambda item: item["module_id"])
+    return {"modules": modules}
+
+
+def _module_input_payload(body: ModuleRunRequest) -> dict[str, Any]:
+    extra = {k: v for k, v in (body.model_extra or {}).items() if k not in ("input", "version")}
+    return {**extra, **(body.input or {})}
+
+
+@router.post("/modules/{module_id}/runs")
+async def start_module_run(request: Request, module_id: str, body: ModuleRunRequest) -> JSONResponse:
+    """Run a published module version (requires `run` permission).
+
+    Never executes unpublished drafts. Returns 404 when the module (or explicitly
+    requested version) has no published version; 403 without `run` permission; 422
+    when `input` fails the published `input_schema`. By default runs the latest
+    non-deprecated version; explicit `version` accepts an integer or `"v1"` label
+    (deprecated snapshots remain executable by explicit pin).
+    """
+    require_permission(request, "run")
+    storage = _storage(request)
+    version_item, error = await _resolve_published_version(storage, module_id, body.version)
+    if version_item is None:
+        return JSONResponse(status_code=404, content={"detail": error or f"模块「{module_id}」未发布"})
+    run_input = _module_input_payload(body)
+    try:
+        handle = await _runner(request).start_run(
+            version_item["ir_snapshot"],
+            run_input,
+            mode="published",
+            version=int(version_item["version"]),
+            workflow_id=module_id,
+        )
+    except (WorkflowIRValidationError, RunInputValidationError) as exc:
+        return _run_error_response(exc)
+    return JSONResponse(
+        status_code=200,
+        content={
+            "run_id": handle["run_id"],
+            "thread_id": handle["thread_id"],
+            "status": handle["status"],
+            "workflow_id": module_id,
+            "mode": "published",
+            "version": int(version_item["version"]),
+            "version_label": version_item.get("version_label") or f"v{version_item['version']}",
+            "ir_sha256": version_item["ir_sha256"],
+        },
+    )
 
 
 @router.get("/runs/{run_id}")

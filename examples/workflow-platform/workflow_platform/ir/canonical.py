@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from collections.abc import Mapping
 from typing import Any
+
+from pydantic import ValidationError
 
 from workflow_platform.ir.approval import APPROVAL_OUTPUT_SCHEMA
 from workflow_platform.ir.dominator import compute_dominators, dominator_upstream
@@ -56,31 +59,50 @@ def _field_type_text(schema: dict[str, Any] | None, field_name: str) -> str:
     return "any"
 
 
+def _canonical_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    normalized = copy.deepcopy(dict(payload))
+    for key in ("ui", "workflow_id", "version"):
+        normalized.pop(key, None)
+    nodes = [node for node in normalized.get("nodes", []) if isinstance(node, Mapping)]
+    clean_nodes: list[dict[str, Any]] = []
+    for node in nodes:
+        item = dict(node)
+        item.pop("ui", None)
+        clean_nodes.append(item)
+    normalized["nodes"] = sorted(clean_nodes, key=lambda item: str(item.get("id") or ""))
+    edges = [edge for edge in normalized.get("edges", []) if isinstance(edge, Mapping)]
+    normalized["edges"] = sorted(edges, key=_canonical_edge_key)
+    return normalized
+
+
+def _canonical_edge_key(item: Mapping[str, Any]) -> tuple[str, str, str, str]:
+    return (
+        str(item.get("source") or ""),
+        str(item.get("target") or ""),
+        str(item.get("source_handle") or ""),
+        str(item.get("target_handle") or ""),
+    )
+
+
 def compute_ir_sha256(ir_input: WorkflowIR | Mapping[str, Any]) -> str:
-    """Compute canonical logical SHA-256 ignoring UI coordinates and ordering.
+    """Compute canonical logical SHA-256 per plan section 4.2.
+
+    Normalization strips top-level `ui`, `workflow_id`, `version` and each node's
+    `ui`; sorts object keys, `nodes` by `id`, and `edges` by
+    `(source, target, source_handle)`. `condition.config.branches` list order and
+    business `title` are preserved so logic changes always change the digest.
 
     Returns:
         Hex SHA-256 digest of the normalized semantic IR.
     """
-    ir = ir_input if isinstance(ir_input, WorkflowIR) else WorkflowIR.model_validate(dict(ir_input))
-    payload = ir.model_dump(mode="json")
-    payload.pop("ui", None)
-    clean_nodes = []
-    for node in payload.get("nodes", []):
-        item = dict(node)
-        item.pop("ui", None)
-        clean_nodes.append(item)
-    payload["nodes"] = sorted(clean_nodes, key=lambda item: item.get("id", ""))
-    payload["edges"] = sorted(
-        payload.get("edges", []),
-        key=lambda item: (
-            item.get("source", ""),
-            item.get("target", ""),
-            item.get("source_handle") or "",
-            item.get("target_handle") or "",
-        ),
-    )
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    if isinstance(ir_input, WorkflowIR):
+        payload: Mapping[str, Any] = ir_input.model_dump(mode="json")
+    else:
+        try:
+            payload = WorkflowIR.model_validate(dict(ir_input)).model_dump(mode="json")
+        except ValidationError:
+            payload = ir_input
+    raw = json.dumps(_canonical_payload(payload), sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
