@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from copy import deepcopy
-from typing import TYPE_CHECKING, Literal, Required, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, NotRequired, Required, TypedDict, cast
 
 from langchain_core.messages import AIMessage, ToolMessage
 
@@ -105,7 +105,12 @@ class RevisionRecord(TypedDict):
 
 
 class SceneMemoryEntry(TypedDict):
-    """Scene memory entry persisted in `entries.json`."""
+    """Scene memory entry persisted in `entries.json`.
+
+    `last_modified_by` is optional on disk for backward compatibility with
+    ledgers written before provenance tracking; readers should fall back to a
+    deterministic default when it is absent.
+    """
 
     memory_id: str
     content: str
@@ -118,6 +123,7 @@ class SceneMemoryEntry(TypedDict):
     suspect_reason: str | None
     revision_history: list[RevisionRecord]
     receipt_offset: int
+    last_modified_by: NotRequired[str]
 
 
 class IndexFile(TypedDict):
@@ -191,6 +197,57 @@ class PlaybookMatch(TypedDict):
     path: str
     matched_tags: list[str]
     entry_ids: list[str]
+
+
+class MemoryEntryStats(TypedDict):
+    """Per-entry observability snapshot for scene memory and playbook bullets.
+
+    !!! warning "Experimental"
+
+        Scene memory observability contracts are experimental and may evolve.
+
+    `zero_hit` marks an entry that is currently included in the prompt injection
+    slice (`injected=True`) but has never been cited by any recorded run receipt
+    (`citation_count == 0`), so it pays prompt token cost without proven benefit.
+
+    Attributes:
+        memory_id: Stable entry identifier (`pb-` bullet, `nt-` note, or custom).
+        entry_id: Alias of `memory_id` for consumers keyed by entry ID.
+        scene_id: Owning scene identifier.
+        kind: Entry origin kind: `'playbook'`, `'note'`, or `'entry'`.
+        section: Playbook section key for `pb-` bullets, otherwise `None`.
+        content: Full entry content or summary text.
+        preview: Single-line truncated preview of `content`.
+        char_count: Character count of `content` (basis for token estimates).
+        status: Current ledger status (`'active'`, `'suspect'`, or `'stale'`).
+        suspect: Convenience flag equal to `status == 'suspect'`.
+        citation_count: Number of run receipts where the entry was cited.
+        run_count: Total number of run receipts recorded on the entry.
+        last_outcome: Outcome of the latest run receipt, or `None` if none.
+        last_cited_outcome: Outcome of the latest cited run receipt, or `None`.
+        last_modified_by: Last write-path provenance (for example `'upsert'`,
+            `'revise'`, `'correction'`, `'consolidate'`, or `'mark_suspect'`).
+        injected: Whether the entry is currently in the prompt injection slice.
+        zero_hit: True when `injected` is True and `citation_count` is `0`.
+    """
+
+    memory_id: str
+    entry_id: str
+    scene_id: str
+    kind: str
+    section: str | None
+    content: str
+    preview: str
+    char_count: int
+    status: EntryStatus
+    suspect: bool
+    citation_count: int
+    run_count: int
+    last_outcome: RunOutcome | None
+    last_cited_outcome: RunOutcome | None
+    last_modified_by: str
+    injected: bool
+    zero_hit: bool
 
 
 class NoteSpec(TypedDict, total=False):
@@ -371,6 +428,16 @@ def notes_state_file_path(root: str, scene_id: str) -> str:
     return f"{scene_dir(root, scene_id)}/notes.json"
 
 
+def redo_journal_file_path(root: str, scene_id: str) -> str:
+    """Return the virtual path for a scene's pending redo journal file."""
+    return f"{scene_dir(root, scene_id)}/redo.journal"
+
+
+def revision_file_path(root: str, scene_id: str) -> str:
+    """Return the virtual path for a scene's write-batch revision metadata."""
+    return f"{scene_dir(root, scene_id)}/revision.json"
+
+
 def archive_file_path(root: str, scene_id: str, run_id: str) -> str:
     """Return the virtual JSONL path for a run's raw transcript archive."""
     return f"{scene_dir(root, scene_id)}/archive/{validate_segment(run_id, 'run_id')}.jsonl"
@@ -486,8 +553,8 @@ def parse_case_markdown(text: str) -> RunCase:
     return cast("RunCase", payload)
 
 
-def new_entry(memory_id: str, content: str) -> SceneMemoryEntry:
-    """Build a fresh active scene memory entry."""
+def new_entry(memory_id: str, content: str, *, source: str = "upsert") -> SceneMemoryEntry:
+    """Build a fresh active scene memory entry with write provenance."""
     if not isinstance(content, str) or not content.strip():
         msg = "Memory entry content must be a non-empty string"
         raise ValueError(msg)
@@ -506,6 +573,7 @@ def new_entry(memory_id: str, content: str) -> SceneMemoryEntry:
         "suspect_reason": None,
         "revision_history": [],
         "receipt_offset": 0,
+        "last_modified_by": source,
     }
 
 

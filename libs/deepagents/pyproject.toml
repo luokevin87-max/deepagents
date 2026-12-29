@@ -158,6 +158,7 @@ filterwarnings = [
 ]
 markers = [
     "benchmark: wall-time benchmarks for construction performance",
+    "memory_benchmark: scene-memory benchmarks for `make bench-memory` (CodSpeed memory mode or plain pytest-benchmark)",
     "requires(*packages): integration test dependencies required to run a test",
     "video_extra: pin the read_file video gate on to snapshot the [video]-extra variant",
 ]

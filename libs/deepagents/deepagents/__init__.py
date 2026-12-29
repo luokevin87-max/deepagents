@@ -9,7 +9,7 @@ from deepagents.middleware.async_subagents import AsyncSubAgent, AsyncSubAgentMi
 from deepagents.middleware.filesystem import FilesystemMiddleware, FilesystemPermission, FsToolName
 from deepagents.middleware.memory import MemoryMiddleware
 from deepagents.middleware.rubric import RubricMiddleware
-from deepagents.middleware.scene_memory import SceneMemoryMiddleware, SceneMemoryStore
+from deepagents.middleware.scene_memory import MemoryEntryStats, SceneMemoryMiddleware, SceneMemoryStore
 from deepagents.middleware.subagents import (
     CompiledSubAgent,
     SubAgent,
@@ -37,6 +37,7 @@ __all__ = [
     "GeneralPurposeSubagentProfile",
     "HarnessProfile",
     "HarnessProfileConfig",
+    "MemoryEntryStats",
     "MemoryMiddleware",
     "ProviderProfile",
     "RubricMiddleware",
