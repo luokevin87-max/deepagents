@@ -9,7 +9,7 @@ from typing import Any
 import psycopg
 from psycopg.types.json import Jsonb
 
-from workflow_platform.storage.base import DraftConflictError
+from workflow_platform.storage.base import DraftConflictError, utc_now_iso
 from workflow_platform.storage.postgres_approvals import PostgresInterruptMixin
 
 POSTGRES_SCHEMA_SQL = """
@@ -18,8 +18,24 @@ CREATE TABLE IF NOT EXISTS workflow_drafts (
     title TEXT NOT NULL,
     draft_ir JSONB NOT NULL,
     revision INTEGER NOT NULL,
-    updated_at TIMESTAMPTZ NOT NULL
+    updated_at TIMESTAMPTZ NOT NULL,
+    updated_by TEXT
 );
+ALTER TABLE workflow_drafts ADD COLUMN IF NOT EXISTS updated_by TEXT;
+CREATE TABLE IF NOT EXISTS workflow_versions (
+    workflow_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    ir_snapshot JSONB NOT NULL,
+    ir_sha256 TEXT NOT NULL,
+    published_by TEXT NOT NULL,
+    published_at TIMESTAMPTZ NOT NULL,
+    change_note TEXT,
+    validation_report JSONB,
+    deprecated BOOLEAN NOT NULL DEFAULT FALSE,
+    PRIMARY KEY (workflow_id, version)
+);
+CREATE INDEX IF NOT EXISTS idx_workflow_versions_wf_version ON workflow_versions (workflow_id, version DESC);
 CREATE TABLE IF NOT EXISTS runs (
     run_id TEXT PRIMARY KEY,
     thread_id TEXT NOT NULL,
@@ -33,11 +49,19 @@ CREATE TABLE IF NOT EXISTS runs (
     finished_at TIMESTAMPTZ,
     ir_snapshot JSONB,
     interrupt_id TEXT,
-    updated_at TIMESTAMPTZ
+    updated_at TIMESTAMPTZ,
+    mode TEXT NOT NULL DEFAULT 'draft',
+    version INTEGER,
+    draft_revision INTEGER,
+    ir_sha256 TEXT
 );
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS ir_snapshot JSONB;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS interrupt_id TEXT;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'draft';
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS version INTEGER;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS draft_revision INTEGER;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS ir_sha256 TEXT;
 CREATE TABLE IF NOT EXISTS run_events (
     run_id TEXT NOT NULL,
     seq BIGINT NOT NULL,
@@ -67,22 +91,32 @@ CREATE INDEX IF NOT EXISTS idx_interrupts_status_run ON interrupts (status, run_
 """
 
 _INSERT_DRAFT_SQL = (
-    "INSERT INTO workflow_drafts (workflow_id, title, draft_ir, revision, updated_at) "
-    "VALUES (%s, %s, %s, %s, now()) "
+    "INSERT INTO workflow_drafts (workflow_id, title, draft_ir, revision, updated_at, updated_by) "
+    "VALUES (%s, %s, %s, %s, now(), %s) "
     "ON CONFLICT (workflow_id) DO UPDATE SET title=EXCLUDED.title, "
-    "draft_ir=EXCLUDED.draft_ir, revision=EXCLUDED.revision, updated_at=EXCLUDED.updated_at "
-    "RETURNING workflow_id, title, draft_ir, revision, updated_at"
+    "draft_ir=EXCLUDED.draft_ir, revision=EXCLUDED.revision, updated_at=EXCLUDED.updated_at, updated_by=EXCLUDED.updated_by "
+    "RETURNING workflow_id, title, draft_ir, revision, updated_at, updated_by"
 )
-_SELECT_DRAFT_ONE_SQL = "SELECT workflow_id, title, draft_ir, revision, updated_at FROM workflow_drafts WHERE workflow_id=%s"
-_SELECT_DRAFTS_ALL_SQL = "SELECT workflow_id, title, draft_ir, revision, updated_at FROM workflow_drafts ORDER BY workflow_id"
+_SELECT_DRAFT_ONE_SQL = "SELECT workflow_id, title, draft_ir, revision, updated_at, updated_by FROM workflow_drafts WHERE workflow_id=%s"
+_SELECT_DRAFTS_ALL_SQL = "SELECT workflow_id, title, draft_ir, revision, updated_at, updated_by FROM workflow_drafts ORDER BY workflow_id"
 _INSERT_RUN_SQL = (
     "INSERT INTO runs (run_id, thread_id, workflow_id, status, input_json, output_json, "
-    "error, node_states, started_at, finished_at, ir_snapshot, interrupt_id, updated_at) "
-    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+    "error, node_states, started_at, finished_at, ir_snapshot, interrupt_id, updated_at, "
+    "mode, version, draft_revision, ir_sha256) "
+    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 _SELECT_RUN_SQL = (
     "SELECT run_id, thread_id, workflow_id, status, input_json, output_json, error, node_states, "
-    "started_at, finished_at, ir_snapshot, interrupt_id, updated_at FROM runs WHERE run_id=%s"
+    "started_at, finished_at, ir_snapshot, interrupt_id, updated_at, mode, version, draft_revision, ir_sha256 "
+    "FROM runs WHERE run_id=%s"
+)
+_INSERT_VERSION_SQL = (
+    "INSERT INTO workflow_versions (workflow_id, version, title, ir_snapshot, ir_sha256, published_by, published_at, "
+    "change_note, validation_report, deprecated) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, FALSE) "
+    "RETURNING workflow_id, version, title, ir_snapshot, ir_sha256, published_by, published_at, change_note, validation_report, deprecated"
+)
+_VERSION_RETURNING_COLS = (
+    "workflow_id, version, title, ir_snapshot, ir_sha256, published_by, published_at, change_note, validation_report, deprecated"
 )
 
 
@@ -99,6 +133,23 @@ def _draft_row(row: tuple[Any, ...]) -> dict[str, Any]:
         "draft_ir": row[2],
         "revision": row[3],
         "updated_at": _iso(row[4]),
+        "updated_by": row[5],
+    }
+
+
+def _version_row(row: tuple[Any, ...]) -> dict[str, Any]:
+    return {
+        "workflow_id": row[0],
+        "version": int(row[1]),
+        "version_label": f"v{int(row[1])}",
+        "title": row[2],
+        "ir_snapshot": row[3],
+        "ir_sha256": row[4],
+        "published_by": row[5],
+        "published_at": _iso(row[6]),
+        "change_note": row[7],
+        "validation_report": row[8],
+        "deprecated": bool(row[9]),
     }
 
 
@@ -117,6 +168,10 @@ def _run_row(row: tuple[Any, ...]) -> dict[str, Any]:
         "ir_snapshot": row[10],
         "interrupt_id": row[11],
         "updated_at": _iso(row[12]),
+        "mode": row[13],
+        "version": row[14],
+        "draft_revision": row[15],
+        "ir_sha256": row[16],
     }
 
 
@@ -149,6 +204,7 @@ class PostgresStorage(PostgresInterruptMixin):
         title: str | None,
         draft_ir: dict[str, Any],
         expected_revision: int | None,
+        updated_by: str | None = None,
     ) -> dict[str, Any]:
         with (
             psycopg.connect(self._dsn) as conn,
@@ -171,7 +227,7 @@ class PostgresStorage(PostgresInterruptMixin):
                 final_title = title or str(existing[1])
             cur.execute(
                 _INSERT_DRAFT_SQL,
-                (workflow_id, final_title, Jsonb(draft_ir), rev),
+                (workflow_id, final_title, Jsonb(draft_ir), rev, updated_by or "local-user"),
             )
             row = cur.fetchone()
         if row is None:
@@ -209,9 +265,127 @@ class PostgresStorage(PostgresInterruptMixin):
         title: str | None,
         draft_ir: dict[str, Any],
         expected_revision: int | None,
+        updated_by: str | None = None,
     ) -> dict[str, Any]:
         """Upsert draft atomically with row-level optimistic locking."""
-        return await asyncio.to_thread(self._upsert_draft_sync, workflow_id, title, draft_ir, expected_revision)
+        return await asyncio.to_thread(self._upsert_draft_sync, workflow_id, title, draft_ir, expected_revision, updated_by)
+
+    async def create_version(
+        self,
+        *,
+        workflow_id: str,
+        ir_snapshot: dict[str, Any],
+        ir_sha256: str,
+        published_by: str,
+        change_note: str | None = None,
+        validation_report: dict[str, Any] | None = None,
+        title: str | None = None,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        """Insert immutable version atomically under a per-workflow advisory lock."""
+        args = (workflow_id, ir_snapshot, ir_sha256, published_by, change_note, validation_report, title, expected_revision)
+        return await asyncio.to_thread(self._create_version_sync, *args)
+
+    def _create_version_sync(
+        self,
+        workflow_id: str,
+        ir_snapshot: dict[str, Any],
+        ir_sha256: str,
+        published_by: str,
+        change_note: str | None,
+        validation_report: dict[str, Any] | None,
+        title: str | None,
+        expected_revision: int | None,
+    ) -> dict[str, Any]:
+        with (
+            psycopg.connect(self._dsn) as conn,
+            conn.transaction(),
+            conn.cursor() as cur,
+        ):
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (workflow_id,))
+            self._check_draft_revision_sync(cur, workflow_id, expected_revision)
+            cur.execute("SELECT COALESCE(MAX(version), 0) + 1 FROM workflow_versions WHERE workflow_id=%s", (workflow_id,))
+            num_row = cur.fetchone()
+            next_version = int(num_row[0]) if num_row else 1
+            cur.execute(
+                _INSERT_VERSION_SQL,
+                (
+                    workflow_id,
+                    next_version,
+                    title if title is not None else str(ir_snapshot.get("title") or workflow_id),
+                    Jsonb(ir_snapshot),
+                    ir_sha256,
+                    published_by,
+                    utc_now_iso(),
+                    change_note,
+                    Jsonb(validation_report) if validation_report is not None else None,
+                ),
+            )
+            row = cur.fetchone()
+        if row is None:
+            msg = "Postgres 版本写入未返回记录"
+            raise RuntimeError(msg)
+        return _version_row(row)
+
+    def _check_draft_revision_sync(self, cur: psycopg.Cursor[tuple[Any, ...]], workflow_id: str, expected_revision: int | None) -> None:
+        if expected_revision is None:
+            return
+        cur.execute("SELECT revision FROM workflow_drafts WHERE workflow_id=%s", (workflow_id,))
+        row = cur.fetchone()
+        current = int(row[0]) if row is not None else None
+        if current != expected_revision:
+            msg = f"草稿已被他人修改 (当前 revision={current}, 期望 {expected_revision}), 请刷新后合并修改"
+            raise DraftConflictError(msg)
+
+    async def get_version(self, workflow_id: str, version: int) -> dict[str, Any] | None:
+        """Fetch one immutable version row by composite primary key."""
+        return await asyncio.to_thread(self._get_version_sync, workflow_id, version)
+
+    def _get_version_sync(self, workflow_id: str, version: int) -> dict[str, Any] | None:
+        with psycopg.connect(self._dsn) as conn, conn.cursor() as cur:
+            cur.execute(
+                f"SELECT {_VERSION_RETURNING_COLS} FROM workflow_versions WHERE workflow_id=%s AND version=%s",  # noqa: S608 — static literal columns
+                (workflow_id, version),
+            )
+            row = cur.fetchone()
+        return _version_row(row) if row is not None else None
+
+    async def get_latest_version(self, workflow_id: str, *, include_deprecated: bool = False) -> dict[str, Any] | None:
+        """Fetch highest `version` (excluding deprecated unless `include_deprecated`)."""
+        return await asyncio.to_thread(self._get_latest_version_sync, workflow_id, include_deprecated=include_deprecated)
+
+    def _get_latest_version_sync(self, workflow_id: str, *, include_deprecated: bool) -> dict[str, Any] | None:
+        base_sql = f"SELECT {_VERSION_RETURNING_COLS} FROM workflow_versions WHERE workflow_id=%s"  # noqa: S608 — static literal columns
+        sql = f"{base_sql} ORDER BY version DESC LIMIT 1" if include_deprecated else f"{base_sql} AND deprecated=FALSE ORDER BY version DESC LIMIT 1"
+        with psycopg.connect(self._dsn) as conn, conn.cursor() as cur:
+            cur.execute(sql, (workflow_id,))
+            row = cur.fetchone()
+        return _version_row(row) if row is not None else None
+
+    async def list_versions(self, workflow_id: str, *, include_deprecated: bool = True) -> list[dict[str, Any]]:
+        """List versions newest-first (includes deprecated by default)."""
+        return await asyncio.to_thread(self._list_versions_sync, workflow_id, include_deprecated=include_deprecated)
+
+    def _list_versions_sync(self, workflow_id: str, *, include_deprecated: bool) -> list[dict[str, Any]]:
+        base_sql = f"SELECT {_VERSION_RETURNING_COLS} FROM workflow_versions WHERE workflow_id=%s"  # noqa: S608 — static literal columns
+        sql = f"{base_sql} ORDER BY version DESC" if include_deprecated else f"{base_sql} AND deprecated=FALSE ORDER BY version DESC"
+        with psycopg.connect(self._dsn) as conn, conn.cursor() as cur:
+            cur.execute(sql, (workflow_id,))
+            return [_version_row(r) for r in cur.fetchall()]
+
+    async def deprecate_version(self, workflow_id: str, version: int, *, deprecated: bool = True) -> dict[str, Any] | None:
+        """Update only the `deprecated` flag, leaving snapshot and hash untouched."""
+        return await asyncio.to_thread(self._deprecate_version_sync, workflow_id, version, deprecated=deprecated)
+
+    def _deprecate_version_sync(self, workflow_id: str, version: int, *, deprecated: bool) -> dict[str, Any] | None:
+        with psycopg.connect(self._dsn) as conn, conn.cursor() as cur:
+            cur.execute(
+                f"UPDATE workflow_versions SET deprecated=%s WHERE workflow_id=%s AND version=%s RETURNING {_VERSION_RETURNING_COLS}",  # noqa: S608 — static literal columns
+                (deprecated, workflow_id, version),
+            )
+            row = cur.fetchone()
+            conn.commit()
+        return _version_row(row) if row is not None else None
 
     async def create_run(self, record: dict[str, Any]) -> None:
         """Insert run row into Postgres."""
@@ -235,6 +409,10 @@ class PostgresStorage(PostgresInterruptMixin):
                     Jsonb(record["ir_snapshot"]) if record.get("ir_snapshot") is not None else None,
                     record.get("interrupt_id"),
                     record.get("updated_at") or record["started_at"],
+                    record.get("mode") or "draft",
+                    record.get("version"),
+                    record.get("draft_revision"),
+                    record.get("ir_sha256"),
                 ),
             )
             conn.commit()

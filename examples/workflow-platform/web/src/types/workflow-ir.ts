@@ -89,6 +89,35 @@ export interface DraftRecord {
   draft_ir: WorkflowIR;
   revision: number;
   updated_at?: string;
+  updated_by?: string;
+}
+
+export interface WorkflowVersion {
+  workflow_id: string;
+  version: number;
+  version_label?: string;
+  title?: string;
+  ir_snapshot: WorkflowIR;
+  ir_sha256: string;
+  published_by: string;
+  published_at: string;
+  change_note?: string | null;
+  validation_report?: ValidationReport | null;
+  deprecated: boolean;
+  idempotent?: boolean;
+}
+
+export interface ModuleItem {
+  module_id: string;
+  workflow_id: string;
+  title: string;
+  version: number;
+  version_label?: string;
+  mode: 'workflow';
+  input_schema: Record<string, unknown>;
+  ui_schema?: Record<string, unknown>;
+  ir_sha256?: string;
+  acl?: Record<string, unknown>;
 }
 
 export interface RunEventEnvelope {

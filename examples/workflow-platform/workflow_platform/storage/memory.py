@@ -15,6 +15,7 @@ class InMemoryStorage:
     def __init__(self) -> None:
         """Initialize empty tables and per-run sequence counters."""
         self._drafts: dict[str, dict[str, Any]] = {}
+        self._versions: dict[str, dict[int, dict[str, Any]]] = {}
         self._runs: dict[str, dict[str, Any]] = {}
         self._events: dict[str, list[dict[str, Any]]] = {}
         self._interrupts: dict[str, dict[str, Any]] = {}
@@ -33,6 +34,7 @@ class InMemoryStorage:
             "title": title,
             "draft_ir": copy.deepcopy(draft_ir),
             "revision": 1,
+            "updated_by": "local-user",
             "updated_at": utc_now_iso(),
         }
         async with self._lock:
@@ -58,6 +60,7 @@ class InMemoryStorage:
         title: str | None,
         draft_ir: dict[str, Any],
         expected_revision: int | None,
+        updated_by: str | None = None,
     ) -> dict[str, Any]:
         """Save draft with optional optimistic-lock revision check."""
         async with self._lock:
@@ -71,9 +74,83 @@ class InMemoryStorage:
                 "title": title if title is not None else (existing["title"] if existing else workflow_id),
                 "draft_ir": copy.deepcopy(draft_ir),
                 "revision": revision,
+                "updated_by": updated_by or "local-user",
                 "updated_at": utc_now_iso(),
             }
             self._drafts[workflow_id] = record
+            return copy.deepcopy(record)
+
+    async def create_version(
+        self,
+        *,
+        workflow_id: str,
+        ir_snapshot: dict[str, Any],
+        ir_sha256: str,
+        published_by: str,
+        change_note: str | None = None,
+        validation_report: dict[str, Any] | None = None,
+        title: str | None = None,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        """Insert a new immutable version with next integer version (1, 2, ...)."""
+        async with self._lock:
+            self._check_expected_revision_locked(workflow_id, expected_revision)
+            versions = self._versions.setdefault(workflow_id, {})
+            next_version = max(versions, default=0) + 1
+            record = {
+                "workflow_id": workflow_id,
+                "version": next_version,
+                "version_label": f"v{next_version}",
+                "title": title if title is not None else str(ir_snapshot.get("title") or workflow_id),
+                "ir_snapshot": copy.deepcopy(ir_snapshot),
+                "ir_sha256": ir_sha256,
+                "published_by": published_by,
+                "published_at": utc_now_iso(),
+                "change_note": change_note,
+                "validation_report": copy.deepcopy(validation_report),
+                "deprecated": False,
+            }
+            versions[next_version] = record
+            return copy.deepcopy(record)
+
+    def _check_expected_revision_locked(self, workflow_id: str, expected_revision: int | None) -> None:
+        if expected_revision is None:
+            return
+        draft = self._drafts.get(workflow_id)
+        current = draft["revision"] if draft is not None else None
+        if current != expected_revision:
+            msg = f"草稿已被他人修改 (当前 revision={current}, 期望 {expected_revision}), 请刷新后合并修改"
+            raise DraftConflictError(msg)
+
+    async def get_version(self, workflow_id: str, version: int) -> dict[str, Any] | None:
+        """Fetch immutable version snapshot by `(workflow_id, version)`."""
+        async with self._lock:
+            record = self._versions.get(workflow_id, {}).get(version)
+            return copy.deepcopy(record) if record is not None else None
+
+    async def get_latest_version(self, workflow_id: str, *, include_deprecated: bool = False) -> dict[str, Any] | None:
+        """Fetch latest published version (non-deprecated unless requested)."""
+        async with self._lock:
+            candidates = [v for v in self._versions.get(workflow_id, {}).values() if include_deprecated or not v["deprecated"]]
+            if not candidates:
+                return None
+            latest = max(candidates, key=lambda v: int(v["version"]))
+            return copy.deepcopy(latest)
+
+    async def list_versions(self, workflow_id: str, *, include_deprecated: bool = True) -> list[dict[str, Any]]:
+        """List versions newest-first, optionally excluding deprecated ones."""
+        async with self._lock:
+            rows = [v for v in self._versions.get(workflow_id, {}).values() if include_deprecated or not v["deprecated"]]
+            rows.sort(key=lambda v: int(v["version"]), reverse=True)
+            return copy.deepcopy(rows)
+
+    async def deprecate_version(self, workflow_id: str, version: int, *, deprecated: bool = True) -> dict[str, Any] | None:
+        """Toggle only `deprecated` without touching snapshot or hash."""
+        async with self._lock:
+            record = self._versions.get(workflow_id, {}).get(version)
+            if record is None:
+                return None
+            record["deprecated"] = deprecated
             return copy.deepcopy(record)
 
     async def create_run(self, record: dict[str, Any]) -> None:

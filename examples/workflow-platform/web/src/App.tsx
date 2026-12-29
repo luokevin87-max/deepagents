@@ -21,12 +21,26 @@ import {
   cancelWorkflowRun,
   consumeRunSseWithReconnect,
   getWorkflowDraft,
+  getWorkflowVersion,
   listInterruptTodos,
+  listWorkflowVersions,
+  publishWorkflow,
   resumeApprovalInterrupt,
   saveWorkflowDraft,
-  startWorkflowRun,
+  startDraftTrialRun,
   validateWorkflowIr,
 } from './api/workflow-api';
+import {
+  classifyDraftSaveFailure,
+  classifyPublishFailure,
+  computeLogicalSha256,
+  mapVersionOptions,
+  pinTrialSnapshot,
+  shortSha256,
+  trialRunModeLabel,
+  versionLabelOf,
+} from './versioning';
+import { PublishConfirmModal, ValidationReportModal } from './workflow-modals';
 import {
   CONDITION_INVOICE_IR,
   DEFAULT_RUN_INPUT_TEXT,
@@ -58,6 +72,7 @@ import type {
   ValidationIssue,
   VariableOption,
   WorkflowIR,
+  WorkflowVersion,
 } from './types/workflow-ir';
 import './styles.css';
 
@@ -114,6 +129,23 @@ export function App() {
   const [canvasKey, setCanvasKey] = useState<number>(0);
   const [todos, setTodos] = useState<ApprovalInterrupt[]>([]);
   const [draftStatus, setDraftStatus] = useState<string>('');
+  const [draftRevision, setDraftRevision] = useState<number | null>(null);
+  const [draftConflict, setDraftConflict] = useState<boolean>(false);
+  const [versions, setVersions] = useState<WorkflowVersion[]>([]);
+  const [selectedVersion, setSelectedVersion] = useState<string>('');
+  const [previewVersion, setPreviewVersion] = useState<WorkflowVersion | null>(null);
+  const [versionStatus, setVersionStatus] = useState<string>('');
+  const [publishModalOpen, setPublishModalOpen] = useState<boolean>(false);
+  const [publishNote, setPublishNote] = useState<string>('');
+  const [publishSha, setPublishSha] = useState<string>('');
+  const [publishError, setPublishError] = useState<string | null>(null);
+  const [publishConflict, setPublishConflict] = useState<boolean>(false);
+  const [publishBusy, setPublishBusy] = useState<boolean>(false);
+  const [publishResult, setPublishResult] = useState<WorkflowVersion | null>(null);
+  const [validationModalOpen, setValidationModalOpen] = useState<boolean>(false);
+  const [validationValid, setValidationValid] = useState<boolean>(false);
+  const [runModeText, setRunModeText] = useState<string>('');
+  const previewReturnRef = useRef<{ ir: WorkflowIR; canvas: WorkflowJSON; selectedNodeId: string } | null>(null);
   const lastSeqRef = useRef<number>(0);
   const sseGenRef = useRef<number>(0);
   const sseOpenRef = useRef<boolean>(false);
@@ -141,6 +173,19 @@ export function App() {
       cancelled = true;
     };
   }, []);
+
+  const refreshVersions = useCallback(async (workflowId: string) => {
+    try {
+      const items = await listWorkflowVersions(DEFAULT_API_BASE, workflowId);
+      setVersions(items);
+    } catch {
+      setVersions([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshVersions(ir.workflow_id);
+  }, [ir.workflow_id, refreshVersions]);
 
   const canAddLine = useMemo(
     () => createCycleGuardCanAddLine((info) => setRejectInfo(info)),
@@ -333,7 +378,8 @@ export function App() {
   };
 
   const handleTrialRun = async () => {
-    const currentIr = exportCurrentIr();
+    // Pin a deep snapshot at the click moment so later canvas edits never affect this run.
+    const currentIr = pinTrialSnapshot(exportCurrentIr());
     setIr(currentIr);
     const amount = Number(inputText.amount);
     if (!inputText.invoice_no.trim() || !Number.isFinite(amount)) {
@@ -355,17 +401,13 @@ export function App() {
     setValidationIssues(null);
     setHighlightedFieldPath(null);
     setRunStatusText('启动中');
+    setRunModeText(trialRunModeLabel('draft'));
     setActiveRunId(null);
     setRunTerminal(false);
     // 未走到的分支不进入 pending 高亮，仅标记实际产生 node.started 的节点。
     setNodeStates({});
     try {
-      const handle = await startWorkflowRun(
-        DEFAULT_API_BASE,
-        currentIr.workflow_id,
-        currentIr,
-        inputPayload,
-      );
+      const handle = await startDraftTrialRun(DEFAULT_API_BASE, currentIr, inputPayload);
       setActiveRunId(handle.run_id);
       setRunStatusText('运行中');
       lastSeqRef.current = 0;
@@ -388,7 +430,9 @@ export function App() {
       const report = await validateWorkflowIr(DEFAULT_API_BASE, currentIr.workflow_id, currentIr);
       setValidationIssues(report.issues);
       setServerCatalog(report.variable_catalog);
+      setValidationValid(report.valid);
       setValidationSummary(report.valid ? '校验通过：流程配置有效' : `发现 ${report.issues.length} 个问题`);
+      setValidationModalOpen(true);
     } catch (error) {
       setValidationIssues(null);
       setValidationSummary(error instanceof Error ? error.message : String(error));
@@ -422,6 +466,11 @@ export function App() {
     setHighlightedFieldPath(null);
     setServerCatalog(undefined);
     setRejectInfo(null);
+    previewReturnRef.current = null;
+    setPreviewVersion(null);
+    setSelectedVersion('');
+    setVersionStatus('');
+    setPublishResult(null);
   };
 
   const handleTemplateChange = (templateId: string) => {
@@ -437,6 +486,9 @@ export function App() {
   };
 
   const handleAddParallelNode = (kind: 'parallel_fork' | 'parallel_join') => {
+    if (previewVersion) {
+      return;
+    }
     const currentIr = exportCurrentIr();
     const existingIds = new Set(currentIr.nodes.map((node) => node.id));
     let counter = currentIr.nodes.filter((node) => node.type === kind).length + 1;
@@ -465,6 +517,9 @@ export function App() {
   };
 
   const handleAddApprovalNode = () => {
+    if (previewVersion) {
+      return;
+    }
     const currentIr = exportCurrentIr();
     const existingIds = new Set(currentIr.nodes.map((node) => node.id));
     let counter = currentIr.nodes.filter((node) => node.type === 'approval').length + 1;
@@ -501,16 +556,25 @@ export function App() {
   };
 
   const handleSaveDraft = async () => {
+    if (previewVersion) {
+      return;
+    }
     const currentIr = exportCurrentIr();
     setIr(currentIr);
     setDraftStatus('草稿保存中…');
     try {
-      const saved = await saveWorkflowDraft(DEFAULT_API_BASE, currentIr.workflow_id, currentIr, {
-        title: currentIr.title,
-      });
+      const options: { title?: string; expectedRevision?: number } = { title: currentIr.title };
+      if (draftRevision !== null) {
+        options.expectedRevision = draftRevision;
+      }
+      const saved = await saveWorkflowDraft(DEFAULT_API_BASE, currentIr.workflow_id, currentIr, options);
+      setDraftRevision(saved.revision);
+      setDraftConflict(false);
       setDraftStatus(`草稿已保存 (revision ${saved.revision})`);
     } catch (error) {
-      setDraftStatus(error instanceof Error ? error.message : String(error));
+      const info = classifyDraftSaveFailure(error);
+      setDraftStatus(info.message);
+      setDraftConflict(info.kind === 'conflict');
     }
   };
 
@@ -520,9 +584,103 @@ export function App() {
       const record = await getWorkflowDraft(DEFAULT_API_BASE, ir.workflow_id);
       const loaded = cloneJson(record.draft_ir);
       applyTemplateToCanvas(loaded);
+      setDraftRevision(record.revision);
+      setDraftConflict(false);
       setDraftStatus(`草稿已加载 (revision ${record.revision})`);
     } catch (error) {
       setDraftStatus(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const handleReturnToDraft = () => {
+    const backup = previewReturnRef.current;
+    if (backup) {
+      setIr(backup.ir);
+      setInitialCanvas(backup.canvas);
+      setCanvasKey((prev) => prev + 1);
+      setSelectedNodeId(backup.selectedNodeId);
+    }
+    previewReturnRef.current = null;
+    setPreviewVersion(null);
+    setSelectedVersion('');
+    setVersionStatus('');
+  };
+
+  const handleVersionChange = (value: string) => {
+    if (value === '') {
+      handleReturnToDraft();
+      return;
+    }
+    void (async () => {
+      try {
+        const cached = versions.find((item) => String(item.version) === value);
+        const detail =
+          cached && cached.ir_snapshot
+            ? cached
+            : await getWorkflowVersion(DEFAULT_API_BASE, ir.workflow_id, value);
+        if (!previewVersion) {
+          const ctx = ctxRef.current;
+          const canvasDoc = ctx ? ctx.document.toJSON() : toCanvasJSON(ir);
+          previewReturnRef.current = {
+            ir: exportCurrentIr(),
+            canvas: canvasDoc,
+            selectedNodeId,
+          };
+        }
+        setPreviewVersion(detail);
+        setSelectedVersion(value);
+        setIr(detail.ir_snapshot);
+        setInitialCanvas(toCanvasJSON(detail.ir_snapshot));
+        setCanvasKey((prev) => prev + 1);
+        if (!detail.ir_snapshot.nodes.some((node) => node.id === selectedNodeId)) {
+          setSelectedNodeId(detail.ir_snapshot.nodes[0]?.id ?? '');
+        }
+        setNodeStates({});
+        setVersionStatus(`只读预览 ${versionLabelOf(detail)}`);
+      } catch (error) {
+        setVersionStatus(error instanceof Error ? error.message : String(error));
+      }
+    })();
+  };
+
+  const handleOpenPublish = () => {
+    if (previewVersion) {
+      return;
+    }
+    const currentIr = exportCurrentIr();
+    setIr(currentIr);
+    setPublishSha(computeLogicalSha256(currentIr));
+    setPublishError(null);
+    setPublishConflict(false);
+    setPublishNote('');
+    setPublishModalOpen(true);
+  };
+
+  const handleConfirmPublish = async () => {
+    if (publishBusy) {
+      return;
+    }
+    setPublishBusy(true);
+    setPublishError(null);
+    setPublishConflict(false);
+    try {
+      const options: { expectedRevision?: number; changeNote?: string } = {};
+      if (draftRevision !== null) {
+        options.expectedRevision = draftRevision;
+      }
+      if (publishNote.trim()) {
+        options.changeNote = publishNote.trim();
+      }
+      const published = await publishWorkflow(DEFAULT_API_BASE, ir.workflow_id, options);
+      setPublishModalOpen(false);
+      setPublishResult(published);
+      await refreshVersions(ir.workflow_id);
+    } catch (error) {
+      const info = classifyPublishFailure(error);
+      setPublishError(info.message);
+      setPublishConflict(info.kind === 'conflict');
+    } finally {
+      setPublishBusy(false);
     }
   };
 
@@ -554,7 +712,7 @@ export function App() {
   };
 
   const handleApprovalConfigChange = (configKey: string, value: unknown) => {
-    if (!selectedNode || selectedNode.type !== 'approval') {
+    if (previewVersion || !selectedNode || selectedNode.type !== 'approval') {
       return;
     }
     const nodeId = selectedNode.id;
@@ -570,7 +728,7 @@ export function App() {
   };
 
   const handleMappingChange = (key: string, nextValue: IFlowValue) => {
-    if (!selectedNode) {
+    if (previewVersion || !selectedNode) {
       return;
     }
     const nodeId = selectedNode.id;
@@ -588,7 +746,7 @@ export function App() {
   };
 
   const handleBranchesChange = (nextBranches: ConditionBranch[]) => {
-    if (!selectedNode || selectedNode.type !== 'condition') {
+    if (previewVersion || !selectedNode || selectedNode.type !== 'condition') {
       return;
     }
     const nodeId = selectedNode.id;
@@ -741,7 +899,11 @@ export function App() {
           aria-label={`${key}绑定方式`}
           data-testid={`wf.mapping.mode.${selectedNode?.id}.${key}`}
           value={flowValue.type}
+          disabled={previewVersion !== null}
           onChange={(event) => {
+            if (previewVersion) {
+              return;
+            }
             const mode = event.target.value;
             if (mode === 'ref') {
               const first = upstreamOptions[0];
@@ -767,7 +929,11 @@ export function App() {
             aria-label={`${key}引用变量`}
             data-testid={`wf.mapping.value.${selectedNode?.id}.${key}`}
             value={refText}
+            disabled={previewVersion !== null}
             onChange={(event) => {
+              if (previewVersion || !event.target.value) {
+                return;
+              }
               handleMappingChange(key, {
                 type: 'ref',
                 content: JSON.parse(event.target.value) as string[],
@@ -794,6 +960,7 @@ export function App() {
             aria-label={`${key}常量值`}
             data-testid={`wf.mapping.value.${selectedNode?.id}.${key}`}
             value={constantText}
+            disabled={previewVersion !== null}
             onChange={(event) =>
               handleMappingChange(key, {
                 type: 'constant',
@@ -806,6 +973,7 @@ export function App() {
             aria-label={`${key}模板文本`}
             data-testid={`wf.mapping.value.${selectedNode?.id}.${key}`}
             value={String(flowValue.content ?? '')}
+            disabled={previewVersion !== null}
             onChange={(event) =>
               handleMappingChange(key, { type: 'template', content: event.target.value })
             }
@@ -884,10 +1052,14 @@ export function App() {
           type="button"
           className="wf-btn"
           data-testid="wf.draft.save"
+          disabled={previewVersion !== null}
           onClick={() => void handleSaveDraft()}
         >
           保存草稿
         </button>
+        <span className="wf-draft-revision" data-testid="wf.draft.revision">
+          {draftRevision !== null ? `revision ${draftRevision}` : 'revision 未加载'}
+        </span>
         <button
           type="button"
           className="wf-btn"
@@ -943,13 +1115,92 @@ export function App() {
         <span className="wf-run-status" data-testid="wf.run.status">
           {runStatusText}
         </span>
+        {runModeText ? (
+          <span className="wf-run-mode-badge" data-testid="wf.run.mode-badge">
+            {runModeText}
+          </span>
+        ) : null}
         <span className="wf-reject-reason" data-testid="wf.reject-reason">
           {rejectInfo?.reason ?? ''}
         </span>
         <span className="wf-draft-status" data-testid="wf.draft.status">
           {draftStatus}
         </span>
+        <div className="wf-toolbar-publish-group">
+          <label className="wf-input-item">
+            已发布版本
+            <select
+              aria-label="选择已发布版本"
+              data-testid="wf.version.select"
+              value={selectedVersion}
+              onChange={(event) => handleVersionChange(event.target.value)}
+            >
+              <option value="">当前草稿 (revision {draftRevision ?? '-'})</option>
+              {mapVersionOptions(versions).map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button
+            type="button"
+            className="wf-btn wf-btn-small"
+            data-testid="wf.version.refresh"
+            onClick={() => void refreshVersions(ir.workflow_id)}
+          >
+            刷新
+          </button>
+          <button
+            type="button"
+            className="wf-btn wf-btn-publish"
+            data-testid="wf.publish.button"
+            disabled={previewVersion !== null}
+            onClick={handleOpenPublish}
+          >
+            发布上线
+          </button>
+          {versionStatus ? (
+            <span className="wf-version-status" data-testid="wf.version.status">
+              {versionStatus}
+            </span>
+          ) : null}
+        </div>
       </div>
+
+      {draftConflict ? (
+        <div className="wf-conflict-banner" role="alert" data-testid="wf.draft.conflict">
+          <span>{draftStatus || '草稿已被他人修改，请刷新合并后再保存'}</span>
+          <button
+            type="button"
+            className="wf-btn wf-btn-small"
+            data-testid="wf.draft.reload-latest"
+            onClick={() => void handleLoadDraft()}
+          >
+            加载最新草稿
+          </button>
+        </div>
+      ) : null}
+      {previewVersion ? (
+        <div className="wf-preview-banner" data-testid="wf.version.preview-banner">
+          <span>
+            正在只读预览已发布版本 {versionLabelOf(previewVersion)}（不影响当前草稿；ir_sha256: {shortSha256(previewVersion.ir_sha256)}）
+          </span>
+          <button
+            type="button"
+            className="wf-btn wf-btn-small"
+            data-testid="wf.version.back-to-draft"
+            onClick={handleReturnToDraft}
+          >
+            返回当前草稿
+          </button>
+        </div>
+      ) : null}
+      {publishResult ? (
+        <div className="wf-publish-result" data-testid="wf.publish.result">
+          发布成功：不可变版本 {versionLabelOf(publishResult)}，ir_sha256: {publishResult.ir_sha256}
+        </div>
+      ) : null}
 
       <div className="wf-body">
         <div className="wf-main-column">
@@ -1081,6 +1332,32 @@ export function App() {
           </div>
         </aside>
       </div>
+      {validationModalOpen ? (
+        <ValidationReportModal
+          valid={validationValid}
+          summary={validationSummary}
+          issues={validationIssues ?? []}
+          onClose={() => setValidationModalOpen(false)}
+          onLocate={handleIssueLocate}
+        />
+      ) : null}
+      {publishModalOpen ? (
+        <PublishConfirmModal
+          revision={draftRevision}
+          sha256={publishSha}
+          changeNote={publishNote}
+          errorMessage={publishError}
+          conflict={publishConflict}
+          busy={publishBusy}
+          onChangeNote={setPublishNote}
+          onConfirm={() => void handleConfirmPublish()}
+          onCancel={() => setPublishModalOpen(false)}
+          onReloadLatest={() => {
+            setPublishModalOpen(false);
+            void handleLoadDraft();
+          }}
+        />
+      ) : null}
     </div>
   );
 }

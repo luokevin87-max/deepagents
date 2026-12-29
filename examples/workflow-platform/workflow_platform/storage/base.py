@@ -53,8 +53,44 @@ class PlatformStorage(Protocol):
         title: str | None,
         draft_ir: dict[str, Any],
         expected_revision: int | None,
+        updated_by: str | None = None,
     ) -> dict[str, Any]:
         """Create or update a draft, raising `DraftConflictError` on revision mismatch."""
+        ...
+
+    async def create_version(
+        self,
+        *,
+        workflow_id: str,
+        ir_snapshot: dict[str, Any],
+        ir_sha256: str,
+        published_by: str,
+        change_note: str | None = None,
+        validation_report: dict[str, Any] | None = None,
+        title: str | None = None,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        """Insert a new immutable version with next monotonic integer `version` (1, 2, ...).
+
+        Snapshots are never updated or physically deleted afterwards; only the
+        `deprecated` flag can be changed via `deprecate_version`.
+        """
+        ...
+
+    async def get_version(self, workflow_id: str, version: int) -> dict[str, Any] | None:
+        """Fetch a specific published version (including deprecated ones)."""
+        ...
+
+    async def get_latest_version(self, workflow_id: str, *, include_deprecated: bool = False) -> dict[str, Any] | None:
+        """Fetch highest-numbered published version, excluding deprecated by default."""
+        ...
+
+    async def list_versions(self, workflow_id: str, *, include_deprecated: bool = True) -> list[dict[str, Any]]:
+        """List published versions sorted newest-first by `version` descending."""
+        ...
+
+    async def deprecate_version(self, workflow_id: str, version: int, *, deprecated: bool = True) -> dict[str, Any] | None:
+        """Toggle only the `deprecated` flag on an existing version snapshot."""
         ...
 
     async def create_run(self, record: dict[str, Any]) -> None:

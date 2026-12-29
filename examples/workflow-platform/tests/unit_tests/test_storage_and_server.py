@@ -118,7 +118,7 @@ async def test_postgres_schema_and_transaction_logic_with_fake_psycopg(
 
     cursor.queue = [
         (4, "title"),
-        ("wf_p", "title", INVOICE_TEMPLATE_IR, 5, datetime(2026, 1, 1, tzinfo=UTC)),
+        ("wf_p", "title", INVOICE_TEMPLATE_IR, 5, datetime(2026, 1, 1, tzinfo=UTC), "local-user"),
     ]
     saved = await storage.save_draft(workflow_id="wf_p", title=None, draft_ir=INVOICE_TEMPLATE_IR, expected_revision=4)
     assert saved["revision"] == 5
