@@ -67,6 +67,7 @@ from deepagents.middleware._scene_contracts import (
     EntryStatus,
     InboxEntry,
     InboxStats,
+    MemoryEntryStats,
     MemoryIndexMatch,
     PlaybookFormat,
     PlaybookMatch,
@@ -84,6 +85,7 @@ from deepagents.middleware._scene_contracts import (
     validate_tags,
 )
 from deepagents.middleware._scene_distill import extract_cited_bullet_ids, find_compacted_messages, text_from_content
+from deepagents.middleware._scene_guard import guard_machine_async, guard_machine_sync
 from deepagents.middleware._scene_note_tool import build_read_scene_note_tool
 from deepagents.middleware._scene_notes import NoteDistiller, SceneNote
 from deepagents.middleware._scene_store import Distiller, SceneMemoryStore
@@ -117,6 +119,7 @@ __all__ = [
     "EntryStatus",
     "InboxEntry",
     "InboxStats",
+    "MemoryEntryStats",
     "MemoryIndexMatch",
     "NoteDistiller",
     "PlaybookFormat",
@@ -247,6 +250,12 @@ class SceneMemoryMiddleware(AgentMiddleware[SceneMemoryState, ContextT, Response
             seven-section `playbook.md` behavior.
         max_note_chars: Maximum characters of a distilled note body (index mode).
         max_note_read_chars: Maximum characters returned by `read_scene_note`.
+        protect_machine_files: When `True` (default), revert agent `write_file`/`edit_file`
+            changes to machine-managed scene files (`playbook.md`, `playbook.json`,
+            `entries.json`, `index.json`, `notes.json`, `MEMORY.md`, `revision.json`,
+            `notes/`, `cases/`, `archive/`) and return an error `ToolMessage`, and reject
+            `delete` calls targeting them before execution. Inbox paths and user
+            `AGENTS.md` files are not guarded.
     """
 
     trace_policy = TracePolicy(process_inputs=omit_payload, process_outputs=omit_payload)
@@ -278,6 +287,7 @@ class SceneMemoryMiddleware(AgentMiddleware[SceneMemoryState, ContextT, Response
         playbook_format: PlaybookFormat = "index",
         max_note_chars: int = DEFAULT_MAX_NOTE_CHARS,
         max_note_read_chars: int = DEFAULT_NOTE_READ_MAX_CHARS,
+        protect_machine_files: bool = True,
     ) -> None:
         """Initialize middleware with backend/store, receipt thresholds, and opt-in flags."""
         super().__init__()
@@ -308,6 +318,7 @@ class SceneMemoryMiddleware(AgentMiddleware[SceneMemoryState, ContextT, Response
         self._distill_model = distill_model
         self._distiller = distiller
         self._count_injected_as_cited = count_injected_as_cited
+        self._protect_machine_files = protect_machine_files
         self.tools: list[BaseTool] = []
         if self._enable_playbook and self._playbook_format == "index":
             self.tools = [
@@ -586,8 +597,12 @@ class SceneMemoryMiddleware(AgentMiddleware[SceneMemoryState, ContextT, Response
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], ToolMessage | Command],
     ) -> ToolMessage | Command:
-        """Record an unhandled tool failure and re-raise, preserving interrupts."""
+        """Guard machine-managed files and record unhandled tool failures (re-raised)."""
         try:
+            if self._protect_machine_files:
+                guarded = guard_machine_sync(self._store.backend, self._store.memory_root, request, handler)
+                if guarded is not None:
+                    return guarded
             return handler(request)
         except GraphBubbleUp:
             raise
@@ -602,6 +617,10 @@ class SceneMemoryMiddleware(AgentMiddleware[SceneMemoryState, ContextT, Response
     ) -> ToolMessage | Command:
         """Async counterpart of `wrap_tool_call`."""
         try:
+            if self._protect_machine_files:
+                guarded = await guard_machine_async(self._store.backend, self._store.memory_root, request, handler)
+                if guarded is not None:
+                    return guarded
             return await handler(request)
         except GraphBubbleUp:
             raise
@@ -893,3 +912,11 @@ class SceneMemoryMiddleware(AgentMiddleware[SceneMemoryState, ContextT, Response
     def revise_entry(self, scene_id: str, memory_id: str, content: str, *, reason: str = "Revised after run review") -> SceneMemoryEntry:
         """Revise an entry's content and restore it to `active`."""
         return self._store.revise_entry(scene_id, memory_id, content, reason=reason)
+
+    def entry_stats(self, scene_id: str, *, max_bytes: int = 4_096, max_lines: int = 80) -> list[MemoryEntryStats]:
+        """Return per-entry citation, outcome, suspect, provenance, and zero-hit stats."""
+        return self._store.entry_stats(scene_id, max_bytes=max_bytes, max_lines=max_lines)
+
+    async def aentry_stats(self, scene_id: str, *, max_bytes: int = 4_096, max_lines: int = 80) -> list[MemoryEntryStats]:
+        """Async counterpart of `entry_stats`."""
+        return await self._store.aentry_stats(scene_id, max_bytes=max_bytes, max_lines=max_lines)

@@ -33,6 +33,7 @@ from deepagents.middleware._scene_contracts import (
     InboxEntry,
     InboxStats,
     IndexFile,
+    MemoryEntryStats,
     MemoryIndexMatch,
     NotesState,
     PlaybookFormat,
@@ -83,6 +84,7 @@ from deepagents.middleware._scene_distill import (
     sanitize_llm_sections,
     text_from_content,
 )
+from deepagents.middleware._scene_journal import commit_files_async, commit_files_sync, recover_async, recover_sync
 from deepagents.middleware._scene_notes import (
     NoteDistiller,
     NoteDraft,
@@ -98,6 +100,7 @@ from deepagents.middleware._scene_notes import (
     resolve_note_drafts,
     validate_note_id,
 )
+from deepagents.middleware._scene_stats import build_entry_stats
 
 if TYPE_CHECKING:
     from langchain.chat_models import BaseChatModel
@@ -346,7 +349,7 @@ def _build_consolidation_files(
         for text in state["sections"].get(key, []):
             bid = playbook_bullet_id(scene_id, key, text)
             if bid not in status_by_id:
-                ledger["entries"].append(new_entry(bid, text))
+                ledger["entries"].append(new_entry(bid, text, source="consolidate"))
                 status_by_id[bid] = "active"
     active_sections: dict[str, list[str]] = {}
     for key in PLAYBOOK_SECTION_KEYS:
@@ -417,6 +420,17 @@ class _ConsolidationInputs:
     case: RunCase | None
     recent_cases: list[RunCase]
     tags: list[str]
+
+
+def _apply_note_text_overrides(notes: list[SceneNote], active_ids: Sequence[str], overrides: Mapping[str, str] | None) -> list[SceneNote]:
+    if not overrides:
+        return notes
+    active_set = set(active_ids)
+    by_id = {note.id: note for note in notes}
+    for note_id, text in overrides.items():
+        if note_id in active_set:
+            by_id[note_id] = parse_note_markdown(text)
+    return sorted((n for nid, n in by_id.items() if nid in active_set), key=lambda n: n.id)
 
 
 def _validate_note_status(status: EntryStatus | None) -> None:
@@ -524,9 +538,10 @@ def _upsert_note_ledger_entries(ledger: EntriesFile, notes: Sequence[SceneNote])
     for note in notes:
         existing = by_id.get(note.id)
         if existing is None:
-            ledger["entries"].append(new_entry(note.id, note.summary))
-        else:
+            ledger["entries"].append(new_entry(note.id, note.summary, source="consolidate"))
+        elif existing["content"] != note.summary:
             existing["content"] = note.summary
+            existing["last_modified_by"] = "consolidate"
 
 
 @dataclass
@@ -610,6 +625,9 @@ class SceneMemoryStore:
 
     All methods have async counterparts using `aupload_files` / `adownload_files`.
     Writing the same `run_id` twice is idempotent for the index and entry counters.
+    Multi-file state mutations are journaled to `scenes/<scene_id>/redo.journal`
+    before applying and tracked by a monotonic `revision` in `revision.json`;
+    interrupted batches are replayed idempotently on the next locked store access.
     """
 
     def __init__(
@@ -670,6 +688,22 @@ class SceneMemoryStore:
                 msg = f"Failed to write {response.path}: {response.error}"
                 raise RuntimeError(msg)
 
+    def _recover_scene_sync(self, scene_id: str) -> None:
+        recover_sync(self.backend, self.memory_root, scene_id)
+
+    async def _recover_scene_async(self, scene_id: str) -> None:
+        await recover_async(self.backend, self.memory_root, scene_id)
+
+    def _commit_batch_sync(self, scene_id: str, files: list[tuple[str, bytes]]) -> None:
+        if files:
+            self._recover_scene_sync(scene_id)
+            commit_files_sync(self.backend, self.memory_root, scene_id, files)
+
+    async def _commit_batch_async(self, scene_id: str, files: list[tuple[str, bytes]]) -> None:
+        if files:
+            await self._recover_scene_async(scene_id)
+            await commit_files_async(self.backend, self.memory_root, scene_id, files)
+
     def _read_case(self, scene_id: str, run_id: str) -> RunCase | None:
         text = self._read_text(case_file_path(self.memory_root, scene_id, run_id))
         return parse_case_markdown(text) if text is not None else None
@@ -682,16 +716,19 @@ class SceneMemoryStore:
         """Create or update an entry's content, returning the stored entry."""
         validate_segment(scene_id, "scene_id")
         resolved_id = memory_id if memory_id is not None else uuid4().hex
-        candidate = new_entry(resolved_id, content)
+        candidate = new_entry(resolved_id, content, source="upsert")
+        path = entries_file_path(self.memory_root, scene_id)
         with self._lock:
-            ledger = _parse_entries(self._read_text(entries_file_path(self.memory_root, scene_id)), scene_id)
+            self._recover_scene_sync(scene_id)
+            ledger = _parse_entries(self._read_text(path), scene_id)
             for pos, entry in enumerate(ledger["entries"]):
                 if entry["memory_id"] == candidate["memory_id"]:
-                    ledger["entries"][pos] = {**entry, "content": candidate["content"]}
+                    provenance = "upsert" if entry["content"] != candidate["content"] else entry.get("last_modified_by", "upsert")
+                    ledger["entries"][pos] = {**entry, "content": candidate["content"], "last_modified_by": provenance}
                     break
             else:
                 ledger["entries"].append(candidate)
-            self._write_files([(entries_file_path(self.memory_root, scene_id), _encode_json(ledger))])
+            self._commit_batch_sync(scene_id, [(path, _encode_json(ledger))])
         return next(e for e in ledger["entries"] if e["memory_id"] == candidate["memory_id"])
 
     def add_entry(self, scene_id: str, content: str, memory_id: str | None = None) -> SceneMemoryEntry:
@@ -701,17 +738,19 @@ class SceneMemoryStore:
     async def aupsert_entry(self, scene_id: str, content: str, memory_id: str | None = None) -> SceneMemoryEntry:
         """Async counterpart of `upsert_entry`."""
         validate_segment(scene_id, "scene_id")
-        candidate = new_entry(memory_id if memory_id is not None else uuid4().hex, content)
+        candidate = new_entry(memory_id if memory_id is not None else uuid4().hex, content, source="upsert")
         path = entries_file_path(self.memory_root, scene_id)
         with self._lock:
+            await self._recover_scene_async(scene_id)
             ledger = _parse_entries(await self._aread_text(path), scene_id)
             for pos, entry in enumerate(ledger["entries"]):
                 if entry["memory_id"] == candidate["memory_id"]:
-                    ledger["entries"][pos] = {**entry, "content": candidate["content"]}
+                    provenance = "upsert" if entry["content"] != candidate["content"] else entry.get("last_modified_by", "upsert")
+                    ledger["entries"][pos] = {**entry, "content": candidate["content"], "last_modified_by": provenance}
                     break
             else:
                 ledger["entries"].append(candidate)
-            await self._awrite_files([(path, _encode_json(ledger))])
+            await self._commit_batch_async(scene_id, [(path, _encode_json(ledger))])
         return next(e for e in ledger["entries"] if e["memory_id"] == candidate["memory_id"])
 
     async def aadd_entry(self, scene_id: str, content: str, memory_id: str | None = None) -> SceneMemoryEntry:
@@ -721,13 +760,17 @@ class SceneMemoryStore:
     def list_entries(self, scene_id: str, *, status: EntryStatus | None = None) -> list[SceneMemoryEntry]:
         """Return entries in a scene, optionally filtered by `status`."""
         validate_segment(scene_id, "scene_id")
-        ledger = _parse_entries(self._read_text(entries_file_path(self.memory_root, scene_id)), scene_id)
+        with self._lock:
+            self._recover_scene_sync(scene_id)
+            ledger = _parse_entries(self._read_text(entries_file_path(self.memory_root, scene_id)), scene_id)
         return [entry for entry in ledger["entries"] if status is None or entry["status"] == status]
 
     async def alist_entries(self, scene_id: str, *, status: EntryStatus | None = None) -> list[SceneMemoryEntry]:
         """Async counterpart of `list_entries`."""
         validate_segment(scene_id, "scene_id")
-        ledger = _parse_entries(await self._aread_text(entries_file_path(self.memory_root, scene_id)), scene_id)
+        with self._lock:
+            await self._recover_scene_async(scene_id)
+            ledger = _parse_entries(await self._aread_text(entries_file_path(self.memory_root, scene_id)), scene_id)
         return [entry for entry in ledger["entries"] if status is None or entry["status"] == status]
 
     def list_pending_review(self, scene_id: str) -> list[SceneMemoryEntry]:
@@ -764,7 +807,9 @@ class SceneMemoryStore:
                 notes.append(note)
         return sorted(notes, key=lambda note: note.id)
 
-    def _memory_index_files_sync(self, ledger: EntriesFile, max_bytes: int = DEFAULT_INDEX_MAX_BYTES) -> list[tuple[str, bytes]]:
+    def _memory_index_files_sync(
+        self, ledger: EntriesFile, max_bytes: int = DEFAULT_INDEX_MAX_BYTES, *, note_text_overrides: Mapping[str, str] | None = None
+    ) -> list[tuple[str, bytes]]:
         if not any(is_note_id(e["memory_id"]) for e in ledger["entries"]):
             return []
         scene_id = ledger["scene_id"]
@@ -773,13 +818,15 @@ class SceneMemoryStore:
         existing = self._read_text(index_path)
         if existing is None and not active_ids:
             return []
-        active_notes = self._read_notes_batch_sync(scene_id, active_ids)
+        active_notes = _apply_note_text_overrides(self._read_notes_batch_sync(scene_id, active_ids), active_ids, note_text_overrides)
         if existing is None and not active_notes:
             return []
         text = render_memory_index_markdown(scene_id, active_notes, max_bytes=max_bytes, max_lines=DEFAULT_INDEX_MAX_LINES)
         return [] if existing == text else [(index_path, text.encode())]
 
-    async def _memory_index_files_async(self, ledger: EntriesFile, max_bytes: int = DEFAULT_INDEX_MAX_BYTES) -> list[tuple[str, bytes]]:
+    async def _memory_index_files_async(
+        self, ledger: EntriesFile, max_bytes: int = DEFAULT_INDEX_MAX_BYTES, *, note_text_overrides: Mapping[str, str] | None = None
+    ) -> list[tuple[str, bytes]]:
         if not any(is_note_id(e["memory_id"]) for e in ledger["entries"]):
             return []
         scene_id = ledger["scene_id"]
@@ -788,7 +835,8 @@ class SceneMemoryStore:
         existing = await self._aread_text(index_path)
         if existing is None and not active_ids:
             return []
-        active_notes = await self._aread_notes_batch_async(scene_id, active_ids)
+        notes = await self._aread_notes_batch_async(scene_id, active_ids)
+        active_notes = _apply_note_text_overrides(notes, active_ids, note_text_overrides)
         if existing is None and not active_notes:
             return []
         text = render_memory_index_markdown(scene_id, active_notes, max_bytes=max_bytes, max_lines=DEFAULT_INDEX_MAX_LINES)
@@ -819,11 +867,12 @@ class SceneMemoryStore:
         validate_segment(scene_id, "scene_id")
         path = entries_file_path(self.memory_root, scene_id)
         with self._lock:
+            self._recover_scene_sync(scene_id)
             ledger = _parse_entries(self._read_text(path), scene_id)
             entry = _find_entry(ledger["entries"], memory_id)
-            entry.update(status="suspect", pending_review=True, suspect_reason=reason)
-            self._write_files([(path, _encode_json(ledger))])
-            self._write_files(self._memory_index_files_sync(ledger))
+            entry.update(status="suspect", pending_review=True, suspect_reason=reason, last_modified_by="mark_suspect")
+            files = [(path, _encode_json(ledger)), *self._memory_index_files_sync(ledger)]
+            self._commit_batch_sync(scene_id, files)
         return entry
 
     async def amark_suspect(self, scene_id: str, memory_id: str, *, reason: str = "Marked suspect by operator") -> SceneMemoryEntry:
@@ -831,11 +880,62 @@ class SceneMemoryStore:
         validate_segment(scene_id, "scene_id")
         path = entries_file_path(self.memory_root, scene_id)
         with self._lock:
+            await self._recover_scene_async(scene_id)
             ledger = _parse_entries(await self._aread_text(path), scene_id)
             entry = _find_entry(ledger["entries"], memory_id)
-            entry.update(status="suspect", pending_review=True, suspect_reason=reason)
-            await self._awrite_files([(path, _encode_json(ledger))])
-            await self._awrite_files(await self._memory_index_files_async(ledger))
+            entry.update(status="suspect", pending_review=True, suspect_reason=reason, last_modified_by="mark_suspect")
+            files = [(path, _encode_json(ledger)), *await self._memory_index_files_async(ledger)]
+            await self._commit_batch_async(scene_id, files)
+        return entry
+
+    def _revise_sync(self, scene_id: str, memory_id: str, content: str, reason: str, source: str) -> SceneMemoryEntry:
+        new_entry_value = new_entry(memory_id, content)
+        path = entries_file_path(self.memory_root, scene_id)
+        with self._lock:
+            self._recover_scene_sync(scene_id)
+            ledger = _parse_entries(self._read_text(path), scene_id)
+            entry = _find_entry(ledger["entries"], memory_id)
+            if entry["content"] != content:
+                entry["revision_history"].append({"previous_content": entry["content"], "reason": reason})
+            entry.update(
+                content=new_entry_value["content"],
+                status="active",
+                consecutive_failures=0,
+                zero_citation_runs=0,
+                pending_review=False,
+                suspect_reason=None,
+                receipt_offset=len(entry["runs"]),
+                last_modified_by=source,
+            )
+            note_files = self._revise_note_file_sync(scene_id, memory_id, content)
+            overrides = {memory_id: note_files[0][1].decode("utf-8")} if note_files else None
+            files = [(path, _encode_json(ledger)), *note_files]
+            self._commit_batch_sync(scene_id, [*files, *self._memory_index_files_sync(ledger, note_text_overrides=overrides)])
+        return entry
+
+    async def _arevise_async(self, scene_id: str, memory_id: str, content: str, reason: str, source: str) -> SceneMemoryEntry:
+        new_entry_value = new_entry(memory_id, content)
+        path = entries_file_path(self.memory_root, scene_id)
+        with self._lock:
+            await self._recover_scene_async(scene_id)
+            ledger = _parse_entries(await self._aread_text(path), scene_id)
+            entry = _find_entry(ledger["entries"], memory_id)
+            if entry["content"] != content:
+                entry["revision_history"].append({"previous_content": entry["content"], "reason": reason})
+            entry.update(
+                content=new_entry_value["content"],
+                status="active",
+                consecutive_failures=0,
+                zero_citation_runs=0,
+                pending_review=False,
+                suspect_reason=None,
+                receipt_offset=len(entry["runs"]),
+                last_modified_by=source,
+            )
+            note_files = await self._arevise_note_file_async(scene_id, memory_id, content)
+            overrides = {memory_id: note_files[0][1].decode("utf-8")} if note_files else None
+            index_files = await self._memory_index_files_async(ledger, note_text_overrides=overrides)
+            await self._commit_batch_async(scene_id, [(path, _encode_json(ledger)), *note_files, *index_files])
         return entry
 
     def revise_entry(self, scene_id: str, memory_id: str, content: str, *, reason: str = "Revised after run review") -> SceneMemoryEntry:
@@ -845,56 +945,24 @@ class SceneMemoryStore:
         rebuilds `MEMORY.md` so the restored note reappears in the index.
         """
         validate_segment(scene_id, "scene_id")
-        new_entry_value = new_entry(memory_id, content)
-        path = entries_file_path(self.memory_root, scene_id)
-        with self._lock:
-            ledger = _parse_entries(self._read_text(path), scene_id)
-            entry = _find_entry(ledger["entries"], memory_id)
-            entry["revision_history"].append({"previous_content": entry["content"], "reason": reason})
-            entry.update(
-                content=new_entry_value["content"],
-                status="active",
-                consecutive_failures=0,
-                zero_citation_runs=0,
-                pending_review=False,
-                suspect_reason=None,
-                receipt_offset=len(entry["runs"]),
-            )
-            self._write_files([(path, _encode_json(ledger)), *self._revise_note_file_sync(scene_id, memory_id, content)])
-            self._write_files(self._memory_index_files_sync(ledger))
-        return entry
+        return self._revise_sync(scene_id, memory_id, content, reason, "revise")
 
     async def arevise_entry(self, scene_id: str, memory_id: str, content: str, *, reason: str = "Revised after run review") -> SceneMemoryEntry:
         """Async counterpart of `revise_entry`."""
         validate_segment(scene_id, "scene_id")
-        new_entry_value = new_entry(memory_id, content)
-        path = entries_file_path(self.memory_root, scene_id)
-        with self._lock:
-            ledger = _parse_entries(await self._aread_text(path), scene_id)
-            entry = _find_entry(ledger["entries"], memory_id)
-            entry["revision_history"].append({"previous_content": entry["content"], "reason": reason})
-            entry.update(
-                content=new_entry_value["content"],
-                status="active",
-                consecutive_failures=0,
-                zero_citation_runs=0,
-                pending_review=False,
-                suspect_reason=None,
-                receipt_offset=len(entry["runs"]),
-            )
-            await self._awrite_files([(path, _encode_json(ledger)), *await self._arevise_note_file_async(scene_id, memory_id, content)])
-            await self._awrite_files(await self._memory_index_files_async(ledger))
-        return entry
+        return await self._arevise_async(scene_id, memory_id, content, reason, "revise")
 
     def apply_correction(self, scene_id: str, memory_id: str, content: str, *, reason: str = "Corrected after failure review") -> SceneMemoryEntry:
-        """Alias for `revise_entry`."""
-        return self.revise_entry(scene_id, memory_id, content, reason=reason)
+        """Revise an entry after failure review, recording `'correction'` provenance."""
+        validate_segment(scene_id, "scene_id")
+        return self._revise_sync(scene_id, memory_id, content, reason, "correction")
 
     async def aapply_correction(
         self, scene_id: str, memory_id: str, content: str, *, reason: str = "Corrected after failure review"
     ) -> SceneMemoryEntry:
-        """Async alias for `revise_entry`."""
-        return await self.arevise_entry(scene_id, memory_id, content, reason=reason)
+        """Async counterpart of `apply_correction`."""
+        validate_segment(scene_id, "scene_id")
+        return await self._arevise_async(scene_id, memory_id, content, reason, "correction")
 
     def record_run_receipt(
         self,
@@ -917,6 +985,7 @@ class SceneMemoryStore:
         index_path = index_file_path(self.memory_root, scene_id)
         entries_path = entries_file_path(self.memory_root, scene_id)
         with self._lock:
+            self._recover_scene_sync(scene_id)
             case = _make_case(
                 scene_id=scene_id,
                 run_id=run_id,
@@ -932,8 +1001,8 @@ class SceneMemoryStore:
             index = _parse_index(self._read_text(index_path), scene_id)
             ledger = _parse_entries(self._read_text(entries_path), scene_id)
             index, ledger = _apply_run_update(index, ledger, case, case_path, self.suspect_failure_threshold, self.stale_after_runs)
-            self._write_files(_bundle_files(case, case_path, self.memory_root, index, ledger))
-            self._write_files(self._memory_index_files_sync(ledger))
+            files = [*_bundle_files(case, case_path, self.memory_root, index, ledger), *self._memory_index_files_sync(ledger)]
+            self._commit_batch_sync(scene_id, files)
         return case
 
     async def arecord_run_receipt(
@@ -957,6 +1026,7 @@ class SceneMemoryStore:
         index_path = index_file_path(self.memory_root, scene_id)
         entries_path = entries_file_path(self.memory_root, scene_id)
         with self._lock:
+            await self._recover_scene_async(scene_id)
             case = _make_case(
                 scene_id=scene_id,
                 run_id=run_id,
@@ -972,20 +1042,27 @@ class SceneMemoryStore:
             index = _parse_index(await self._aread_text(index_path), scene_id)
             ledger = _parse_entries(await self._aread_text(entries_path), scene_id)
             index, ledger = _apply_run_update(index, ledger, case, case_path, self.suspect_failure_threshold, self.stale_after_runs)
-            await self._awrite_files(_bundle_files(case, case_path, self.memory_root, index, ledger))
-            await self._awrite_files(await self._memory_index_files_async(ledger))
+            files = [
+                *_bundle_files(case, case_path, self.memory_root, index, ledger),
+                *await self._memory_index_files_async(ledger),
+            ]
+            await self._commit_batch_async(scene_id, files)
         return case
 
     def list_runs(self, scene_id: str) -> list[RunSummary]:
         """Return every recorded run for `scene_id` in deterministic sequence order."""
         validate_segment(scene_id, "scene_id")
-        index = _parse_index(self._read_text(index_file_path(self.memory_root, scene_id)), scene_id)
+        with self._lock:
+            self._recover_scene_sync(scene_id)
+            index = _parse_index(self._read_text(index_file_path(self.memory_root, scene_id)), scene_id)
         return sorted(index["runs"], key=lambda item: item["sequence"])
 
     async def alist_runs(self, scene_id: str) -> list[RunSummary]:
         """Async counterpart of `list_runs`."""
         validate_segment(scene_id, "scene_id")
-        index = _parse_index(await self._aread_text(index_file_path(self.memory_root, scene_id)), scene_id)
+        with self._lock:
+            await self._recover_scene_async(scene_id)
+            index = _parse_index(await self._aread_text(index_file_path(self.memory_root, scene_id)), scene_id)
         return sorted(index["runs"], key=lambda item: item["sequence"])
 
     def recall_runs(self, scene_id: str) -> list[RunSummary]:
@@ -1000,7 +1077,9 @@ class SceneMemoryStore:
         """Replay a run's exact `todos` and ordered `tool_calls` (with receipt fields)."""
         validate_segment(scene_id, "scene_id")
         validate_segment(run_id, "run_id")
-        case = self._read_case(scene_id, run_id)
+        with self._lock:
+            self._recover_scene_sync(scene_id)
+            case = self._read_case(scene_id, run_id)
         if case is None:
             msg = f"No run case found for scene {scene_id!r}, run {run_id!r}"
             raise KeyError(msg)
@@ -1010,7 +1089,9 @@ class SceneMemoryStore:
         """Async counterpart of `replay_plan`."""
         validate_segment(scene_id, "scene_id")
         validate_segment(run_id, "run_id")
-        case = await self._aread_case(scene_id, run_id)
+        with self._lock:
+            await self._recover_scene_async(scene_id)
+            case = await self._aread_case(scene_id, run_id)
         if case is None:
             msg = f"No run case found for scene {scene_id!r}, run {run_id!r}"
             raise KeyError(msg)
@@ -1087,11 +1168,12 @@ class SceneMemoryStore:
         if not candidates:
             return []
         with self._lock:
+            self._recover_scene_sync(scene_id)
             paths = [inbox_entry_file_path(self.memory_root, scene_id, c["entry_id"]) for c in candidates]
             responses = self.backend.download_files(paths)
             existing = {path for path, resp in zip(paths, responses, strict=True) if resp.error is None and resp.content is not None}
             fresh = [(p, _encode_json(c)) for p, c in zip(paths, candidates, strict=True) if p not in existing]
-            self._write_files(fresh)
+            self._commit_batch_sync(scene_id, fresh)
         return [c for p, c in zip(paths, candidates, strict=True) if p not in existing]
 
     async def aappend_inbox_entries(
@@ -1111,32 +1193,37 @@ class SceneMemoryStore:
         if not candidates:
             return []
         with self._lock:
+            await self._recover_scene_async(scene_id)
             paths = [inbox_entry_file_path(self.memory_root, scene_id, c["entry_id"]) for c in candidates]
             responses = await self.backend.adownload_files(paths)
             existing = {path for path, resp in zip(paths, responses, strict=True) if resp.error is None and resp.content is not None}
             fresh = [(p, _encode_json(c)) for p, c in zip(paths, candidates, strict=True) if p not in existing]
-            await self._awrite_files(fresh)
+            await self._commit_batch_async(scene_id, fresh)
         return [c for p, c in zip(paths, candidates, strict=True) if p not in existing]
 
     def list_inbox_entries(self, scene_id: str, *, limit: int | None = None) -> list[InboxEntry]:
         """List persisted inbox entries for `scene_id` in deterministic `entry_id` order."""
         validate_segment(scene_id, "scene_id")
-        paths = self._inbox_paths(scene_id)
-        if limit is not None:
-            paths = paths[:limit]
-        if not paths:
-            return []
-        return _parse_inbox_downloads(self.backend.download_files(paths), scene_id)
+        with self._lock:
+            self._recover_scene_sync(scene_id)
+            paths = self._inbox_paths(scene_id)
+            if limit is not None:
+                paths = paths[:limit]
+            if not paths:
+                return []
+            return _parse_inbox_downloads(self.backend.download_files(paths), scene_id)
 
     async def alist_inbox_entries(self, scene_id: str, *, limit: int | None = None) -> list[InboxEntry]:
         """Async counterpart of `list_inbox_entries`."""
         validate_segment(scene_id, "scene_id")
-        paths = await self._ainbox_paths(scene_id)
-        if limit is not None:
-            paths = paths[:limit]
-        if not paths:
-            return []
-        return _parse_inbox_downloads(await self.backend.adownload_files(paths), scene_id)
+        with self._lock:
+            await self._recover_scene_async(scene_id)
+            paths = await self._ainbox_paths(scene_id)
+            if limit is not None:
+                paths = paths[:limit]
+            if not paths:
+                return []
+            return _parse_inbox_downloads(await self.backend.adownload_files(paths), scene_id)
 
     def _inbox_paths(self, scene_id: str) -> list[str]:
         listing = self.backend.ls(inbox_scene_dir(self.memory_root, scene_id))
@@ -1159,9 +1246,10 @@ class SceneMemoryStore:
         incoming = [record_from_message(m) for m in messages]
         path = archive_file_path(self.memory_root, scene_id, run_id)
         with self._lock:
+            self._recover_scene_sync(scene_id)
             merged, added = _merge_archive_records(_parse_archive_jsonl(self._read_text(path)), incoming)
             if added:
-                self._write_files([(path, _archive_jsonl(merged))])
+                self._commit_batch_sync(scene_id, [(path, _archive_jsonl(merged))])
         return added
 
     async def aarchive_run_messages(self, scene_id: str, run_id: str, messages: Sequence[BaseMessage]) -> int:
@@ -1173,55 +1261,72 @@ class SceneMemoryStore:
         incoming = [record_from_message(m) for m in messages]
         path = archive_file_path(self.memory_root, scene_id, run_id)
         with self._lock:
+            await self._recover_scene_async(scene_id)
             merged, added = _merge_archive_records(_parse_archive_jsonl(await self._aread_text(path)), incoming)
             if added:
-                await self._awrite_files([(path, _archive_jsonl(merged))])
+                await self._commit_batch_async(scene_id, [(path, _archive_jsonl(merged))])
         return added
 
     def read_run_archive(self, scene_id: str, run_id: str) -> list[ArchiveRecord]:
         """Read raw archived transcript records for a run (empty list if none)."""
         validate_segment(scene_id, "scene_id")
         validate_segment(run_id, "run_id")
-        return _parse_archive_jsonl(self._read_text(archive_file_path(self.memory_root, scene_id, run_id)))
+        with self._lock:
+            self._recover_scene_sync(scene_id)
+            return _parse_archive_jsonl(self._read_text(archive_file_path(self.memory_root, scene_id, run_id)))
 
     async def aread_run_archive(self, scene_id: str, run_id: str) -> list[ArchiveRecord]:
         """Async counterpart of `read_run_archive`."""
         validate_segment(scene_id, "scene_id")
         validate_segment(run_id, "run_id")
-        return _parse_archive_jsonl(await self._aread_text(archive_file_path(self.memory_root, scene_id, run_id)))
+        with self._lock:
+            await self._recover_scene_async(scene_id)
+            return _parse_archive_jsonl(await self._aread_text(archive_file_path(self.memory_root, scene_id, run_id)))
 
     def get_playbook(self, scene_id: str) -> PlaybookState | None:
         """Return structured playbook state for `scene_id`, or `None` if not consolidated."""
         validate_segment(scene_id, "scene_id")
-        return _parse_playbook_state(self._read_text(playbook_state_file_path(self.memory_root, scene_id)), scene_id)
+        with self._lock:
+            self._recover_scene_sync(scene_id)
+            return _parse_playbook_state(self._read_text(playbook_state_file_path(self.memory_root, scene_id)), scene_id)
 
     async def aget_playbook(self, scene_id: str) -> PlaybookState | None:
         """Async counterpart of `get_playbook`."""
         validate_segment(scene_id, "scene_id")
-        return _parse_playbook_state(await self._aread_text(playbook_state_file_path(self.memory_root, scene_id)), scene_id)
+        with self._lock:
+            await self._recover_scene_async(scene_id)
+            return _parse_playbook_state(await self._aread_text(playbook_state_file_path(self.memory_root, scene_id)), scene_id)
 
     def get_playbook_markdown(self, scene_id: str) -> str | None:
         """Return rendered `playbook.md` text for `scene_id`, or `None`."""
         validate_segment(scene_id, "scene_id")
-        return self._read_text(playbook_file_path(self.memory_root, scene_id))
+        with self._lock:
+            self._recover_scene_sync(scene_id)
+            return self._read_text(playbook_file_path(self.memory_root, scene_id))
 
     async def aget_playbook_markdown(self, scene_id: str) -> str | None:
         """Async counterpart of `get_playbook_markdown`."""
         validate_segment(scene_id, "scene_id")
-        return await self._aread_text(playbook_file_path(self.memory_root, scene_id))
+        with self._lock:
+            await self._recover_scene_async(scene_id)
+            return await self._aread_text(playbook_file_path(self.memory_root, scene_id))
 
     def get_note(self, scene_id: str, note_id: str) -> SceneNote | None:
         """Return a parsed scene note by ID (any ledger status), or `None` if missing."""
         validate_segment(scene_id, "scene_id")
         validate_note_id(note_id)
-        text = self._read_text(note_file_path(self.memory_root, scene_id, note_id))
+        with self._lock:
+            self._recover_scene_sync(scene_id)
+            text = self._read_text(note_file_path(self.memory_root, scene_id, note_id))
         return None if text is None else parse_note_markdown(text)
 
     async def aget_note(self, scene_id: str, note_id: str) -> SceneNote | None:
         """Async counterpart of `get_note`."""
         validate_segment(scene_id, "scene_id")
         validate_note_id(note_id)
-        text = await self._aread_text(note_file_path(self.memory_root, scene_id, note_id))
+        with self._lock:
+            await self._recover_scene_async(scene_id)
+            text = await self._aread_text(note_file_path(self.memory_root, scene_id, note_id))
         return None if text is None else parse_note_markdown(text)
 
     def list_notes(self, scene_id: str, *, status: EntryStatus | None = "active") -> list[SceneNote]:
@@ -1232,17 +1337,21 @@ class SceneMemoryStore:
         """
         validate_segment(scene_id, "scene_id")
         _validate_note_status(status)
-        ledger = _parse_entries(self._read_text(entries_file_path(self.memory_root, scene_id)), scene_id)
-        note_ids = sorted(e["memory_id"] for e in ledger["entries"] if is_note_id(e["memory_id"]) and (status is None or e["status"] == status))
-        return self._read_notes_batch_sync(scene_id, note_ids)
+        with self._lock:
+            self._recover_scene_sync(scene_id)
+            ledger = _parse_entries(self._read_text(entries_file_path(self.memory_root, scene_id)), scene_id)
+            note_ids = sorted(e["memory_id"] for e in ledger["entries"] if is_note_id(e["memory_id"]) and (status is None or e["status"] == status))
+            return self._read_notes_batch_sync(scene_id, note_ids)
 
     async def alist_notes(self, scene_id: str, *, status: EntryStatus | None = "active") -> list[SceneNote]:
         """Async counterpart of `list_notes`."""
         validate_segment(scene_id, "scene_id")
         _validate_note_status(status)
-        ledger = _parse_entries(await self._aread_text(entries_file_path(self.memory_root, scene_id)), scene_id)
-        note_ids = sorted(e["memory_id"] for e in ledger["entries"] if is_note_id(e["memory_id"]) and (status is None or e["status"] == status))
-        return await self._aread_notes_batch_async(scene_id, note_ids)
+        with self._lock:
+            await self._recover_scene_async(scene_id)
+            ledger = _parse_entries(await self._aread_text(entries_file_path(self.memory_root, scene_id)), scene_id)
+            note_ids = sorted(e["memory_id"] for e in ledger["entries"] if is_note_id(e["memory_id"]) and (status is None or e["status"] == status))
+            return await self._aread_notes_batch_async(scene_id, note_ids)
 
     def get_memory_index(
         self,
@@ -1304,12 +1413,16 @@ class SceneMemoryStore:
     def get_memory_index_markdown(self, scene_id: str) -> str | None:
         """Return stored `MEMORY.md` text for `scene_id`, or `None` if absent."""
         validate_segment(scene_id, "scene_id")
-        return self._read_text(memory_index_file_path(self.memory_root, scene_id))
+        with self._lock:
+            self._recover_scene_sync(scene_id)
+            return self._read_text(memory_index_file_path(self.memory_root, scene_id))
 
     async def aget_memory_index_markdown(self, scene_id: str) -> str | None:
         """Async counterpart of `get_memory_index_markdown`."""
         validate_segment(scene_id, "scene_id")
-        return await self._aread_text(memory_index_file_path(self.memory_root, scene_id))
+        with self._lock:
+            await self._recover_scene_async(scene_id)
+            return await self._aread_text(memory_index_file_path(self.memory_root, scene_id))
 
     def rebuild_memory_index(
         self,
@@ -1321,11 +1434,13 @@ class SceneMemoryStore:
         """Rebuild `MEMORY.md` from currently active notes in `entries.json` and return it."""
         validate_segment(scene_id, "scene_id")
         _validate_index_limits(max_bytes, max_lines)
-        active_notes = self.list_notes(scene_id, status="active")
-        text = render_memory_index_markdown(scene_id, active_notes, max_bytes=max_bytes, max_lines=max_lines)
-        path = memory_index_file_path(self.memory_root, scene_id)
-        if text and text != self._read_text(path):
-            self._write_files([(path, text.encode())])
+        with self._lock:
+            self._recover_scene_sync(scene_id)
+            active_notes = self.list_notes(scene_id, status="active")
+            text = render_memory_index_markdown(scene_id, active_notes, max_bytes=max_bytes, max_lines=max_lines)
+            path = memory_index_file_path(self.memory_root, scene_id)
+            if text:
+                self._commit_batch_sync(scene_id, [(path, text.encode())])
         return text
 
     async def arebuild_memory_index(
@@ -1338,11 +1453,13 @@ class SceneMemoryStore:
         """Async counterpart of `rebuild_memory_index`."""
         validate_segment(scene_id, "scene_id")
         _validate_index_limits(max_bytes, max_lines)
-        active_notes = await self.alist_notes(scene_id, status="active")
-        text = render_memory_index_markdown(scene_id, active_notes, max_bytes=max_bytes, max_lines=max_lines)
-        path = memory_index_file_path(self.memory_root, scene_id)
-        if text and text != await self._aread_text(path):
-            await self._awrite_files([(path, text.encode())])
+        with self._lock:
+            await self._recover_scene_async(scene_id)
+            active_notes = await self.alist_notes(scene_id, status="active")
+            text = render_memory_index_markdown(scene_id, active_notes, max_bytes=max_bytes, max_lines=max_lines)
+            path = memory_index_file_path(self.memory_root, scene_id)
+            if text:
+                await self._commit_batch_async(scene_id, [(path, text.encode())])
         return text
 
     def _recent_cases(self, scene_id: str, recent_runs: int) -> list[RunCase]:
@@ -1457,16 +1574,21 @@ class SceneMemoryStore:
                 distiller=distiller,
             )
         with self._lock:
+            self._recover_scene_sync(scene_id)
             data = self._load_consolidation_inputs(scene_id, run_key, resolved_tags, limits.recent_runs, limits.max_inbox_items)
-            state = self._assemble_state(data, scene_id, run_key, limits.max_section_items, limits.max_item_chars, limits.recent_runs)
-            payload = self._distill_payload(state, data, scene_id, run_key, limits.transcript_char_budget)
-            llm_sections = self._llm_sections_sync(
-                payload, model, cast("Distiller | None", distiller), limits.max_section_items, limits.max_item_chars
-            )
-            if llm_sections:
-                state["sections"] = merge_llm_into_sections(
-                    state["sections"], llm_sections, max_items=limits.max_section_items, max_chars=limits.max_item_chars
+            run_repeat = run_key is not None and data.previous is not None and run_key in data.previous["consolidated_run_ids"]
+            if run_repeat and not data.pending and data.previous is not None and model is None and distiller is None:
+                state = self._repeat_playbook_state(data, scene_id, run_key)
+            else:
+                state = self._assemble_state(data, scene_id, run_key, limits.max_section_items, limits.max_item_chars, limits.recent_runs)
+                payload = self._distill_payload(state, data, scene_id, run_key, limits.transcript_char_budget)
+                llm_sections = self._llm_sections_sync(
+                    payload, model, cast("Distiller | None", distiller), limits.max_section_items, limits.max_item_chars
                 )
+                if llm_sections:
+                    state["sections"] = merge_llm_into_sections(
+                        state["sections"], llm_sections, max_items=limits.max_section_items, max_chars=limits.max_item_chars
+                    )
             return self._finalize_consolidation(state, limits.max_playbook_bytes, limits.recent_runs)
 
     async def aconsolidate(
@@ -1506,17 +1628,37 @@ class SceneMemoryStore:
                 distiller=distiller,
             )
         with self._lock:
+            await self._recover_scene_async(scene_id)
             data = await self._aload_consolidation_inputs(scene_id, run_key, resolved_tags, limits.recent_runs, limits.max_inbox_items)
-            state = self._assemble_state(data, scene_id, run_key, limits.max_section_items, limits.max_item_chars, limits.recent_runs)
-            payload = self._distill_payload(state, data, scene_id, run_key, limits.transcript_char_budget)
-            llm_sections = await self._llm_sections_async(
-                payload, model, cast("Distiller | None", distiller), limits.max_section_items, limits.max_item_chars
-            )
-            if llm_sections:
-                state["sections"] = merge_llm_into_sections(
-                    state["sections"], llm_sections, max_items=limits.max_section_items, max_chars=limits.max_item_chars
+            run_repeat = run_key is not None and data.previous is not None and run_key in data.previous["consolidated_run_ids"]
+            if run_repeat and not data.pending and data.previous is not None and model is None and distiller is None:
+                state = self._repeat_playbook_state(data, scene_id, run_key)
+            else:
+                state = self._assemble_state(data, scene_id, run_key, limits.max_section_items, limits.max_item_chars, limits.recent_runs)
+                payload = self._distill_payload(state, data, scene_id, run_key, limits.transcript_char_budget)
+                llm_sections = await self._llm_sections_async(
+                    payload, model, cast("Distiller | None", distiller), limits.max_section_items, limits.max_item_chars
                 )
+                if llm_sections:
+                    state["sections"] = merge_llm_into_sections(
+                        state["sections"], llm_sections, max_items=limits.max_section_items, max_chars=limits.max_item_chars
+                    )
             return await self._afinalize_consolidation(state, limits.max_playbook_bytes, limits.recent_runs)
+
+    @staticmethod
+    def _repeat_playbook_state(data: _ConsolidationInputs, scene_id: str, run_key: str | None) -> PlaybookState:
+        """Rebuild unchanged sections state for a repeated run without re-distilling."""
+        previous = cast("PlaybookState", data.previous)
+        sections = {key: list(previous["sections"].get(key, [])) for key in PLAYBOOK_SECTION_KEYS}
+        run_ids = list(dict.fromkeys([*previous["consolidated_run_ids"], *([run_key] if run_key else [])]))[-MAX_CONSOLIDATED_RUN_IDS:]
+        return {
+            "schema_version": PLAYBOOK_SCHEMA_VERSION,
+            "scene_id": scene_id,
+            "tags": list(data.tags),
+            "sections": sections,
+            "merged_inbox_entry_ids": list(dict.fromkeys(data.merged_ids)),
+            "consolidated_run_ids": run_ids,
+        }
 
     def _load_notes_inputs(self, scene_id: str, run_key: str | None, resolved_tags: list[str], max_inbox_items: int) -> _NotesConsolidationData:
         state = _parse_notes_state(self._read_text(notes_state_file_path(self.memory_root, scene_id)), scene_id)
@@ -1595,6 +1737,7 @@ class SceneMemoryStore:
         note_cap = cast("int", _positive_int("max_note_chars", max_note_chars))
         index_cap = cast("int", _positive_int("index_max_bytes", index_max_bytes))
         with self._lock:
+            self._recover_scene_sync(scene_id)
             data = self._load_notes_inputs(scene_id, run_key, resolved_tags, limits.max_inbox_items)
             run_repeat = run_key is not None and run_key in data.state["consolidated_run_ids"]
             drafts: list[NoteDraft] = []
@@ -1630,7 +1773,7 @@ class SceneMemoryStore:
                 max_note_chars=note_cap,
                 index_max_bytes=index_cap,
             )
-            self._write_files(files)
+            self._commit_batch_sync(scene_id, files)
             return state
 
     async def _aconsolidate_notes_async(
@@ -1649,6 +1792,7 @@ class SceneMemoryStore:
         note_cap = cast("int", _positive_int("max_note_chars", max_note_chars))
         index_cap = cast("int", _positive_int("index_max_bytes", index_max_bytes))
         with self._lock:
+            await self._recover_scene_async(scene_id)
             data = await self._aload_notes_inputs(scene_id, run_key, resolved_tags, limits.max_inbox_items)
             run_repeat = run_key is not None and run_key in data.state["consolidated_run_ids"]
             drafts: list[NoteDraft] = []
@@ -1684,7 +1828,7 @@ class SceneMemoryStore:
                 max_note_chars=note_cap,
                 index_max_bytes=index_cap,
             )
-            await self._awrite_files(files)
+            await self._commit_batch_async(scene_id, files)
             return state
 
     def _distill_payload(self, state: PlaybookState, data: _ConsolidationInputs, scene_id: str, run_id: str | None, budget: int) -> DistillInput:
@@ -1727,7 +1871,7 @@ class SceneMemoryStore:
         state["sections"]["recent_results"] = state["sections"].get("recent_results", [])[-recent_limit:]
         ledger = _parse_entries(self._read_text(entries_file_path(self.memory_root, state["scene_id"])), state["scene_id"])
         final_state, files = _build_consolidation_files(self.memory_root, ledger, state, max_bytes)
-        self._write_files(files)
+        self._commit_batch_sync(state["scene_id"], files)
         return final_state
 
     async def _afinalize_consolidation(self, state: PlaybookState, max_bytes: int, recent_limit: int) -> PlaybookState:
@@ -1735,7 +1879,7 @@ class SceneMemoryStore:
         ledger_path = entries_file_path(self.memory_root, state["scene_id"])
         ledger = _parse_entries(await self._aread_text(ledger_path), state["scene_id"])
         final_state, files = _build_consolidation_files(self.memory_root, ledger, state, max_bytes)
-        await self._awrite_files(files)
+        await self._commit_batch_async(state["scene_id"], files)
         return final_state
 
     def _llm_sections_sync(
@@ -1902,3 +2046,61 @@ class SceneMemoryStore:
     async def ainbox_merge_rate(self, scene_id: str) -> float:
         """Async counterpart of `inbox_merge_rate`."""
         return (await self.ainbox_stats(scene_id))["merge_rate"]
+
+    def entry_stats(self, scene_id: str, *, max_bytes: int = 4_096, max_lines: int = 80) -> list[MemoryEntryStats]:
+        """Return per-entry citation, outcome, status, provenance, and zero-hit stats.
+
+        Covers every ledger entry in `entries.json` plus any active lesson bullet
+        present in `playbook.json` (so injected bullets are never missed). The
+        `injected` flag reflects the prompt-ready injection slices computed with
+        `max_bytes` and `max_lines` (playbook bullets in `sections` format, or
+        `MEMORY.md` note IDs in `index` format); `zero_hit` is `True` only for
+        entries that are currently injected yet have `citation_count == 0`.
+
+        Args:
+            scene_id: Validated scene identifier.
+            max_bytes: Prompt injection byte budget used to compute `injected`.
+            max_lines: Prompt injection line budget used to compute `injected`.
+
+        Returns:
+            List of `MemoryEntryStats` in ledger order (extra playbook bullets
+            sorted after ledger entries).
+
+        Raises:
+            ValueError: If `scene_id` or budgets are invalid.
+        """
+        validate_segment(scene_id, "scene_id")
+        _validate_index_limits(max_bytes, max_lines)
+        with self._lock:
+            self._recover_scene_sync(scene_id)
+            ledger = _parse_entries(self._read_text(entries_file_path(self.memory_root, scene_id)), scene_id)
+            playbook = _parse_playbook_state(self._read_text(playbook_state_file_path(self.memory_root, scene_id)), scene_id)
+            note_ids = sorted(e["memory_id"] for e in ledger["entries"] if is_note_id(e["memory_id"]) and e["status"] == "active")
+            active_notes = self._read_notes_batch_sync(scene_id, note_ids)
+            return build_entry_stats(
+                scene_id=scene_id,
+                ledger=ledger,
+                playbook=playbook,
+                active_notes=active_notes,
+                max_bytes=max_bytes,
+                max_lines=max_lines,
+            )
+
+    async def aentry_stats(self, scene_id: str, *, max_bytes: int = 4_096, max_lines: int = 80) -> list[MemoryEntryStats]:
+        """Async counterpart of `entry_stats`."""
+        validate_segment(scene_id, "scene_id")
+        _validate_index_limits(max_bytes, max_lines)
+        with self._lock:
+            await self._recover_scene_async(scene_id)
+            ledger = _parse_entries(await self._aread_text(entries_file_path(self.memory_root, scene_id)), scene_id)
+            playbook = _parse_playbook_state(await self._aread_text(playbook_state_file_path(self.memory_root, scene_id)), scene_id)
+            note_ids = sorted(e["memory_id"] for e in ledger["entries"] if is_note_id(e["memory_id"]) and e["status"] == "active")
+            active_notes = await self._aread_notes_batch_async(scene_id, note_ids)
+            return build_entry_stats(
+                scene_id=scene_id,
+                ledger=ledger,
+                playbook=playbook,
+                active_notes=active_notes,
+                max_bytes=max_bytes,
+                max_lines=max_lines,
+            )
