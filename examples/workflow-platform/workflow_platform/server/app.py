@@ -14,17 +14,22 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from workflow_platform.executor.runner import WorkflowRunManager
 from workflow_platform.registry import (
     AgentRegistry,
+    ApproverRoleRegistry,
     ToolRegistry,
     default_agent_registry,
+    default_approver_registry,
     default_tool_registry,
 )
 from workflow_platform.server.routes import router
 from workflow_platform.storage import InMemoryStorage, PlatformStorage, PostgresStorage
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Callable
 
+    from fastapi import Request
     from langgraph.checkpoint.base import BaseCheckpointSaver
+
+    from workflow_platform.server.permissions import RequestContext
 
 
 @dataclass(frozen=True)
@@ -43,6 +48,9 @@ def create_app(
     agent_registry: AgentRegistry | None = None,
     tool_registry: ToolRegistry | None = None,
     sse_heartbeat_interval: float = 15.0,
+    approver_registry: ApproverRoleRegistry | None = None,
+    context_resolver: Callable[[Request], RequestContext] | None = None,
+    resume_lease_seconds: float = 60.0,
 ) -> FastAPI:
     """Create the thin FastAPI execution service.
 
@@ -57,6 +65,9 @@ def create_app(
         tool_registry: Optional whitelist business tools.
         sse_heartbeat_interval: Idle seconds before emitting a `: heartbeat` SSE
             comment frame (default 15s; small values allowed for tests).
+        approver_registry: Optional business approver role directory (C1).
+        context_resolver: Optional SSO/OIDC hook resolving `RequestContext` (A).
+        resume_lease_seconds: Seconds before a `resuming` claim lease expires (C2).
 
     Returns:
         Configured `FastAPI` app.
@@ -64,12 +75,14 @@ def create_app(
     cfg = settings or PlatformSettings()
     agents = agent_registry or default_agent_registry()
     tools = tool_registry or default_tool_registry()
+    approvers = approver_registry or default_approver_registry()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         async with AsyncExitStack() as stack:
             active_storage: PlatformStorage = storage or (PostgresStorage(cfg.database_url) if cfg.database_url else InMemoryStorage())
             await active_storage.init()
+            await active_storage.reap_stale_interrupts(lease_seconds=resume_lease_seconds)
             stack.push_async_callback(active_storage.close)
 
             if checkpointer is not None:
@@ -90,6 +103,7 @@ def create_app(
                 agent_registry=agents,
                 tool_registry=tools,
                 heartbeat_interval=sse_heartbeat_interval,
+                resume_lease_seconds=resume_lease_seconds,
             )
             stack.push_async_callback(runner_manager.aclose)
             app.state.storage = active_storage
@@ -106,6 +120,8 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    app.state.approver_registry = approvers
+    app.state.context_resolver = context_resolver
     app.include_router(router)
     return app
 

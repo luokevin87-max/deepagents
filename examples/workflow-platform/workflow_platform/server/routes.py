@@ -23,13 +23,18 @@ from workflow_platform.ir.validate import (
     compute_ir_sha256,
     validate_workflow,
 )
-from workflow_platform.registry import default_approver_registry
-from workflow_platform.server.permissions import require_permission, resolve_request_context
+from workflow_platform.redact import MASK_PLACEHOLDER
+from workflow_platform.server.permissions import (
+    can_handle_approver_role,
+    require_permission,
+    resolve_request_context,
+)
 from workflow_platform.storage.base import DraftConflictError, InterruptConflictError, RunConflictError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
+    from workflow_platform.registry import ApproverRoleRegistry
     from workflow_platform.storage.base import PlatformStorage
 
 router = APIRouter(prefix="/api/v1")
@@ -108,10 +113,21 @@ def _runner(request: Request) -> WorkflowRunManager:
     return cast("WorkflowRunManager", request.app.state.runner)
 
 
+def _approver_registry(request: Request) -> ApproverRoleRegistry:
+    return cast("ApproverRoleRegistry", request.app.state.approver_registry)
+
+
 @router.get("/health")
 async def health() -> dict[str, str]:
     """Health probe endpoint."""
     return {"status": "ok"}
+
+
+@router.get("/me")
+async def get_me(request: Request) -> dict[str, Any]:
+    """Return current caller's `user_id`, `roles`, and `permissions`."""
+    ctx = resolve_request_context(request)
+    return {"user_id": ctx.user_id, "roles": sorted(ctx.roles), "permissions": sorted(ctx.permissions)}
 
 
 @router.get("/registries")
@@ -119,7 +135,7 @@ async def registries(request: Request) -> dict[str, Any]:
     """List registered agent templates and whitelist business tools."""
     agents = request.app.state.agent_registry
     tools = request.app.state.tool_registry
-    return {"agents": agents.catalog(), "tools": tools.catalog(), "approver_roles": default_approver_registry().catalog()}
+    return {"agents": agents.catalog(), "tools": tools.catalog(), "approver_roles": _approver_registry(request).catalog()}
 
 
 def _builtin_template(workflow_id: str) -> dict[str, Any] | None:
@@ -292,10 +308,11 @@ def _run_error_response(exc: WorkflowIRValidationError | RunInputValidationError
 async def start_run(request: Request, workflow_id: str, body: RunStartRequest) -> JSONResponse:
     """Start a background run pinned to an immutable snapshot.
 
-    `mode="draft"` (default) pins the submitted `ir` or stored draft at request time;
-    `mode="published"` pins `version` (or the latest non-deprecated version when omitted)
-    and 404s if no such published version exists.
+    `mode="draft"` (default) pins the submitted `ir` or stored draft at request time and
+    requires `edit`; `mode="published"` requires `run` and pins `version` (or the latest
+    non-deprecated version when omitted) and 404s if no such published version exists.
     """
+    ctx = require_permission(request, "run" if body.mode == "published" else "edit")
     storage = _storage(request)
     version_num: int | None = None
     draft_revision: int | None = None
@@ -317,6 +334,7 @@ async def start_run(request: Request, workflow_id: str, body: RunStartRequest) -
             version=version_num,
             draft_revision=draft_revision,
             workflow_id=workflow_id,
+            created_by=ctx.user_id,
         )
     except (WorkflowIRValidationError, RunInputValidationError) as exc:
         return _run_error_response(exc)
@@ -474,7 +492,7 @@ async def start_module_run(request: Request, module_id: str, body: ModuleRunRequ
     non-deprecated version; explicit `version` accepts an integer or `"v1"` label
     (deprecated snapshots remain executable by explicit pin).
     """
-    require_permission(request, "run")
+    ctx = require_permission(request, "run")
     storage = _storage(request)
     version_item, error = await _resolve_published_version(storage, module_id, body.version)
     if version_item is None:
@@ -487,6 +505,7 @@ async def start_module_run(request: Request, module_id: str, body: ModuleRunRequ
             mode="published",
             version=int(version_item["version"]),
             workflow_id=module_id,
+            created_by=ctx.user_id,
         )
     except (WorkflowIRValidationError, RunInputValidationError) as exc:
         return _run_error_response(exc)
@@ -505,14 +524,37 @@ async def start_module_run(request: Request, module_id: str, body: ModuleRunRequ
     )
 
 
+def _redact_run_detail(detail: dict[str, Any]) -> dict[str, Any]:
+    redacted = dict(detail)
+    for key in ("output", "ir_snapshot", "input_json"):
+        if redacted.get(key) is not None:
+            redacted[key] = MASK_PLACEHOLDER
+    redacted["node_outputs"] = dict.fromkeys(redacted.get("node_outputs") or {}, MASK_PLACEHOLDER)
+    node_states: dict[str, Any] = {}
+    for nid, entry in (redacted.get("node_states") or {}).items():
+        if isinstance(entry, dict) and "output" in entry:
+            node_states[nid] = {**entry, "output": MASK_PLACEHOLDER}
+        else:
+            node_states[nid] = entry
+    redacted["node_states"] = node_states
+    return redacted
+
+
 @router.get("/runs/{run_id}")
 async def get_run(request: Request, run_id: str) -> dict[str, Any]:
-    """Return run status, per-node states, output, and error summary."""
+    """Return run status, per-node states, output, and error summary.
+
+    Callers without any of `run`/`edit`/`approve` receive redacted outputs and IR.
+    """
     run = await _storage(request).get_run(run_id)
     if run is None:
         msg = f"运行记录「{run_id}」不存在"
         raise HTTPException(status_code=404, detail=msg)
-    return _runner(request).run_detail_payload(run)
+    detail = _runner(request).run_detail_payload(run)
+    ctx = resolve_request_context(request)
+    if not (ctx.permissions & {"run", "edit", "approve"}):
+        return _redact_run_detail(detail)
+    return detail
 
 
 @router.get("/interrupts")
@@ -522,10 +564,18 @@ async def list_interrupts(
     run_id: str | None = None,
     approver_role: str | None = None,
 ) -> dict[str, Any]:
-    """List approval todos; defaults to `status="pending"` (`status=all` for all)."""
+    """List approval todos visible to caller's approver roles (`status=all` for all)."""
     effective_status = None if status in (None, "", "all") else status
     items = await _storage(request).list_interrupts(status=effective_status, run_id=run_id, approver_role=approver_role)
-    return {"interrupts": items}
+    ctx = resolve_request_context(request)
+    registry = _approver_registry(request)
+    visible = [
+        item
+        for item in items
+        if (approver_role is None or item.get("approver_role") == approver_role)
+        and can_handle_approver_role(ctx, str(item.get("approver_role") or ""), registry)
+    ]
+    return {"interrupts": visible}
 
 
 @router.get("/runs/{run_id}/interrupts")
@@ -538,11 +588,13 @@ async def list_run_interrupts(request: Request, run_id: str) -> dict[str, Any]:
     return {"interrupts": items}
 
 
-@router.post("/runs/{run_id}/interrupts/{interrupt_id}/resume")
-async def resume_interrupt(request: Request, run_id: str, interrupt_id: str, body: ResumeRequest) -> JSONResponse:
-    """Resume an interrupted run once; idempotent for repeated same `request_id`."""
-    if body.decision not in ("approve", "reject"):
-        return JSONResponse(status_code=400, content={"detail": "decision 必须是 approve 或 reject"})
+async def _execute_resume(
+    request: Request,
+    run_id: str,
+    interrupt_id: str,
+    body: ResumeRequest,
+    actor_id: str,
+) -> JSONResponse:
     try:
         result = await _runner(request).resume_run(
             run_id,
@@ -550,6 +602,7 @@ async def resume_interrupt(request: Request, run_id: str, interrupt_id: str, bod
             decision=body.decision,
             comment=body.comment,
             request_id=body.request_id,
+            actor_id=actor_id,
         )
     except KeyError:
         return JSONResponse(status_code=404, content={"detail": f"运行或审批待办不存在: run={run_id}, interrupt={interrupt_id}"})
@@ -560,6 +613,22 @@ async def resume_interrupt(request: Request, run_id: str, interrupt_id: str, bod
     except (RuntimeError, TypeError) as exc:
         return JSONResponse(status_code=500, content={"detail": str(exc)})
     return JSONResponse(status_code=200, content=result)
+
+
+@router.post("/runs/{run_id}/interrupts/{interrupt_id}/resume")
+async def resume_interrupt(request: Request, run_id: str, interrupt_id: str, body: ResumeRequest) -> JSONResponse:
+    """Resume an interrupted run once; 404 before 403 so state cannot be probed by outsiders."""
+    if body.decision not in ("approve", "reject"):
+        return JSONResponse(status_code=400, content={"detail": "decision 必须是 approve 或 reject"})
+    storage = _storage(request)
+    run = await storage.get_run(run_id)
+    interrupt_record = await storage.get_interrupt(interrupt_id)
+    if run is None or interrupt_record is None or interrupt_record.get("run_id") != run_id:
+        return JSONResponse(status_code=404, content={"detail": f"运行或审批待办不存在: run={run_id}, interrupt={interrupt_id}"})
+    ctx = resolve_request_context(request)
+    if not can_handle_approver_role(ctx, str(interrupt_record.get("approver_role") or ""), _approver_registry(request)):
+        return JSONResponse(status_code=403, content={"detail": f"当前用户无该审批角色的处理权限: {interrupt_record.get('approver_role')}"})
+    return await _execute_resume(request, run_id, interrupt_id, body, ctx.user_id)
 
 
 async def _sse_frames(runner: WorkflowRunManager, run_id: str, after_seq: int) -> AsyncIterator[str]:
@@ -573,7 +642,10 @@ async def _sse_frames(runner: WorkflowRunManager, run_id: str, after_seq: int) -
 
 @router.post("/runs/{run_id}/cancel")
 async def cancel_run(request: Request, run_id: str) -> JSONResponse:
-    """Cancel a running or approval-paused run; 409 on already-finished runs."""
+    """Cancel a running or approval-paused run (requires `run` or `edit`); 409 when finished."""
+    ctx = resolve_request_context(request)
+    if not (ctx.permissions & {"run", "edit"}):
+        return JSONResponse(status_code=403, content={"detail": f"无取消运行权限 (需要 run 或 edit 权限, 当前用户: {ctx.user_id})"})
     try:
         result = await _runner(request).cancel_run(run_id)
     except KeyError:

@@ -2,13 +2,58 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 
 def utc_now_iso() -> str:
     """Return current UTC timestamp as ISO-8601 string."""
     return datetime.now(UTC).isoformat()
+
+
+def parse_timestamp(value: object) -> datetime | None:
+    """Parse a datetime or ISO-8601 string into a timezone-aware UTC datetime."""
+    parsed: datetime | None = None
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip())
+        except ValueError:
+            return None
+    if parsed is None:
+        return None
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+def lease_expired(resume_started_at: object, *, lease_seconds: float) -> bool:
+    """Return True when a `resuming` lease is missing or older than `lease_seconds`."""
+    started = parse_timestamp(resume_started_at)
+    if started is None:
+        return True
+    cutoff = datetime.now(UTC) - timedelta(seconds=lease_seconds)
+    return started <= cutoff
+
+
+def assert_interrupt_claimable(record: dict[str, Any], *, request_id: str | None, lease_seconds: float) -> bool:
+    """Validate interrupt claim state; return True if already idempotently resolved.
+
+    Raises:
+        InterruptConflictError: On conflicting request_id, fresh resuming lease, or cancelled status.
+    """
+    status = record.get("status")
+    if status == "resolved":
+        if request_id and record.get("request_id") == request_id:
+            return True
+        msg = "该审批待办已处理, 不能重复提交不同请求"
+        raise InterruptConflictError(msg)
+    if status == "cancelled":
+        msg = "该审批待办已取消, 不能恢复执行"
+        raise InterruptConflictError(msg)
+    if status == "resuming" and not lease_expired(record.get("resume_started_at"), lease_seconds=lease_seconds):
+        msg = "该审批待办正在恢复执行中, 请稍后再试"
+        raise InterruptConflictError(msg)
+    return False
 
 
 class DraftConflictError(RuntimeError):
@@ -148,16 +193,33 @@ class PlatformStorage(Protocol):
         decision: str,
         comment: str,
         request_id: str | None,
+        lease_seconds: float = 60.0,
     ) -> tuple[dict[str, Any] | None, bool]:
-        """Atomically transition `pending` -> `resuming`; idempotent for same `request_id`."""
+        """Atomically transition `pending` (or expired `resuming`) -> `resuming`.
+
+        Idempotent `(record, False)` on same non-null `request_id` once `resolved`;
+        raises `InterruptConflictError` on fresh `resuming` lease, `cancelled`, or
+        `resolved` with a different `request_id`.
+        """
         ...
 
-    async def complete_interrupt(self, interrupt_id: str, *, decision: str, comment: str) -> dict[str, Any] | None:
-        """Mark a claimed interrupt `resolved` with its decision and comment."""
+    async def complete_interrupt(
+        self,
+        interrupt_id: str,
+        *,
+        decision: str,
+        comment: str,
+        resolved_by: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Mark a claimed interrupt `resolved` and record first non-null `resolved_by`."""
         ...
 
     async def release_interrupt(self, interrupt_id: str, *, error: str) -> None:
         """Roll back a failed resume claim back to `pending` with error note."""
+        ...
+
+    async def reap_stale_interrupts(self, *, lease_seconds: float = 60.0) -> int:
+        """Reset `resuming` interrupts with expired leases back to `pending`; return count."""
         ...
 
     async def cancel_pending_interrupts(self, run_id: str) -> list[dict[str, Any]]:

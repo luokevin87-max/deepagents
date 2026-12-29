@@ -53,7 +53,8 @@ CREATE TABLE IF NOT EXISTS runs (
     mode TEXT NOT NULL DEFAULT 'draft',
     version INTEGER,
     draft_revision INTEGER,
-    ir_sha256 TEXT
+    ir_sha256 TEXT,
+    created_by TEXT
 );
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS ir_snapshot JSONB;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS interrupt_id TEXT;
@@ -62,6 +63,7 @@ ALTER TABLE runs ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'draft';
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS version INTEGER;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS draft_revision INTEGER;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS ir_sha256 TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS created_by TEXT;
 CREATE TABLE IF NOT EXISTS run_events (
     run_id TEXT NOT NULL,
     seq BIGINT NOT NULL,
@@ -85,9 +87,15 @@ CREATE TABLE IF NOT EXISTS interrupts (
     resume_started_at TIMESTAMPTZ,
     resume_error TEXT,
     created_at TIMESTAMPTZ NOT NULL,
-    resolved_at TIMESTAMPTZ
+    resolved_at TIMESTAMPTZ,
+    resolved_by TEXT,
+    kind TEXT NOT NULL DEFAULT 'approval',
+    created_by TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_interrupts_status_run ON interrupts (status, run_id);
+ALTER TABLE interrupts ADD COLUMN IF NOT EXISTS resolved_by TEXT;
+ALTER TABLE interrupts ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'approval';
+ALTER TABLE interrupts ADD COLUMN IF NOT EXISTS created_by TEXT;
 """
 
 _INSERT_DRAFT_SQL = (
@@ -102,13 +110,13 @@ _SELECT_DRAFTS_ALL_SQL = "SELECT workflow_id, title, draft_ir, revision, updated
 _INSERT_RUN_SQL = (
     "INSERT INTO runs (run_id, thread_id, workflow_id, status, input_json, output_json, "
     "error, node_states, started_at, finished_at, ir_snapshot, interrupt_id, updated_at, "
-    "mode, version, draft_revision, ir_sha256) "
-    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+    "mode, version, draft_revision, ir_sha256, created_by) "
+    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 _SELECT_RUN_SQL = (
     "SELECT run_id, thread_id, workflow_id, status, input_json, output_json, error, node_states, "
-    "started_at, finished_at, ir_snapshot, interrupt_id, updated_at, mode, version, draft_revision, ir_sha256 "
-    "FROM runs WHERE run_id=%s"
+    "started_at, finished_at, ir_snapshot, interrupt_id, updated_at, mode, version, draft_revision, ir_sha256, "
+    "created_by FROM runs WHERE run_id=%s"
 )
 _INSERT_VERSION_SQL = (
     "INSERT INTO workflow_versions (workflow_id, version, title, ir_snapshot, ir_sha256, published_by, published_at, "
@@ -153,6 +161,9 @@ def _version_row(row: tuple[Any, ...]) -> dict[str, Any]:
     }
 
 
+_RUN_CREATED_BY_INDEX = 17
+
+
 def _run_row(row: tuple[Any, ...]) -> dict[str, Any]:
     return {
         "run_id": row[0],
@@ -172,6 +183,7 @@ def _run_row(row: tuple[Any, ...]) -> dict[str, Any]:
         "version": row[14],
         "draft_revision": row[15],
         "ir_sha256": row[16],
+        "created_by": row[_RUN_CREATED_BY_INDEX] if len(row) > _RUN_CREATED_BY_INDEX else None,
     }
 
 
@@ -413,6 +425,7 @@ class PostgresStorage(PostgresInterruptMixin):
                     record.get("version"),
                     record.get("draft_revision"),
                     record.get("ir_sha256"),
+                    record.get("created_by") or "local-user",
                 ),
             )
             conn.commit()

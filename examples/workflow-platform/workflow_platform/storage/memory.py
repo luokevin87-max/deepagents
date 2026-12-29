@@ -6,7 +6,12 @@ import asyncio
 import copy
 from typing import Any
 
-from workflow_platform.storage.base import DraftConflictError, InterruptConflictError, utc_now_iso
+from workflow_platform.storage.base import (
+    DraftConflictError,
+    assert_interrupt_claimable,
+    lease_expired,
+    utc_now_iso,
+)
 
 
 class InMemoryStorage:
@@ -218,10 +223,17 @@ class InMemoryStorage:
             return copy.deepcopy(items)
 
     async def create_interrupt(self, record: dict[str, Any]) -> dict[str, Any]:
-        """Insert a new interrupt record (defaults status to `pending`)."""
+        """Insert a new interrupt record preserving `kind`, `created_by`, and defaults."""
         async with self._lock:
             item = copy.deepcopy(record)
             item.setdefault("status", "pending")
+            item.setdefault("kind", "approval")
+            item.setdefault("created_by", record.get("created_by"))
+            item.setdefault("resolved_by", None)
+            item.setdefault("resume_started_at", None)
+            item.setdefault("resume_error", None)
+            item.setdefault("resolved_at", None)
+            item.setdefault("request_id", None)
             self._interrupts[record["interrupt_id"]] = item
             return copy.deepcopy(item)
 
@@ -257,20 +269,15 @@ class InMemoryStorage:
         decision: str,
         comment: str,
         request_id: str | None,
+        lease_seconds: float = 60.0,
     ) -> tuple[dict[str, Any] | None, bool]:
-        """Atomically claim a `pending` interrupt with same-`request_id` idempotency."""
+        """Atomically claim `pending` or lease-expired `resuming` with idempotency."""
         async with self._lock:
             record = self._interrupts.get(interrupt_id)
             if record is None:
                 return None, False
-            if record["status"] == "resolved":
-                if request_id is not None and record.get("request_id") == request_id:
-                    return copy.deepcopy(record), False
-                msg = "该审批待办已处理, 不能重复提交不同请求"
-                raise InterruptConflictError(msg)
-            if record["status"] != "pending":
-                msg = f"该审批待办当前状态为 {record['status']}, 正在处理或已取消, 请稍后刷新"
-                raise InterruptConflictError(msg)
+            if assert_interrupt_claimable(record, request_id=request_id, lease_seconds=lease_seconds):
+                return copy.deepcopy(record), False
             record.update(
                 status="resuming",
                 decision=decision,
@@ -281,13 +288,22 @@ class InMemoryStorage:
             )
             return copy.deepcopy(record), True
 
-    async def complete_interrupt(self, interrupt_id: str, *, decision: str, comment: str) -> dict[str, Any] | None:
-        """Mark interrupt `resolved` after successful graph advance."""
+    async def complete_interrupt(
+        self,
+        interrupt_id: str,
+        *,
+        decision: str,
+        comment: str,
+        resolved_by: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Mark interrupt `resolved` and keep first non-null `resolved_by`."""
         async with self._lock:
             record = self._interrupts.get(interrupt_id)
             if record is None:
                 return None
             record.update(status="resolved", decision=decision, comment=comment, resolved_at=utc_now_iso())
+            if resolved_by is not None and not record.get("resolved_by"):
+                record["resolved_by"] = resolved_by
             return copy.deepcopy(record)
 
     async def release_interrupt(self, interrupt_id: str, *, error: str) -> None:
@@ -296,6 +312,18 @@ class InMemoryStorage:
             record = self._interrupts.get(interrupt_id)
             if record is not None and record["status"] == "resuming":
                 record.update(status="pending", resume_started_at=None, resume_error=error)
+
+    async def reap_stale_interrupts(self, *, lease_seconds: float = 60.0) -> int:
+        """Reap expired `resuming` records back to `pending` and return reaped count."""
+        async with self._lock:
+            reaped = 0
+            for record in self._interrupts.values():
+                if record.get("status") == "resuming" and lease_expired(record.get("resume_started_at"), lease_seconds=lease_seconds):
+                    record["status"] = "pending"
+                    record["resume_started_at"] = None
+                    record["resume_error"] = record.get("resume_error") or "恢复租约超时, 已自动回收为待审批"
+                    reaped += 1
+            return reaped
 
     async def cancel_pending_interrupts(self, run_id: str) -> list[dict[str, Any]]:
         """Mark `pending`/`resuming` interrupts of `run_id` as `cancelled` atomically."""
