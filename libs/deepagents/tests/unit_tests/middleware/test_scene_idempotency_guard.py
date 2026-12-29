@@ -55,7 +55,7 @@ def _tree_bytes(root: Path) -> dict[str, bytes]:
     base = root / "memory"
     if not base.exists():
         return {}
-    return {str(p.relative_to(base)): p.read_bytes() for p in sorted(base.rglob("*")) if p.is_file()}
+    return {p.relative_to(base).as_posix(): p.read_bytes() for p in sorted(base.rglob("*")) if p.is_file()}
 
 
 def _read_store_json(backend: FilesystemBackend, path: str) -> dict[str, Any]:
