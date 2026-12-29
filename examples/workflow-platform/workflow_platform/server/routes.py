@@ -11,7 +11,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from workflow_platform.executor.runner import RunInputValidationError, WorkflowRunManager
-from workflow_platform.ir.schema import WorkflowIRValidationError
+from workflow_platform.ir.schema import ValidationReport, WorkflowIRValidationError
+from workflow_platform.ir.subgraph import load_subgraph_snapshots
 from workflow_platform.ir.template_data import (
     CONDITION_INVOICE_TEMPLATE_IR,
     INVOICE_APPROVAL_TEMPLATE_IR,
@@ -246,17 +247,37 @@ async def _resolve_ir_for_validation(request: Request, workflow_id: str, body: V
     raise HTTPException(status_code=404, detail=msg)
 
 
+async def _validate_with_subgraphs(
+    request: Request,
+    ir: dict[str, Any],
+) -> tuple[ValidationReport, dict[str, dict[int, dict[str, Any]]]]:
+    """Validate IR with preloaded pinned subgraph version closure."""
+    subgraph_versions = await load_subgraph_snapshots(ir, _storage(request))
+    report = validate_workflow(
+        ir,
+        agent_registry=request.app.state.agent_registry,
+        tool_registry=request.app.state.tool_registry,
+        subgraph_versions=subgraph_versions,
+    )
+    return report, subgraph_versions
+
+
 @router.post("/workflows/{workflow_id}/validate")
 async def validate_ir(request: Request, workflow_id: str, body: ValidateRequest) -> JSONResponse:
     """Validate IR and return Chinese report, `ir_sha256`, and variable catalog."""
     ir = await _resolve_ir_for_validation(request, workflow_id, body)
     agents = request.app.state.agent_registry
     tools = request.app.state.tool_registry
-    report = validate_workflow(ir, agent_registry=agents, tool_registry=tools)
+    report, subgraph_versions = await _validate_with_subgraphs(request, ir)
     payload = report.model_dump(mode="json")
     payload["ir_sha256"] = compute_ir_sha256(ir)
     try:
-        payload["variable_catalog"] = build_variable_catalog(ir, agent_registry=agents, tool_registry=tools)
+        payload["variable_catalog"] = build_variable_catalog(
+            ir,
+            agent_registry=agents,
+            tool_registry=tools,
+            subgraph_versions=subgraph_versions,
+        )
     except Exception:  # noqa: BLE001 — catalog optional on malformed IR
         payload["variable_catalog"] = {}
     return JSONResponse(status_code=200, content=payload)
@@ -374,7 +395,7 @@ async def publish_workflow(request: Request, workflow_id: str, body: PublishRequ
         msg = f"草稿已被他人修改 (当前 revision={draft['revision']}, 期望 {body.expected_revision}), 请刷新合并后再发布"
         return JSONResponse(status_code=409, content={"detail": msg})
     ir = draft["draft_ir"]
-    report = validate_workflow(ir, agent_registry=request.app.state.agent_registry, tool_registry=request.app.state.tool_registry)
+    report, _ = await _validate_with_subgraphs(request, ir)
     ir_sha256 = compute_ir_sha256(ir)
     report_dict = report.model_dump(mode="json")
     if not report.valid:

@@ -11,13 +11,14 @@ from jsonschema import ValidationError as JsonSchemaError, validate as jsonschem
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.errors import GraphBubbleUp
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import interrupt
+from langgraph.types import Overwrite, interrupt
 from typing_extensions import TypedDict
 
 from workflow_platform.ir.approval import APPROVAL_HANDLES, build_payload_for_node, build_payload_mapping
 from workflow_platform.ir.condition import DEFAULT_HANDLE, choose_branch_handle
 from workflow_platform.ir.dominator import compute_dominators
-from workflow_platform.ir.schema import WorkflowIR, WorkflowIRValidationError
+from workflow_platform.ir.schema import ValidationIssue, ValidationReport, WorkflowIR, WorkflowIRValidationError
+from workflow_platform.ir.subgraph import VersionLookup, lookup_subgraph_version
 from workflow_platform.ir.validate import validate_workflow
 from workflow_platform.ir.values import resolve_flow_value
 from workflow_platform.registry import (
@@ -32,7 +33,7 @@ if TYPE_CHECKING:
     from langgraph.graph.state import CompiledStateGraph
 
     from workflow_platform.ir.schema import IREdge, IRNode
-    from workflow_platform.registry import AgentRegistry, ToolRegistry
+    from workflow_platform.registry import AgentRegistry, ApproverRoleRegistry, ToolRegistry
 
 NodeEventCallback = Callable[[dict[str, Any]], Awaitable[None]]
 _DEFAULT_NODE_TIMEOUT = 60.0
@@ -51,6 +52,12 @@ class WorkflowState(TypedDict):
     node_outputs: Annotated[dict[str, Any], _merge_node_outputs]
     meta: dict[str, Any]
     result: dict[str, Any]
+
+
+class _SubgraphOutputState(TypedDict):
+    """Only channel a mounted subgraph writes back to its parent state."""
+
+    node_outputs: dict[str, Any]
 
 
 class NodeExecutionError(RuntimeError):
@@ -92,18 +99,33 @@ async def _run_tool_node(node: IRNode, state: WorkflowState, start_id: str, tool
     return await tool.run(resolved)
 
 
-def _run_approval_node(node: IRNode, state: WorkflowState, start_id: str, payload_mapping: Mapping[str, list[str]]) -> dict[str, Any]:
+def _run_approval_node(
+    node: IRNode,
+    state: WorkflowState,
+    start_id: str,
+    payload_mapping: Mapping[str, list[str]],
+    subgraph_context: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Pause via LangGraph `interrupt` and return resume decision/comment output."""
     role = str(node.config.get("approver_role") or "")
-    resume = interrupt(
-        {
-            "kind": "approval",
-            "node_id": node.id,
-            "title": node.display_name(),
-            "approver_role": role,
-            "payload": build_payload_for_node(payload_mapping, state, start_id),
-        }
-    )
+    payload: dict[str, Any] = {
+        "kind": "approval",
+        "node_id": node.id,
+        "title": node.display_name(),
+        "approver_role": role,
+        "payload": build_payload_for_node(payload_mapping, state, start_id),
+    }
+    if subgraph_context is not None:
+        payload.update(
+            {
+                "inner_node_id": node.id,
+                "subgraph_node_id": subgraph_context.get("root_node_id"),
+                "subgraph_node_path": list(subgraph_context.get("path") or ()),
+                "subgraph_workflow_id": subgraph_context.get("workflow_id"),
+                "subgraph_version": subgraph_context.get("version"),
+            }
+        )
+    resume = interrupt(payload)
     decision = resume.get("decision") if isinstance(resume, Mapping) else None
     comment = resume.get("comment", "") if isinstance(resume, Mapping) else ""
     allowed = node.config.get("allowed_decisions", list(APPROVAL_HANDLES))
@@ -121,6 +143,7 @@ async def _compute_node(
     agents: AgentRegistry,
     tools: ToolRegistry,
     approval_mapping: Mapping[str, list[str]] | None = None,
+    subgraph_context: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     if node.type == "start":
         return dict(state.get("inputs") or {})
@@ -135,7 +158,7 @@ async def _compute_node(
         mapping = node.config.get(key)
         resolved = _resolve_mapping(mapping if isinstance(mapping, Mapping) else {}, state, start_id)
         return {"__end_outputs__": resolved} if node.type == "end" else resolved
-    return _run_approval_node(node, state, start_id, approval_mapping or {})
+    return _run_approval_node(node, state, start_id, approval_mapping or {}, subgraph_context)
 
 
 def _node_timeout(node: IRNode, agents: AgentRegistry, tools: ToolRegistry) -> float:
@@ -159,6 +182,7 @@ def _wrap_node(
     tools: ToolRegistry,
     on_event: NodeEventCallback | None,
     approval_mapping: Mapping[str, list[str]] | None = None,
+    subgraph_context: Mapping[str, Any] | None = None,
 ) -> Callable[[WorkflowState], Awaitable[dict[str, Any]]]:
     timeout = _node_timeout(node, agents, tools)
     emitted_start = False
@@ -179,7 +203,10 @@ def _wrap_node(
                 }
             )
         try:
-            raw = await asyncio.wait_for(_compute_node(node, state, start_id, agents, tools, approval_mapping), timeout=timeout)
+            raw = await asyncio.wait_for(
+                _compute_node(node, state, start_id, agents, tools, approval_mapping, subgraph_context),
+                timeout=timeout,
+            )
         except GraphBubbleUp:
             raise
         except Exception as exc:
@@ -284,13 +311,180 @@ def _approval_payload_mappings(ir: WorkflowIR, agents: AgentRegistry, tools: Too
     }
 
 
+def _wrap_child_event_sink(
+    node: IRNode,
+    context: Mapping[str, Any],
+    outer_sink: NodeEventCallback | None,
+) -> NodeEventCallback | None:
+    """Translate inner node callbacks into root-level `subgraph` node events."""
+    if outer_sink is None:
+        return None
+    root_id = str(context["root_node_id"])
+    root_title = str(context.get("root_title") or root_id)
+    path = list(context.get("path") or ())
+
+    async def forward(event: dict[str, Any]) -> None:
+        kind = str(event.get("kind") or "")
+        base: dict[str, Any] = {
+            "node_id": root_id,
+            "subgraph_node_id": root_id,
+            "inner_node_id": node.id,
+            "subgraph_node_path": path,
+            "title": root_title,
+            "node_type": "subgraph",
+        }
+        if kind == "node.started":
+            await outer_sink({**base, "kind": "node.started"})
+        elif kind == "node.failed":
+            await outer_sink({**base, "kind": "node.failed", "error": event.get("error")})
+        elif kind == "node.completed" and node.type == "end":
+            update = {**base, "kind": "node.completed", "output": event.get("output")}
+            if "duration_ms" in event:
+                update["duration_ms"] = event["duration_ms"]
+            await outer_sink(update)
+        elif kind == "node.completed":
+            await outer_sink({**base, "kind": "node.progress", "inner_title": node.display_name()})
+
+    return forward
+
+
+def _unique_internal_id(ir: WorkflowIR, base: str) -> str:
+    used = {node.id for node in ir.nodes}
+    candidate = base
+    counter = 1
+    while candidate in used:
+        counter += 1
+        candidate = f"{base}_{counter}"
+    return candidate
+
+
+def _make_subgraph_adapter(
+    context: Mapping[str, Any],
+    child_input_schema: Mapping[str, Any],
+) -> Callable[[WorkflowState], Awaitable[dict[str, Any]]]:
+    """Resolve parent `input_mapping` and isolate child `inputs`/`node_outputs`."""
+    raw_mapping = context.get("input_mapping")
+    mapping = raw_mapping if isinstance(raw_mapping, Mapping) else {}
+    parent_start_id = str(context.get("parent_start_id") or "")
+
+    async def adapt_inputs(state: WorkflowState) -> dict[str, Any]:
+        resolved = _resolve_mapping(mapping, state, parent_start_id)
+        try:
+            jsonschema_validate(instance=resolved, schema=child_input_schema)
+        except JsonSchemaError as exc:
+            msg = f"子流程入参不符合目标 input_schema 要求: {exc.message}"
+            cause = ValueError(msg)
+            raise NodeExecutionError(str(context["mount_node_id"]), str(context.get("root_title") or ""), cause) from exc
+        return {"inputs": resolved, "node_outputs": Overwrite(value={}), "result": {}}
+
+    return adapt_inputs
+
+
+def _make_subgraph_exit(
+    context: Mapping[str, Any],
+) -> Callable[[WorkflowState], Awaitable[dict[str, Any]]]:
+    """Expose only the child `result` under the direct parent subgraph node id."""
+
+    async def collect_output(state: WorkflowState) -> dict[str, Any]:
+        result = state.get("result")
+        output = dict(result) if isinstance(result, Mapping) else {}
+        return {"node_outputs": Overwrite(value={str(context["mount_node_id"]): output})}
+
+    return collect_output
+
+
+def _child_context_for_mount(
+    node: IRNode,
+    ir: WorkflowIR,
+    parent_context: Mapping[str, Any] | None,
+    target_wf_id: str,
+    pin: int,
+) -> dict[str, Any]:
+    """Build recursive context preserving root-level node identity and target pin."""
+    root_id = str(parent_context["root_node_id"]) if parent_context else node.id
+    root_title = str(parent_context["root_title"]) if parent_context else node.display_name()
+    prior_path = list(parent_context.get("path") or ()) if parent_context else []
+    return {
+        "root_node_id": root_id,
+        "root_title": root_title,
+        "mount_node_id": node.id,
+        "path": [*prior_path, node.id],
+        "workflow_id": str(parent_context.get("workflow_id")) if parent_context else target_wf_id,
+        "version": parent_context.get("version") if parent_context else pin,
+        "input_mapping": node.config.get("input_mapping") or {},
+        "parent_start_id": next((n.id for n in ir.nodes if n.type == "start"), ""),
+    }
+
+
+def _copy_snapshot_map(subgraph_versions: Mapping[str, Mapping[int, Mapping[str, Any]]] | None) -> dict[str, dict[int, Mapping[str, Any]]]:
+    if subgraph_versions is None:
+        return {}
+    return {wf_id: dict(versions) for wf_id, versions in subgraph_versions.items()}
+
+
+def _compile_subgraph_mount(
+    node: IRNode,
+    *,
+    agents: AgentRegistry,
+    tools: ToolRegistry,
+    approver_registry: ApproverRoleRegistry | None,
+    on_node_event: NodeEventCallback | None,
+    context: Mapping[str, Any],
+    snapshots: dict[str, dict[int, Mapping[str, Any]]],
+    version_lookup: VersionLookup | None,
+    check_deprecated: bool,
+) -> CompiledStateGraph[Any, Any, Any, Any]:
+    """Compile target pin IR and return child compiled with inherited checkpointer."""
+    target_wf_id = str(node.config.get("target_workflow_id") or "").strip()
+    pin = cast("int", node.config["target_version"])
+    snapshot = lookup_subgraph_version(snapshots, target_wf_id, pin, version_lookup)
+    if snapshot is None:
+        report = ValidationReport(
+            valid=False,
+            issues=[
+                ValidationIssue(
+                    code="subgraph_version_not_found",
+                    node_id=node.id,
+                    field_path="config.target_version",
+                    message_zh=f"子流程「{node.display_name()}」目标版本 {target_wf_id} v{pin} 快照不存在, 无法编译",
+                )
+            ],
+        )
+        raise WorkflowIRValidationError(report)
+    snapshots.setdefault(target_wf_id, {})[pin] = snapshot
+    raw_child_ir = snapshot.get("ir_snapshot", snapshot)
+    child_ir = raw_child_ir if isinstance(raw_child_ir, WorkflowIR) else WorkflowIR.model_validate(dict(raw_child_ir))
+    return compile_workflow(
+        child_ir,
+        agent_registry=agents,
+        tool_registry=tools,
+        approver_registry=approver_registry,
+        checkpointer=None,
+        on_node_event=on_node_event,
+        subgraph_versions=snapshots,
+        version_lookup=version_lookup,
+        check_deprecated=check_deprecated,
+        _subgraph_context={**context, "child_input_schema": child_ir.input_schema},
+    )
+
+
+def _subgraph_boundary_ids(ir: WorkflowIR) -> tuple[str, str]:
+    """Reserve non-colliding internal adapter and exit node ids."""
+    return _unique_internal_id(ir, "__subgraph_input__"), _unique_internal_id(ir, "__subgraph_output__")
+
+
 def compile_workflow(
     ir_input: WorkflowIR | Mapping[str, Any],
     *,
     agent_registry: AgentRegistry | None = None,
     tool_registry: ToolRegistry | None = None,
-    checkpointer: BaseCheckpointSaver | None = None,
+    approver_registry: ApproverRoleRegistry | None = None,
+    checkpointer: BaseCheckpointSaver | bool | None = None,
     on_node_event: NodeEventCallback | None = None,
+    subgraph_versions: Mapping[str, Mapping[int, Mapping[str, Any]]] | None = None,
+    version_lookup: VersionLookup | None = None,
+    check_deprecated: bool = True,
+    _subgraph_context: Mapping[str, Any] | None = None,
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
     """Validate and compile Workflow IR into a checkpointer-backed StateGraph.
 
@@ -298,44 +492,106 @@ def compile_workflow(
         ir_input: `WorkflowIR` or mapping of the flat DAG.
         agent_registry: Pre-registered agent templates for `agent` nodes.
         tool_registry: Whitelist-registered business tools for `tool` nodes.
-        checkpointer: Checkpointer instance; defaults to in-memory `MemorySaver`.
-        on_node_event: Optional async callback receiving `node.started`,
-            `node.completed`, and `node.failed` events in real time.
+        approver_registry: Optional approver role registry for validation.
+        checkpointer: Root checkpointer (defaults to `MemorySaver`); `False` is also
+            accepted. Mounted subgraphs always compile with `checkpointer=None` so
+            they inherit the outer checkpointer (LangGraph 1.3.6 measured: passing
+            `False` disables checkpoint inheritance and re-runs pre-interrupt nodes).
+        on_node_event: Optional async callback receiving node lifecycle events.
+        subgraph_versions: Preloaded `{workflow_id: {pin_version: version_item}}`.
+        version_lookup: Optional synchronous lookup for additional pin snapshots.
+        check_deprecated: Reject deprecated pin versions on new compile (False on resume).
 
     Returns:
         Compiled LangGraph `StateGraph` ready for `ainvoke`/`astream`.
 
     Raises:
-        WorkflowIRValidationError: If IR fails structural or semantic validation.
+        WorkflowIRValidationError: If IR or pinned subgraph closure fails validation.
     """
     agents = agent_registry or default_agent_registry()
     tools = tool_registry or default_tool_registry()
-    report = validate_workflow(ir_input, agent_registry=agents, tool_registry=tools)
+    has_subgraph = any(
+        isinstance(n, Mapping) and n.get("type") == "subgraph"
+        for n in (ir_input.nodes if isinstance(ir_input, WorkflowIR) else ir_input.get("nodes", []))
+    )
+    effective_versions: Mapping[str, Mapping[int, Mapping[str, Any]]] | None = subgraph_versions
+    if effective_versions is None and version_lookup is None and has_subgraph:
+        effective_versions = {}
+    report = validate_workflow(
+        ir_input,
+        agent_registry=agents,
+        tool_registry=tools,
+        approver_registry=approver_registry,
+        subgraph_versions=effective_versions,
+        version_lookup=version_lookup,
+        check_deprecated=check_deprecated,
+    )
     if not report.valid:
         raise WorkflowIRValidationError(report)
     ir = ir_input if isinstance(ir_input, WorkflowIR) else WorkflowIR.model_validate(dict(ir_input))
     start_node = next(node for node in ir.nodes if node.type == "start")
+    snapshots = _copy_snapshot_map(subgraph_versions)
 
     approval_mappings = _approval_payload_mappings(ir, agents, tools)
-    builder: Any = StateGraph(cast("Any", WorkflowState))
+    builder: Any = (
+        StateGraph(cast("Any", WorkflowState), output_schema=cast("Any", _SubgraphOutputState))
+        if _subgraph_context is not None
+        else StateGraph(cast("Any", WorkflowState))
+    )
     for node in ir.nodes:
+        if node.type == "subgraph":
+            mount_context = _child_context_for_mount(
+                node, ir, _subgraph_context, str(node.config["target_workflow_id"]), int(node.config["target_version"])
+            )
+            child_graph = _compile_subgraph_mount(
+                node,
+                agents=agents,
+                tools=tools,
+                approver_registry=approver_registry,
+                on_node_event=on_node_event,
+                context=mount_context,
+                snapshots=snapshots,
+                version_lookup=version_lookup,
+                check_deprecated=check_deprecated,
+            )
+            builder.add_node(node.id, child_graph)
+            continue
+        node_event_sink = _wrap_child_event_sink(node, _subgraph_context, on_node_event) if _subgraph_context is not None else on_node_event
         runner = _wrap_node(
             node,
             start_id=start_node.id,
             agents=agents,
             tools=tools,
-            on_event=on_node_event,
+            on_event=node_event_sink,
             approval_mapping=approval_mappings.get(node.id),
+            subgraph_context=_subgraph_context,
         )
         builder.add_node(node.id, runner)
+    if _subgraph_context is not None:
+        adapter_id, exit_id = _subgraph_boundary_ids(ir)
+        child_schema = _subgraph_context.get("child_input_schema")
+        schema_map = child_schema if isinstance(child_schema, Mapping) else {}
+        builder.add_node(adapter_id, _make_subgraph_adapter(_subgraph_context, schema_map))
+        builder.add_node(exit_id, _make_subgraph_exit(_subgraph_context))
+        builder.add_edge(START, adapter_id)
+        _wire_graph_edges(builder, ir, start_node.id, start_source=adapter_id, end_target=exit_id)
+        builder.add_edge(exit_id, END)
+        return builder.compile(checkpointer=None)
     _wire_graph_edges(builder, ir, start_node.id)
     return builder.compile(checkpointer=checkpointer if checkpointer is not None else MemorySaver())
 
 
-def _wire_graph_edges(builder: StateGraph, ir: WorkflowIR, start_id: str) -> None:
+def _wire_graph_edges(
+    builder: StateGraph,
+    ir: WorkflowIR,
+    start_id: str,
+    *,
+    start_source: str = START,
+    end_target: str = END,
+) -> None:
     """Wire static edges, conditional routers, and parallel join barriers."""
     nodes_by_id = {node.id: node for node in ir.nodes}
-    builder.add_edge(START, start_id)
+    builder.add_edge(start_source, start_id)
     for edge in ir.edges:
         source_type = nodes_by_id[edge.source].type if edge.source in nodes_by_id else ""
         target_type = nodes_by_id[edge.target].type if edge.target in nodes_by_id else ""
@@ -351,4 +607,4 @@ def _wire_graph_edges(builder: StateGraph, ir: WorkflowIR, start_id: str) -> Non
         elif node.type == "parallel_join":
             _add_parallel_join_barrier(builder, node, ir.edges)
         if node.type == "end":
-            builder.add_edge(node.id, END)
+            builder.add_edge(node.id, end_target)

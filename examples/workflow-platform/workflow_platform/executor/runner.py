@@ -15,6 +15,7 @@ from langgraph.types import Command
 from workflow_platform.compiler import compile_workflow
 from workflow_platform.ir.canonical import compute_ir_sha256
 from workflow_platform.ir.schema import WorkflowIR, WorkflowIRValidationError
+from workflow_platform.ir.subgraph import load_subgraph_snapshots
 from workflow_platform.ir.validate import validate_workflow
 from workflow_platform.limits import DEFAULT_LIMITS, NodeExecutionLimitExceededError
 from workflow_platform.redact import mask_sensitive, redact_event_data
@@ -108,14 +109,20 @@ class WorkflowRunManager:
         if mode not in ("draft", "published"):
             msg = f"运行 mode 必须是 draft 或 published, 收到 {mode!r}"
             raise ValueError(msg)
-        report = validate_workflow(ir_input, agent_registry=self._agents, tool_registry=self._tools)
-        if not report.valid:
-            raise WorkflowIRValidationError(report)
         ir = (
             ir_input.model_dump(mode="json")
             if isinstance(ir_input, WorkflowIR)
             else WorkflowIR.model_validate(dict(ir_input)).model_dump(mode="json")
         )
+        subgraph_versions = await load_subgraph_snapshots(ir, self._storage)
+        report = validate_workflow(
+            ir,
+            agent_registry=self._agents,
+            tool_registry=self._tools,
+            subgraph_versions=subgraph_versions,
+        )
+        if not report.valid:
+            raise WorkflowIRValidationError(report)
         try:
             jsonschema_validate(instance=dict(input_data), schema=ir["input_schema"])
         except JsonSchemaError as exc:
@@ -156,7 +163,15 @@ class WorkflowRunManager:
         }
         await self._storage.create_run(record)
         task = asyncio.create_task(
-            self._execute(run_id, thread_id, ir, dict(input_data), node_states, created_by=created_by),
+            self._execute(
+                run_id,
+                thread_id,
+                ir,
+                dict(input_data),
+                node_states,
+                created_by=created_by,
+                subgraph_versions=subgraph_versions,
+            ),
             name=f"workflow-run:{run_id}",
         )
         self._run_tasks[run_id] = task
@@ -355,6 +370,9 @@ class WorkflowRunManager:
         ir: dict[str, Any],
         node_states: dict[str, dict[str, Any]],
         dedupe_node: str | None,
+        subgraph_versions: Mapping[str, Mapping[int, Mapping[str, Any]]] | None = None,
+        *,
+        check_deprecated: bool = True,
     ) -> CompiledStateGraph[Any, Any, Any, Any]:
         max_exec = int((ir.get("limits") or {}).get("max_node_executions", DEFAULT_LIMITS["max_node_executions"]))
 
@@ -374,6 +392,8 @@ class WorkflowRunManager:
             tool_registry=self._tools,
             checkpointer=self._checkpointer,
             on_node_event=on_node_event,
+            subgraph_versions=subgraph_versions or {},
+            check_deprecated=check_deprecated,
         )
 
     async def _process_graph_result(
@@ -388,9 +408,12 @@ class WorkflowRunManager:
         if run_id in self._cancelled_runs:
             return
         interrupts = state.get("__interrupt__") if isinstance(state, Mapping) else None
-        approval_items = [
-            item.value for item in (interrupts or []) if isinstance(getattr(item, "value", None), Mapping) and item.value.get("kind") == "approval"
-        ]
+        approval_items: list[tuple[Mapping[str, Any], str | None]] = []
+        for item in interrupts or ():
+            value = getattr(item, "value", None)
+            if isinstance(value, Mapping) and value.get("kind") == "approval":
+                raw_lg_id = getattr(item, "id", None)
+                approval_items.append((value, str(raw_lg_id) if raw_lg_id else None))
         if approval_items:
             await self._persist_interrupts(run_id, approval_items, node_states, ir=ir, created_by=created_by)
             return
@@ -408,57 +431,103 @@ class WorkflowRunManager:
             output_schema = ir.get("output_schema") if ir and isinstance(ir.get("output_schema"), Mapping) else None
             await self._publish(run_id, "run.completed", {"output": result_dict}, field_schemas={"output": output_schema} if output_schema else None)
 
+    @staticmethod
+    def _interrupt_meta(item: Mapping[str, Any], lg_interrupt_id: str | None) -> dict[str, Any]:
+        meta: dict[str, Any] = {"lg_interrupt_id": lg_interrupt_id}
+        if item.get("subgraph_node_id"):
+            for key in ("subgraph_node_id", "inner_node_id", "subgraph_workflow_id", "subgraph_version", "subgraph_node_path"):
+                meta[key] = item.get(key)
+        return meta
+
+    @staticmethod
+    def _find_pending_record(
+        existing: list[dict[str, Any]],
+        outer_node_id: str,
+        lg_interrupt_id: str | None,
+    ) -> dict[str, Any] | None:
+        for record in existing:
+            if lg_interrupt_id and record.get("lg_interrupt_id") == lg_interrupt_id:
+                return record
+            if not lg_interrupt_id and record.get("node_id") == outer_node_id:
+                return record
+        return None
+
+    async def _persist_one_interrupt(
+        self,
+        run_id: str,
+        item: Mapping[str, Any],
+        lg_interrupt_id: str | None,
+        existing: list[dict[str, Any]],
+        *,
+        ir: Mapping[str, Any] | None,
+        created_by: str | None,
+    ) -> tuple[dict[str, Any], bool]:
+        outer_node_id = str(item.get("subgraph_node_id") or item.get("node_id") or "")
+        reused = self._find_pending_record(existing, outer_node_id, lg_interrupt_id)
+        if reused is not None:
+            return reused, False
+        meta = self._interrupt_meta(item, lg_interrupt_id)
+        title = str(item.get("title") or outer_node_id)
+        role = str(item.get("approver_role") or "")
+        extra_fields, _ = self._node_redact_hints(ir, outer_node_id)
+        payload = mask_sensitive(dict(item.get("payload") or {}), extra_fields=extra_fields)
+        record = {
+            "interrupt_id": str(uuid.uuid4()),
+            "run_id": run_id,
+            "node_id": outer_node_id,
+            "title": title,
+            "approver_role": role,
+            "payload": payload,
+            "status": "pending",
+            "kind": str(item.get("kind") or "approval"),
+            "created_by": created_by,
+            "created_at": utc_now_iso(),
+            "interrupt_meta": meta,
+        }
+        saved = await self._storage.create_interrupt(record)
+        existing.append(saved)
+        event_data: dict[str, Any] = {
+            "interrupt_id": saved["interrupt_id"],
+            "node_id": outer_node_id,
+            "title": title,
+            "approver_role": role,
+            "payload": payload,
+        }
+        event_data.update({key: value for key, value in meta.items() if key != "lg_interrupt_id" and value is not None})
+        await self._publish(run_id, "interrupt", event_data)
+        return saved, True
+
     async def _persist_interrupts(
         self,
         run_id: str,
-        approval_items: list[Mapping[str, Any]],
+        approval_items: list[tuple[Mapping[str, Any], str | None]],
         node_states: dict[str, dict[str, Any]],
         *,
         ir: Mapping[str, Any] | None = None,
         created_by: str | None = None,
     ) -> None:
-        first_interrupt_id = ""
-        for item in approval_items:
-            interrupt_id = str(uuid.uuid4())
-            if not first_interrupt_id:
-                first_interrupt_id = interrupt_id
-            node_id = str(item.get("node_id") or "")
-            title = str(item.get("title") or node_id)
-            role = str(item.get("approver_role") or "")
-            extra_fields, _ = self._node_redact_hints(ir, node_id)
-            payload = mask_sensitive(dict(item.get("payload") or {}), extra_fields=extra_fields)
-            record = {
-                "interrupt_id": interrupt_id,
-                "run_id": run_id,
-                "node_id": node_id,
-                "title": title,
-                "approver_role": role,
-                "payload": payload,
-                "status": "pending",
-                "kind": str(item.get("kind") or "approval"),
-                "created_by": created_by,
-                "created_at": utc_now_iso(),
-            }
-            await self._storage.create_interrupt(record)
-            entry = dict(node_states.get(node_id) or {})
-            entry.update(status="waiting", interrupt_id=interrupt_id)
-            node_states[node_id] = entry
-            await self._publish(
-                run_id,
-                "interrupt",
-                {
-                    "interrupt_id": interrupt_id,
-                    "node_id": node_id,
-                    "title": title,
-                    "approver_role": role,
-                    "payload": payload,
-                },
-            )
+        """Persist new pending approvals (deduping by LangGraph interrupt id)."""
+        existing = await self._storage.list_interrupts(status="pending", run_id=run_id)
+        pending: list[dict[str, Any]] = []
+        for item, lg_id in approval_items:
+            record, _ = await self._persist_one_interrupt(run_id, item, lg_id, existing, ir=ir, created_by=created_by)
+            pending.append(record)
+        first_by_node: dict[str, dict[str, Any]] = {}
+        for record in pending:
+            first_by_node.setdefault(str(record["node_id"]), record)
+        for nid, record in first_by_node.items():
+            entry = dict(node_states.get(nid) or {})
+            entry.update(status="waiting", interrupt_id=record["interrupt_id"])
+            for key in ("subgraph_node_id", "inner_node_id", "subgraph_workflow_id", "subgraph_version"):
+                if record.get(key) is not None:
+                    entry[key] = record[key]
+            node_states[nid] = entry
+        first_interrupt_id = str(pending[0]["interrupt_id"]) if pending else ""
         await self._storage.update_run(
             run_id,
             status="interrupted",
             node_states=node_states,
-            interrupt_id=first_interrupt_id,
+            interrupt_id=first_interrupt_id or None,
         )
 
     async def _mark_failed(self, run_id: str, node_states: dict[str, dict[str, Any]], exc: Exception) -> None:
@@ -529,6 +598,7 @@ class WorkflowRunManager:
         node_states: dict[str, dict[str, Any]],
         *,
         created_by: str = "local-user",
+        subgraph_versions: Mapping[str, Mapping[int, Mapping[str, Any]]] | None = None,
     ) -> None:
         if run_id in self._cancelled_runs:
             await self._mark_cancelled_once(run_id, node_states, "工作流运行被取消")
@@ -542,7 +612,7 @@ class WorkflowRunManager:
             {"workflow_id": ir["workflow_id"], "title": ir.get("title", ""), "input": input_data},
             field_schemas={"input": input_schema} if input_schema else None,
         )
-        graph = self._compile_for_run(run_id, ir, node_states, None)
+        graph = self._compile_for_run(run_id, ir, node_states, None, subgraph_versions, check_deprecated=True)
         initial = {"inputs": input_data, "node_outputs": {}, "meta": {"run_id": run_id}, "result": {}}
         run_timeout = float((ir.get("limits") or {}).get("run_timeout_seconds", DEFAULT_LIMITS["run_timeout_seconds"]))
         try:
@@ -596,6 +666,7 @@ class WorkflowRunManager:
                 msg = f"运行记录当前状态为 {run.get('status')}, 不能从审批恢复"
                 raise InterruptConflictError(msg)
             node_id = str(interrupt_record.get("node_id") or "")
+            lg_interrupt_id = interrupt_record.get("lg_interrupt_id")
         return await self._invoke_resume(
             run_id,
             interrupt_id,
@@ -604,6 +675,7 @@ class WorkflowRunManager:
             decision=decision,
             comment=comment,
             actor_id=actor_id,
+            lg_interrupt_id=str(lg_interrupt_id) if lg_interrupt_id else None,
         )
 
     async def _rollback_resume(
@@ -634,7 +706,13 @@ class WorkflowRunManager:
         decision: str,
         comment: str,
         actor_id: str | None = None,
+        lg_interrupt_id: str | None = None,
     ) -> dict[str, Any]:
+        """Resume by pinned `ir_snapshot` and exact pin versions.
+
+        Deprecated target pins do not block resuming an already-interrupted run;
+        `deprecated` is enforced only for new runs and new publishes.
+        """
         node_states = copy.deepcopy(run.get("node_states") or {})
         ir = run.get("ir_snapshot")
         if not isinstance(ir, dict):
@@ -644,14 +722,16 @@ class WorkflowRunManager:
         thread_id = str(run["thread_id"])
         run_timeout = float((ir.get("limits") or {}).get("run_timeout_seconds", DEFAULT_LIMITS["run_timeout_seconds"]))
         try:
-            graph = self._compile_for_run(run_id, ir, node_states, node_id)
+            subgraph_versions = await load_subgraph_snapshots(ir, self._storage)
+            graph = self._compile_for_run(run_id, ir, node_states, node_id, subgraph_versions, check_deprecated=False)
             await self._storage.update_run(run_id, status="running", node_states=node_states)
             await self._publish(
                 run_id,
                 "run.resumed",
                 {"interrupt_id": interrupt_id, "node_id": node_id, "decision": decision, "comment": comment},
             )
-            command = Command(resume={"interrupt_id": interrupt_id, "decision": decision, "comment": comment})
+            resume_value = {"interrupt_id": interrupt_id, "decision": decision, "comment": comment}
+            command = Command(resume={lg_interrupt_id: resume_value} if lg_interrupt_id else resume_value)
             invoke_task = asyncio.create_task(
                 asyncio.wait_for(graph.ainvoke(command, config=self._graph_config(ir, thread_id)), timeout=run_timeout),
                 name=f"workflow-resume:{run_id}",

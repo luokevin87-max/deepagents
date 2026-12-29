@@ -2,7 +2,7 @@
 
 import type { WorkflowNodeJSON } from '@flowgram.ai/free-layout-editor';
 import type { RegistryCatalog } from './registry-catalog';
-import type { IRNode, WorkflowIR } from './types/workflow-ir';
+import type { IFlowValue, IRNode, ModuleItem, VariableOption, WorkflowIR } from './types/workflow-ir';
 
 export interface AddableNodeType {
   type: string;
@@ -19,6 +19,7 @@ export const ADDABLE_NODE_TYPES: AddableNodeType[] = [
   { type: 'approval', label: '人工审批', description: '暂停等待指定角色审批后继续' },
   { type: 'parallel_fork', label: '并行开始', description: '扇出多条并行分支' },
   { type: 'parallel_join', label: '并行汇合', description: '等齐同一并行开始的全部分支' },
+  { type: 'subgraph', label: '子流程（引用已发布版本）', description: '引用已发布子流程的固定版本号并映射入参' },
   { type: 'end', label: '结束', description: '声明流程最终输出' },
 ];
 
@@ -94,6 +95,9 @@ export function defaultNodeConfig(type: string, catalog: RegistryCatalog): Recor
   if (type === 'parallel_join') {
     return { title: '并行汇合' };
   }
+  if (type === 'subgraph') {
+    return { title: '子流程', target_workflow_id: '', target_version: 1, input_mapping: {} };
+  }
   if (type === 'end') {
     return { title: '结束', outputs: {} };
   }
@@ -137,6 +141,68 @@ export function buildNodeJSON(
     type,
     meta: { position },
     data,
+  };
+}
+
+function defaultConstantForType(rawType: unknown): unknown {
+  if (rawType === 'number' || rawType === 'integer') {
+    return 0;
+  }
+  if (rawType === 'boolean') {
+    return false;
+  }
+  return '';
+}
+
+/** 按目标 `input_schema` 初始化 `input_mapping`（同名兼容上游字段优先 ref，否则常量默认）。 */
+export function subgraphInputMappingDefaults(
+  inputSchema: Record<string, unknown> | undefined,
+  upstreamOptions: VariableOption[] = [],
+): Record<string, IFlowValue> {
+  const schema = inputSchema ?? {};
+  const props = (schema.properties && typeof schema.properties === 'object' ? schema.properties : {}) as Record<
+    string,
+    Record<string, unknown>
+  >;
+  const required = Array.isArray(schema.required) ? (schema.required as unknown[]).filter((k): k is string => typeof k === 'string') : [];
+  const keys = Array.from(new Set([...required, ...Object.keys(props)]));
+  const mapping: Record<string, IFlowValue> = {};
+  for (const key of keys) {
+    const prop = props[key] ?? {};
+    const expected = prop.type;
+    const match = upstreamOptions.find(
+      (opt) => opt.field === key && (expected === undefined || opt.type === expected || (expected === 'number' && opt.type === 'integer')),
+    );
+    mapping[key] = match
+      ? { type: 'ref', content: [match.node_id, match.field] }
+      : { type: 'constant', content: defaultConstantForType(expected) };
+  }
+  return mapping;
+}
+
+export interface SubgraphNodeBuildOptions {
+  version?: number;
+  nodeId?: string;
+  inputSchema?: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
+  upstreamOptions?: VariableOption[];
+}
+
+/** 从已发布模块构造固定 pin 版本号的 `subgraph` IR 节点（绝不写 latest 跟随）。 */
+export function buildSubgraphNodeFromModule(module: ModuleItem, options: SubgraphNodeBuildOptions = {}): IRNode {
+  const rawPin = options.version ?? module.version;
+  const pin = Number.isInteger(rawPin) && rawPin >= 1 ? rawPin : 1;
+  const inputSchema = options.inputSchema ?? module.input_schema;
+  return {
+    id: options.nodeId ?? 'subgraph_1',
+    type: 'subgraph',
+    config: {
+      title: `${module.title || module.workflow_id}（子流程）`,
+      target_workflow_id: module.workflow_id,
+      target_version: pin,
+      input_mapping: subgraphInputMappingDefaults(inputSchema, options.upstreamOptions ?? []),
+    },
+    ...(options.outputSchema !== undefined ? { output_schema: JSON.parse(JSON.stringify(options.outputSchema)) as Record<string, unknown> } : {}),
   };
 }
 

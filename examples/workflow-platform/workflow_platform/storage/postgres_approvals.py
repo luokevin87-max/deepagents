@@ -29,17 +29,19 @@ CREATE TABLE IF NOT EXISTS interrupts (
     resolved_at TIMESTAMPTZ,
     resolved_by TEXT,
     kind TEXT NOT NULL DEFAULT 'approval',
-    created_by TEXT
+    created_by TEXT,
+    interrupt_meta JSONB
 );
 CREATE INDEX IF NOT EXISTS idx_interrupts_status_run ON interrupts (status, run_id);
 ALTER TABLE interrupts ADD COLUMN IF NOT EXISTS resolved_by TEXT;
 ALTER TABLE interrupts ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'approval';
 ALTER TABLE interrupts ADD COLUMN IF NOT EXISTS created_by TEXT;
+ALTER TABLE interrupts ADD COLUMN IF NOT EXISTS interrupt_meta JSONB;
 """
 
 _INTERRUPT_COLS = (
     "interrupt_id, run_id, node_id, title, approver_role, payload, status, decision, comment, "
-    "request_id, resume_started_at, resume_error, created_at, resolved_at, resolved_by, kind, created_by"
+    "request_id, resume_started_at, resume_error, created_at, resolved_at, resolved_by, kind, created_by, interrupt_meta"
 )
 _SELECT_ONE = f"SELECT {_INTERRUPT_COLS} FROM interrupts WHERE interrupt_id=%s"  # noqa: S608 - static column list
 _SELECT_FILTERED = (
@@ -49,7 +51,7 @@ _SELECT_FILTERED = (
 )
 _INSERT = (
     f"INSERT INTO interrupts ({_INTERRUPT_COLS}) "  # noqa: S608 - static column list
-    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 _LOCK_ONE = f"SELECT {_INTERRUPT_COLS} FROM interrupts WHERE interrupt_id=%s FOR UPDATE"  # noqa: S608 - static column list
 
@@ -67,7 +69,7 @@ def _at(row: tuple[Any, ...], idx: int) -> object:
 def _row_to_dict(row: tuple[Any, ...] | None) -> dict[str, Any] | None:
     if row is None:
         return None
-    return {
+    item: dict[str, Any] = {
         "interrupt_id": row[0],
         "run_id": row[1],
         "node_id": row[2],
@@ -86,6 +88,11 @@ def _row_to_dict(row: tuple[Any, ...] | None) -> dict[str, Any] | None:
         "kind": _at(row, 15) or "approval",
         "created_by": _at(row, 16),
     }
+    meta = _at(row, 17)
+    if isinstance(meta, dict):
+        for key, value in meta.items():
+            item.setdefault(str(key), value)
+    return item
 
 
 def _record_params(record: dict[str, Any]) -> tuple[object, ...]:
@@ -107,6 +114,7 @@ def _record_params(record: dict[str, Any]) -> tuple[object, ...]:
         record.get("resolved_by"),
         record.get("kind") or "approval",
         record.get("created_by"),
+        Jsonb(record.get("interrupt_meta") or {}),
     )
 
 

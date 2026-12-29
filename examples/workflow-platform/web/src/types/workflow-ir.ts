@@ -70,6 +70,13 @@ export interface ApprovalNodeConfig {
   timeout_hours?: number;
 }
 
+export interface SubgraphNodeConfig {
+  title?: string;
+  target_workflow_id: string;
+  target_version: number;
+  input_mapping: Record<string, IFlowValue>;
+}
+
 export interface ApprovalInterrupt {
   interrupt_id: string;
   run_id: string;
@@ -86,6 +93,11 @@ export interface ApprovalInterrupt {
   resolved_by?: string | null;
   created_at?: string;
   resolved_at?: string | null;
+  subgraph_node_id?: string | null;
+  inner_node_id?: string | null;
+  subgraph_workflow_id?: string | null;
+  subgraph_version?: number | null;
+  subgraph_node_path?: string[] | null;
 }
 
 export interface MeInfo {

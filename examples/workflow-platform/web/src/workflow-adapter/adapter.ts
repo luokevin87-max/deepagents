@@ -141,6 +141,9 @@ export function bindingGroupForType(nodeType: string): string | null {
   if (nodeType === 'agent' || nodeType === 'tool') {
     return 'inputs';
   }
+  if (nodeType === 'subgraph') {
+    return 'input_mapping';
+  }
   if (nodeType === 'assign') {
     return 'values';
   }

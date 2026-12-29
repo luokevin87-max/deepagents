@@ -14,6 +14,7 @@ from workflow_platform.ir.approval import APPROVAL_OUTPUT_SCHEMA
 from workflow_platform.ir.dominator import compute_dominators, dominator_upstream
 from workflow_platform.ir.parallel import parallel_extra_ref_scope
 from workflow_platform.ir.schema import WorkflowIR
+from workflow_platform.ir.subgraph import subgraph_output_schema
 from workflow_platform.ir.topology import topological_order
 from workflow_platform.registry import (
     AgentRegistry,
@@ -28,6 +29,7 @@ def _output_schema_of(
     node_id: str,
     agents: AgentRegistry,
     tools: ToolRegistry,
+    subgraph_versions: Mapping[str, Mapping[int, Mapping[str, Any]]] | None = None,
 ) -> dict[str, Any] | None:
     node = next((n for n in ir.nodes if n.id == node_id), None)
     if node is None:
@@ -35,6 +37,8 @@ def _output_schema_of(
     schema: dict[str, Any] | None = None
     if node.type == "start":
         schema = ir.input_schema
+    elif node.type == "subgraph":
+        schema = subgraph_output_schema(node, subgraph_versions=subgraph_versions) or {"type": "object"}
     elif node.output_schema is not None:
         schema = node.output_schema
     elif node.type == "approval":
@@ -111,6 +115,7 @@ def build_variable_catalog(
     *,
     agent_registry: AgentRegistry | None = None,
     tool_registry: ToolRegistry | None = None,
+    subgraph_versions: Mapping[str, Mapping[int, Mapping[str, Any]]] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Build upstream-only variable options per node for frontend selectors.
 
@@ -138,7 +143,7 @@ def build_variable_catalog(
         options: list[dict[str, Any]] = []
         for upstream_id in [nid for nid in order if nid in anc]:
             upstream = by_id[upstream_id]
-            schema = _output_schema_of(ir, upstream_id, agents, tools)
+            schema = _output_schema_of(ir, upstream_id, agents, tools, subgraph_versions)
             props = (schema or {}).get("properties") or {}
             if not isinstance(props, Mapping):
                 continue

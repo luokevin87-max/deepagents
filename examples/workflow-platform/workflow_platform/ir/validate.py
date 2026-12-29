@@ -33,6 +33,13 @@ from workflow_platform.ir.schema import (
     WorkflowIR,
     type_list,
 )
+from workflow_platform.ir.subgraph import (
+    SnapshotMap,
+    VersionLookup,
+    subgraph_output_schema,
+    validate_subgraph_node_config,
+    validate_subgraph_references,
+)
 from workflow_platform.ir.topology import (
     find_cycle_members,
     reachable_nodes,
@@ -64,9 +71,16 @@ class _IRValidator:
         agent_registry: AgentRegistry | None = None,
         tool_registry: ToolRegistry | None = None,
         approver_registry: ApproverRoleRegistry | None = None,
+        *,
+        subgraph_versions: SnapshotMap | None = None,
+        version_lookup: VersionLookup | None = None,
+        check_deprecated: bool = True,
     ) -> None:
         self.ir = ir
         self.approvers = approver_registry
+        self.subgraph_versions = subgraph_versions
+        self.version_lookup = version_lookup
+        self.check_deprecated = check_deprecated
         self.agents = agent_registry or default_agent_registry()
         self.tools = tool_registry or default_tool_registry()
         self.issues: list[ValidationIssue] = []
@@ -116,6 +130,13 @@ class _IRValidator:
             approver_registry=self.approvers,
         )
         validate_parallels(self.ir, add_issue=self.add, label=self.label)
+        validate_subgraph_references(
+            self.ir,
+            add_issue=self.add,
+            subgraph_versions=self.subgraph_versions,
+            version_lookup=self.version_lookup,
+            check_deprecated=self.check_deprecated,
+        )
         validate_workflow_limits(self.ir, add_issue=self.add)
         unique: list[ValidationIssue] = []
         seen: set[tuple[str, str | None, str | None]] = set()
@@ -209,6 +230,13 @@ class _IRValidator:
                 )
 
     def _output_schema_of(self, node: IRNode) -> dict[str, Any] | None:
+        if node.type == "subgraph":
+            schema = subgraph_output_schema(
+                node,
+                subgraph_versions=self.subgraph_versions,
+                version_lookup=self.version_lookup,
+            )
+            return schema or {"type": "object"}
         if node.type == "approval" and node.output_schema is None:
             return APPROVAL_OUTPUT_SCHEMA
         if node.output_schema is not None:
@@ -235,6 +263,15 @@ class _IRValidator:
                     self._check_bindings(node, values, "values")
             elif node.type == "condition":
                 validate_condition_node(node, check_value=self._check_flow_value, add_issue=self.add, label=self.label)
+            elif node.type == "subgraph":
+                validate_subgraph_node_config(
+                    node,
+                    self.ir,
+                    add_issue=self.add,
+                    check_flow_value=self._check_flow_value,
+                    subgraph_versions=self.subgraph_versions,
+                    version_lookup=self.version_lookup,
+                )
             elif node.type == "end":
                 outputs = node.config.get("outputs", {})
                 if not isinstance(outputs, Mapping):
@@ -453,6 +490,9 @@ def validate_workflow(
     agent_registry: AgentRegistry | None = None,
     tool_registry: ToolRegistry | None = None,
     approver_registry: ApproverRoleRegistry | None = None,
+    subgraph_versions: SnapshotMap | None = None,
+    version_lookup: VersionLookup | None = None,
+    check_deprecated: bool = True,
 ) -> ValidationReport:
     """Validate a Workflow IR and return a structured Chinese report.
 
@@ -461,6 +501,10 @@ def validate_workflow(
         agent_registry: Optional agent registry (defaults to built-in templates).
         tool_registry: Optional tool registry (defaults to built-in tools).
         approver_registry: Optional approver role registry.
+        subgraph_versions: Optional preloaded `{workflow_id: {version: item}}` snapshots;
+            when omitted, subgraph version existence/depth/cycle checks are skipped.
+        version_lookup: Optional callable resolving `(workflow_id, version)` snapshots.
+        check_deprecated: Reject `deprecated=True` target versions when checking snapshots.
 
     Returns:
         `ValidationReport` with `valid` and deduplicated Chinese `issues`.
@@ -474,7 +518,15 @@ def validate_workflow(
             suggestion_zh="检查 schema_version、workflow_id、nodes 和 edges 字段是否完整",
         )
         return ValidationReport(valid=False, issues=[issue])
-    validator = _IRValidator(ir, agent_registry, tool_registry, approver_registry)
+    validator = _IRValidator(
+        ir,
+        agent_registry,
+        tool_registry,
+        approver_registry,
+        subgraph_versions=subgraph_versions,
+        version_lookup=version_lookup,
+        check_deprecated=check_deprecated,
+    )
     return validator.run()
 
 

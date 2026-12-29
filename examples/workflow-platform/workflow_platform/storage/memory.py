@@ -226,6 +226,10 @@ class InMemoryStorage:
         """Insert a new interrupt record preserving `kind`, `created_by`, and defaults."""
         async with self._lock:
             item = copy.deepcopy(record)
+            meta = item.get("interrupt_meta")
+            if isinstance(meta, dict):
+                for key, value in meta.items():
+                    item.setdefault(key, value)
             item.setdefault("status", "pending")
             item.setdefault("kind", "approval")
             item.setdefault("created_by", record.get("created_by"))
