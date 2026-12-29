@@ -8,6 +8,7 @@ import type { FreeLayoutPluginContext, WorkflowContentChangeEvent, WorkflowJSON 
 import { ApprovalCenter } from './approval-center';
 import { ApprovalEditor } from './approval-editor';
 import { ApprovalTodoPanel } from './approval-todo-panel';
+import { DynamicWorkflowsPanel } from './dynamic-workflows';
 import { ConditionEditor } from './condition-editor';
 import {
   createCycleGuardCanAddLine,
@@ -175,7 +176,7 @@ export function App() {
   const redoStackRef = useRef<WorkflowIR[]>([]);
   const restoringRef = useRef<boolean>(true);
   const suppressCanvasSyncRef = useRef<boolean>(false);
-  const [activeView, setActiveView] = useState<'designer' | 'approval-center'>('designer');
+  const [activeView, setActiveView] = useState<'designer' | 'approval-center' | 'dynamic'>('designer');
   const [presetId, setPresetId] = useState<string>('local');
   const [customUserId, setCustomUserId] = useState<string>('');
   const [customRolesText, setCustomRolesText] = useState<string>('');
@@ -1185,6 +1186,16 @@ export function App() {
           >
             审批中心
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeView === 'dynamic'}
+            className={`wf-view-tab${activeView === 'dynamic' ? ' wf-view-tab-active' : ''}`}
+            data-testid="wf.view-tab.dynamic"
+            onClick={() => setActiveView('dynamic')}
+          >
+            动态工作流
+          </button>
         </div>
         <div className="wf-identity-bar">
           <label className="wf-input-item">
@@ -1233,6 +1244,12 @@ export function App() {
           apiBase={DEFAULT_API_BASE}
           fetchImpl={authFetch}
           permissions={permissions}
+        />
+      ) : activeView === 'dynamic' ? (
+        <DynamicWorkflowsPanel
+          apiBase={DEFAULT_API_BASE}
+          headers={identity.headers}
+          onOpenApprovalCenter={() => setActiveView('approval-center')}
         />
       ) : (
       <div className="wf-designer-view" data-testid="wf.designer.view">
