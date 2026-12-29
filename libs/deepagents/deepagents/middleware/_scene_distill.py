@@ -65,7 +65,7 @@ _RE_PRECHECK = re.compile(r"(preflight|schema|^check|^inspect|^read|^list|^glob|
 _RE_VERIFY = re.compile(r"(verify|validat|test|pytest|lint|check|assert|audit)", re.IGNORECASE)
 _RE_VERIFY_COMMAND = re.compile(r"\b(pytest|lint|check|verify|test|validate|mypy|ruff)\b", re.IGNORECASE)
 _RE_BOUNDARY = re.compile(r"\b(only|unless|must not|scope|boundary|applies to)\b|仅限|仅适用", re.IGNORECASE)
-_RE_BULLET_ID = re.compile(r"pb-[0-9a-f]{12}")
+_RE_CITED_MEMORY_ID = re.compile(r"\b(?:pb|nt)-[0-9a-f]{12}\b")
 
 _DISTILL_PROMPT = (
     "Purpose: distill reusable, scene-specific operating experience from this run's RAW evidence "
@@ -579,13 +579,45 @@ def match_score(playbook_tags: Sequence[str], query_tags: Sequence[str]) -> floa
 
 
 def extract_cited_bullet_ids(texts: Sequence[str]) -> list[str]:
-    """Extract playbook bullet IDs (`pb-...`) explicitly mentioned in run texts."""
+    """Extract memory IDs (`pb-...` bullets or `nt-...` notes) explicitly cited in texts."""
     found: list[str] = []
     for text in texts:
-        for match in _RE_BULLET_ID.findall(text):
+        for match in _RE_CITED_MEMORY_ID.findall(text):
             if match not in found:
                 found.append(match)
     return found
+
+
+def extract_archive_detail_items(
+    archive: Sequence[ArchiveRecord],
+    *,
+    max_items: int = DEFAULT_MAX_SECTION_ITEMS,
+    max_chars: int = DEFAULT_MAX_ITEM_CHARS,
+) -> dict[str, list[str]]:
+    """Extract raw command/path/failure/rejected lines from non-summary archive records.
+
+    Reuses the same line-level extractors as light capture so runs that never
+    compacted (empty inbox) still contribute verbatim failures and rejections.
+    """
+    buckets: dict[str, list[str]] = {"command": [], "path": [], "failure": [], "rejected": [], "tool_error": []}
+    limit = max_items * 4
+
+    def add(kind: str, content: str) -> None:
+        items = buckets.setdefault(kind, [])
+        if len(items) < limit:
+            items.append(_clean_line(content, max_chars))
+
+    for rec in archive:
+        if rec["is_summary"]:
+            continue
+        for line in rec["content"].splitlines():
+            _add_line_items(line, add)
+    return {kind: merge_section_items([], items, max_items=max_items, max_chars=max_chars) for kind, items in buckets.items()}
+
+
+def tool_step_label(step: ToolEvidence) -> str:
+    """Return a concise backticked label for a tool call and its arguments."""
+    return _step_label(step)
 
 
 def build_distill_evidence(

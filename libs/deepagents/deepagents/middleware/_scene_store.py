@@ -14,6 +14,9 @@ from uuid import uuid4
 from langgraph.errors import GraphBubbleUp
 
 from deepagents.middleware._scene_contracts import (
+    DEFAULT_INDEX_MAX_BYTES,
+    DEFAULT_INDEX_MAX_LINES,
+    DEFAULT_MAX_NOTE_CHARS,
     DEFAULT_MEMORY_ROOT,
     DEFAULT_RECENT_RUNS,
     DEFAULT_STALE_AFTER_RUNS,
@@ -30,6 +33,9 @@ from deepagents.middleware._scene_contracts import (
     InboxEntry,
     InboxStats,
     IndexFile,
+    MemoryIndexMatch,
+    NotesState,
+    PlaybookFormat,
     PlaybookMatch,
     PlaybookState,
     RunCase,
@@ -44,13 +50,17 @@ from deepagents.middleware._scene_contracts import (
     inbox_scene_dir,
     index_file_path,
     json_dicts,
+    memory_index_file_path,
     new_entry,
     normalize_memory_root,
+    note_file_path,
+    notes_state_file_path,
     parse_case_markdown,
     playbook_file_path,
     playbook_state_file_path,
     render_case_markdown,
     validate_outcome,
+    validate_playbook_format,
     validate_segment,
     validate_tags,
 )
@@ -72,6 +82,21 @@ from deepagents.middleware._scene_distill import (
     render_playbook_markdown,
     sanitize_llm_sections,
     text_from_content,
+)
+from deepagents.middleware._scene_notes import (
+    NoteDistiller,
+    NoteDraft,
+    SceneNote,
+    is_note_id,
+    merge_note_with_existing,
+    note_llm_messages,
+    parse_llm_note_output,
+    parse_note_markdown,
+    render_index_injection,
+    render_memory_index_markdown,
+    render_note_with_summary,
+    resolve_note_drafts,
+    validate_note_id,
 )
 
 if TYPE_CHECKING:
@@ -394,6 +419,183 @@ class _ConsolidationInputs:
     tags: list[str]
 
 
+def _validate_note_status(status: EntryStatus | None) -> None:
+    if status is not None and status not in ("active", "suspect", "stale"):
+        msg = f"status must be 'active', 'suspect', 'stale', or None, got {status!r}"
+        raise ValueError(msg)
+
+
+def _validate_index_limits(max_bytes: int, max_lines: int) -> None:
+    for name, value in (("max_bytes", max_bytes), ("max_lines", max_lines)):
+        _positive_int(name, value)
+
+
+def _try_parse_note(text: str, note_id: str) -> SceneNote | None:
+    try:
+        return parse_note_markdown(text)
+    except (ValueError, TypeError) as exc:
+        logger.warning("Skipping malformed scene note %s: %s", note_id, exc)
+        return None
+
+
+def _empty_notes_state(scene_id: str) -> NotesState:
+    return {
+        "schema_version": PLAYBOOK_SCHEMA_VERSION,
+        "scene_id": scene_id,
+        "tags": [],
+        "merged_inbox_entry_ids": [],
+        "consolidated_run_ids": [],
+    }
+
+
+def _parse_notes_state(text: str | None, scene_id: str) -> NotesState:
+    if text is None:
+        return _empty_notes_state(scene_id)
+    obj: object = json.loads(text)
+    if not isinstance(obj, dict) or obj.get("scene_id") != scene_id:
+        return _empty_notes_state(scene_id)
+    return {
+        "schema_version": PLAYBOOK_SCHEMA_VERSION,
+        "scene_id": scene_id,
+        "tags": validate_tags(_str_list(obj.get("tags"))),
+        "merged_inbox_entry_ids": _str_list(obj.get("merged_inbox_entry_ids")),
+        "consolidated_run_ids": _str_list(obj.get("consolidated_run_ids")),
+    }
+
+
+def _note_distill_payload(
+    scene_id: str,
+    run_id: str | None,
+    tags: list[str],
+    archive: list[ArchiveRecord],
+    inbox: list[InboxEntry],
+    case: RunCase | None,
+    budget: int,
+) -> DistillInput:
+    return {
+        "scene_id": scene_id,
+        "run_id": run_id,
+        "tags": list(tags),
+        "sections": {},
+        "evidence": build_distill_evidence(scene_id=scene_id, run_id=run_id, tags=tags, archive=archive, inbox=inbox, case=case, char_budget=budget),
+    }
+
+
+def _rank_notes_for_index(active_notes: Sequence[SceneNote], query_tags: Sequence[str]) -> list[SceneNote]:
+    if not query_tags:
+        return sorted(active_notes, key=lambda note: note.id)
+    scored: list[tuple[int, SceneNote]] = []
+    for note in active_notes:
+        overlap = len(set(note.tags) & set(query_tags))
+        if overlap > 0:
+            scored.append((overlap, note))
+    scored.sort(key=lambda pair: (-pair[0], pair[1].id))
+    return [note for _, note in scored]
+
+
+def _build_index_match(
+    *,
+    scene_id: str,
+    path: str,
+    active_notes: list[SceneNote],
+    query_tags: list[str],
+    max_bytes: int,
+    max_lines: int,
+) -> MemoryIndexMatch:
+    ranked = _rank_notes_for_index(active_notes, query_tags)
+    content, ids = render_index_injection(scene_id, ranked, max_bytes=max_bytes, max_lines=max_lines)
+    by_id = {note.id: note for note in active_notes}
+    included = [by_id[note_id] for note_id in ids if note_id in by_id]
+    matched_tags = sorted(set(query_tags) & {tag for note in included for tag in note.tags})
+    scores = [s for note in included if (s := match_score(note.tags, query_tags)) is not None]
+    return {
+        "scene_id": scene_id,
+        "content": content,
+        "note_ids": ids,
+        "tags": list(query_tags),
+        "matched_tags": matched_tags,
+        "score": max(scores) if scores else 0.0,
+        "path": path,
+    }
+
+
+def _upsert_note_ledger_entries(ledger: EntriesFile, notes: Sequence[SceneNote]) -> None:
+    by_id = {entry["memory_id"]: entry for entry in ledger["entries"]}
+    for note in notes:
+        existing = by_id.get(note.id)
+        if existing is None:
+            ledger["entries"].append(new_entry(note.id, note.summary))
+        else:
+            existing["content"] = note.summary
+
+
+@dataclass
+class _NotesConsolidationData:
+    """Loaded inputs for one index-format note consolidation pass."""
+
+    state: NotesState
+    pending: list[InboxEntry]
+    archive: list[ArchiveRecord]
+    case: RunCase | None
+    tags: list[str]
+    existing_notes: dict[str, SceneNote]
+    ledger: EntriesFile
+
+
+def _assemble_notes_consolidation(
+    *,
+    root: str,
+    scene_id: str,
+    run_key: str | None,
+    data: _NotesConsolidationData,
+    drafts: Sequence[NoteDraft],
+    max_section_items: int,
+    max_note_chars: int,
+    index_max_bytes: int,
+) -> tuple[PlaybookState, list[tuple[str, bytes]]]:
+    notes_map = dict(data.existing_notes)
+    files: list[tuple[str, bytes]] = []
+    touched: list[SceneNote] = []
+    for draft in drafts:
+        existing = data.existing_notes.get(draft.note_id)
+        merged = merge_note_with_existing(draft, existing, run_id=run_key, max_items=max_section_items, max_note_chars=max_note_chars)
+        notes_map[merged.id] = merged
+        touched.append(merged)
+        if existing is None or existing.content != merged.content:
+            files.append((note_file_path(root, scene_id, merged.id), merged.content.encode()))
+
+    _upsert_note_ledger_entries(data.ledger, touched)
+    merged_ids = list(dict.fromkeys([*data.state["merged_inbox_entry_ids"], *(e["entry_id"] for e in data.pending)]))
+    prev_runs = data.state["consolidated_run_ids"]
+    run_ids = list(dict.fromkeys([*prev_runs, *([run_key] if run_key else [])]))[-MAX_CONSOLIDATED_RUN_IDS:]
+    new_state: NotesState = {
+        "schema_version": PLAYBOOK_SCHEMA_VERSION,
+        "scene_id": scene_id,
+        "tags": data.tags,
+        "merged_inbox_entry_ids": merged_ids,
+        "consolidated_run_ids": run_ids,
+    }
+    status_by_id = {e["memory_id"]: e["status"] for e in data.ledger["entries"]}
+    active_notes = [note for nid, note in notes_map.items() if status_by_id.get(nid) == "active"]
+    memory_md = render_memory_index_markdown(scene_id, active_notes, max_bytes=index_max_bytes, max_lines=DEFAULT_INDEX_MAX_LINES)
+    files.extend(
+        [
+            (entries_file_path(root, scene_id), _encode_json(data.ledger)),
+            (notes_state_file_path(root, scene_id), _encode_json(new_state)),
+            (memory_index_file_path(root, scene_id), memory_md.encode()),
+        ]
+    )
+    pb_state: PlaybookState = {
+        "schema_version": PLAYBOOK_SCHEMA_VERSION,
+        "scene_id": scene_id,
+        "tags": data.tags,
+        "sections": {key: [] for key in PLAYBOOK_SECTION_KEYS},
+        "merged_inbox_entry_ids": merged_ids,
+        "consolidated_run_ids": run_ids,
+    }
+    return pb_state, files
+
+
 class SceneMemoryStore:
     """Persist scene cases, run indexes, and memory-entry receipts via `BackendProtocol`.
 
@@ -536,6 +738,82 @@ class SceneMemoryStore:
         """Async counterpart of `list_pending_review`."""
         return await self.alist_entries(scene_id, status="suspect")
 
+    def _read_notes_batch_sync(self, scene_id: str, note_ids: Sequence[str]) -> list[SceneNote]:
+        paths = [note_file_path(self.memory_root, scene_id, nid) for nid in note_ids]
+        if not paths:
+            return []
+        notes: list[SceneNote] = []
+        for nid, response in zip(note_ids, self.backend.download_files(paths), strict=True):
+            if response.error is not None or response.content is None:
+                continue
+            note = _try_parse_note(response.content.decode("utf-8"), nid)
+            if note is not None:
+                notes.append(note)
+        return sorted(notes, key=lambda note: note.id)
+
+    async def _aread_notes_batch_async(self, scene_id: str, note_ids: Sequence[str]) -> list[SceneNote]:
+        paths = [note_file_path(self.memory_root, scene_id, nid) for nid in note_ids]
+        if not paths:
+            return []
+        notes: list[SceneNote] = []
+        for nid, response in zip(note_ids, await self.backend.adownload_files(paths), strict=True):
+            if response.error is not None or response.content is None:
+                continue
+            note = _try_parse_note(response.content.decode("utf-8"), nid)
+            if note is not None:
+                notes.append(note)
+        return sorted(notes, key=lambda note: note.id)
+
+    def _memory_index_files_sync(self, ledger: EntriesFile, max_bytes: int = DEFAULT_INDEX_MAX_BYTES) -> list[tuple[str, bytes]]:
+        if not any(is_note_id(e["memory_id"]) for e in ledger["entries"]):
+            return []
+        scene_id = ledger["scene_id"]
+        index_path = memory_index_file_path(self.memory_root, scene_id)
+        active_ids = sorted(e["memory_id"] for e in ledger["entries"] if is_note_id(e["memory_id"]) and e["status"] == "active")
+        existing = self._read_text(index_path)
+        if existing is None and not active_ids:
+            return []
+        active_notes = self._read_notes_batch_sync(scene_id, active_ids)
+        if existing is None and not active_notes:
+            return []
+        text = render_memory_index_markdown(scene_id, active_notes, max_bytes=max_bytes, max_lines=DEFAULT_INDEX_MAX_LINES)
+        return [] if existing == text else [(index_path, text.encode())]
+
+    async def _memory_index_files_async(self, ledger: EntriesFile, max_bytes: int = DEFAULT_INDEX_MAX_BYTES) -> list[tuple[str, bytes]]:
+        if not any(is_note_id(e["memory_id"]) for e in ledger["entries"]):
+            return []
+        scene_id = ledger["scene_id"]
+        index_path = memory_index_file_path(self.memory_root, scene_id)
+        active_ids = sorted(e["memory_id"] for e in ledger["entries"] if is_note_id(e["memory_id"]) and e["status"] == "active")
+        existing = await self._aread_text(index_path)
+        if existing is None and not active_ids:
+            return []
+        active_notes = await self._aread_notes_batch_async(scene_id, active_ids)
+        if existing is None and not active_notes:
+            return []
+        text = render_memory_index_markdown(scene_id, active_notes, max_bytes=max_bytes, max_lines=DEFAULT_INDEX_MAX_LINES)
+        return [] if existing == text else [(index_path, text.encode())]
+
+    def _revise_note_file_sync(self, scene_id: str, memory_id: str, content: str) -> list[tuple[str, bytes]]:
+        if not is_note_id(memory_id):
+            return []
+        npath = note_file_path(self.memory_root, scene_id, memory_id)
+        text = self._read_text(npath)
+        if text is None:
+            return []
+        updated = render_note_with_summary(parse_note_markdown(text), content)
+        return [] if updated == text else [(npath, updated.encode())]
+
+    async def _arevise_note_file_async(self, scene_id: str, memory_id: str, content: str) -> list[tuple[str, bytes]]:
+        if not is_note_id(memory_id):
+            return []
+        npath = note_file_path(self.memory_root, scene_id, memory_id)
+        text = await self._aread_text(npath)
+        if text is None:
+            return []
+        updated = render_note_with_summary(parse_note_markdown(text), content)
+        return [] if updated == text else [(npath, updated.encode())]
+
     def mark_suspect(self, scene_id: str, memory_id: str, *, reason: str = "Marked suspect by operator") -> SceneMemoryEntry:
         """Immediately mark an entry `suspect` and queue it for review."""
         validate_segment(scene_id, "scene_id")
@@ -545,6 +823,7 @@ class SceneMemoryStore:
             entry = _find_entry(ledger["entries"], memory_id)
             entry.update(status="suspect", pending_review=True, suspect_reason=reason)
             self._write_files([(path, _encode_json(ledger))])
+            self._write_files(self._memory_index_files_sync(ledger))
         return entry
 
     async def amark_suspect(self, scene_id: str, memory_id: str, *, reason: str = "Marked suspect by operator") -> SceneMemoryEntry:
@@ -556,10 +835,15 @@ class SceneMemoryStore:
             entry = _find_entry(ledger["entries"], memory_id)
             entry.update(status="suspect", pending_review=True, suspect_reason=reason)
             await self._awrite_files([(path, _encode_json(ledger))])
+            await self._awrite_files(await self._memory_index_files_async(ledger))
         return entry
 
     def revise_entry(self, scene_id: str, memory_id: str, content: str, *, reason: str = "Revised after run review") -> SceneMemoryEntry:
-        """Replace an entry's content, reset counters, and restore status to `active`."""
+        """Replace an entry's content, reset counters, and restore status to `active`.
+
+        For `nt-` topic notes, also updates the note's frontmatter `summary` and
+        rebuilds `MEMORY.md` so the restored note reappears in the index.
+        """
         validate_segment(scene_id, "scene_id")
         new_entry_value = new_entry(memory_id, content)
         path = entries_file_path(self.memory_root, scene_id)
@@ -576,7 +860,8 @@ class SceneMemoryStore:
                 suspect_reason=None,
                 receipt_offset=len(entry["runs"]),
             )
-            self._write_files([(path, _encode_json(ledger))])
+            self._write_files([(path, _encode_json(ledger)), *self._revise_note_file_sync(scene_id, memory_id, content)])
+            self._write_files(self._memory_index_files_sync(ledger))
         return entry
 
     async def arevise_entry(self, scene_id: str, memory_id: str, content: str, *, reason: str = "Revised after run review") -> SceneMemoryEntry:
@@ -597,7 +882,8 @@ class SceneMemoryStore:
                 suspect_reason=None,
                 receipt_offset=len(entry["runs"]),
             )
-            await self._awrite_files([(path, _encode_json(ledger))])
+            await self._awrite_files([(path, _encode_json(ledger)), *await self._arevise_note_file_async(scene_id, memory_id, content)])
+            await self._awrite_files(await self._memory_index_files_async(ledger))
         return entry
 
     def apply_correction(self, scene_id: str, memory_id: str, content: str, *, reason: str = "Corrected after failure review") -> SceneMemoryEntry:
@@ -647,6 +933,7 @@ class SceneMemoryStore:
             ledger = _parse_entries(self._read_text(entries_path), scene_id)
             index, ledger = _apply_run_update(index, ledger, case, case_path, self.suspect_failure_threshold, self.stale_after_runs)
             self._write_files(_bundle_files(case, case_path, self.memory_root, index, ledger))
+            self._write_files(self._memory_index_files_sync(ledger))
         return case
 
     async def arecord_run_receipt(
@@ -686,6 +973,7 @@ class SceneMemoryStore:
             ledger = _parse_entries(await self._aread_text(entries_path), scene_id)
             index, ledger = _apply_run_update(index, ledger, case, case_path, self.suspect_failure_threshold, self.stale_after_runs)
             await self._awrite_files(_bundle_files(case, case_path, self.memory_root, index, ledger))
+            await self._awrite_files(await self._memory_index_files_async(ledger))
         return case
 
     def list_runs(self, scene_id: str) -> list[RunSummary]:
@@ -922,6 +1210,141 @@ class SceneMemoryStore:
         validate_segment(scene_id, "scene_id")
         return await self._aread_text(playbook_file_path(self.memory_root, scene_id))
 
+    def get_note(self, scene_id: str, note_id: str) -> SceneNote | None:
+        """Return a parsed scene note by ID (any ledger status), or `None` if missing."""
+        validate_segment(scene_id, "scene_id")
+        validate_note_id(note_id)
+        text = self._read_text(note_file_path(self.memory_root, scene_id, note_id))
+        return None if text is None else parse_note_markdown(text)
+
+    async def aget_note(self, scene_id: str, note_id: str) -> SceneNote | None:
+        """Async counterpart of `get_note`."""
+        validate_segment(scene_id, "scene_id")
+        validate_note_id(note_id)
+        text = await self._aread_text(note_file_path(self.memory_root, scene_id, note_id))
+        return None if text is None else parse_note_markdown(text)
+
+    def list_notes(self, scene_id: str, *, status: EntryStatus | None = "active") -> list[SceneNote]:
+        """List parsed scene notes registered in `entries.json`, filtered by `status`.
+
+        Notes are sorted by `id`. Notes in `suspect`/`stale` status are included only
+        when `status` is `None` or matches their status explicitly.
+        """
+        validate_segment(scene_id, "scene_id")
+        _validate_note_status(status)
+        ledger = _parse_entries(self._read_text(entries_file_path(self.memory_root, scene_id)), scene_id)
+        note_ids = sorted(e["memory_id"] for e in ledger["entries"] if is_note_id(e["memory_id"]) and (status is None or e["status"] == status))
+        return self._read_notes_batch_sync(scene_id, note_ids)
+
+    async def alist_notes(self, scene_id: str, *, status: EntryStatus | None = "active") -> list[SceneNote]:
+        """Async counterpart of `list_notes`."""
+        validate_segment(scene_id, "scene_id")
+        _validate_note_status(status)
+        ledger = _parse_entries(await self._aread_text(entries_file_path(self.memory_root, scene_id)), scene_id)
+        note_ids = sorted(e["memory_id"] for e in ledger["entries"] if is_note_id(e["memory_id"]) and (status is None or e["status"] == status))
+        return await self._aread_notes_batch_async(scene_id, note_ids)
+
+    def get_memory_index(
+        self,
+        scene_id: str,
+        *,
+        tags: Sequence[str] | None = None,
+        max_bytes: int = 4_096,
+        max_lines: int = 80,
+    ) -> MemoryIndexMatch:
+        """Build a budgeted prompt-ready memory index for exact `scene_id`.
+
+        Only `active` notes in `entries.json` are listed. When `tags` is non-empty,
+        only notes sharing at least one tag are included, ranked by tag overlap
+        count descending then `note_id`. Never falls back to other scenes. Reads
+        through `self.backend` (the store backend), not the agent filesystem.
+
+        Args:
+            scene_id: Exact scene identifier (never traverses other scenes).
+            tags: Optional query tags for overlap filtering/ranking.
+            max_bytes: Maximum UTF-8 bytes of `content` (never cut mid-line).
+            max_lines: Maximum lines of `content`.
+
+        Returns:
+            `MemoryIndexMatch` with `content` and included `note_ids`.
+        """
+        validate_segment(scene_id, "scene_id")
+        query_tags = validate_tags(tags)
+        active_notes = self.list_notes(scene_id, status="active")
+        return _build_index_match(
+            scene_id=scene_id,
+            path=memory_index_file_path(self.memory_root, scene_id),
+            active_notes=active_notes,
+            query_tags=query_tags,
+            max_bytes=max_bytes,
+            max_lines=max_lines,
+        )
+
+    async def aget_memory_index(
+        self,
+        scene_id: str,
+        *,
+        tags: Sequence[str] | None = None,
+        max_bytes: int = 4_096,
+        max_lines: int = 80,
+    ) -> MemoryIndexMatch:
+        """Async counterpart of `get_memory_index`."""
+        validate_segment(scene_id, "scene_id")
+        query_tags = validate_tags(tags)
+        active_notes = await self.alist_notes(scene_id, status="active")
+        return _build_index_match(
+            scene_id=scene_id,
+            path=memory_index_file_path(self.memory_root, scene_id),
+            active_notes=active_notes,
+            query_tags=query_tags,
+            max_bytes=max_bytes,
+            max_lines=max_lines,
+        )
+
+    def get_memory_index_markdown(self, scene_id: str) -> str | None:
+        """Return stored `MEMORY.md` text for `scene_id`, or `None` if absent."""
+        validate_segment(scene_id, "scene_id")
+        return self._read_text(memory_index_file_path(self.memory_root, scene_id))
+
+    async def aget_memory_index_markdown(self, scene_id: str) -> str | None:
+        """Async counterpart of `get_memory_index_markdown`."""
+        validate_segment(scene_id, "scene_id")
+        return await self._aread_text(memory_index_file_path(self.memory_root, scene_id))
+
+    def rebuild_memory_index(
+        self,
+        scene_id: str,
+        *,
+        max_bytes: int = DEFAULT_INDEX_MAX_BYTES,
+        max_lines: int = DEFAULT_INDEX_MAX_LINES,
+    ) -> str:
+        """Rebuild `MEMORY.md` from currently active notes in `entries.json` and return it."""
+        validate_segment(scene_id, "scene_id")
+        _validate_index_limits(max_bytes, max_lines)
+        active_notes = self.list_notes(scene_id, status="active")
+        text = render_memory_index_markdown(scene_id, active_notes, max_bytes=max_bytes, max_lines=max_lines)
+        path = memory_index_file_path(self.memory_root, scene_id)
+        if text and text != self._read_text(path):
+            self._write_files([(path, text.encode())])
+        return text
+
+    async def arebuild_memory_index(
+        self,
+        scene_id: str,
+        *,
+        max_bytes: int = DEFAULT_INDEX_MAX_BYTES,
+        max_lines: int = DEFAULT_INDEX_MAX_LINES,
+    ) -> str:
+        """Async counterpart of `rebuild_memory_index`."""
+        validate_segment(scene_id, "scene_id")
+        _validate_index_limits(max_bytes, max_lines)
+        active_notes = await self.alist_notes(scene_id, status="active")
+        text = render_memory_index_markdown(scene_id, active_notes, max_bytes=max_bytes, max_lines=max_lines)
+        path = memory_index_file_path(self.memory_root, scene_id)
+        if text and text != await self._aread_text(path):
+            await self._awrite_files([(path, text.encode())])
+        return text
+
     def _recent_cases(self, scene_id: str, recent_runs: int) -> list[RunCase]:
         runs = self.list_runs(scene_id)[-recent_runs:]
         return [case for r in runs if (case := self._read_case(scene_id, r["run_id"])) is not None]
@@ -977,45 +1400,69 @@ class SceneMemoryStore:
         max_playbook_bytes: int = DEFAULT_MAX_PLAYBOOK_BYTES,
         transcript_char_budget: int = 24_000,
         model: BaseChatModel | None = None,
-        distiller: Distiller | None = None,
+        distiller: Distiller | NoteDistiller | None = None,
+        playbook_format: PlaybookFormat = "sections",
+        max_note_chars: int = DEFAULT_MAX_NOTE_CHARS,
+        index_max_bytes: int = DEFAULT_INDEX_MAX_BYTES,
     ) -> PlaybookState:
-        """Heavy-tier consolidation of raw archive, inbox, todos, and receipts into `playbook.md`.
+        """Heavy-tier consolidation into seven-section `playbook.md` or index-format notes.
 
-        Deterministic by default (network-free). Optional `model` or `distiller`
-        refines the six lesson sections on top of deterministic sections; LLM
-        failures fall back to deterministic output with a warning. Idempotent
-        per `run_id` and per inbox `entry_id`: repeated calls on the same run do
-        not duplicate bullets or double-count merged inbox entries.
+        `playbook_format="sections"` (store default) preserves legacy seven-section
+        behavior byte-identically. `playbook_format="index"` instead writes free-form
+        topic notes under `notes/<note_id>.md`, derived `MEMORY.md`, and `notes.json`
+        bookkeeping (never writing `playbook.md` or `playbook.json`), and registers
+        notes as `active` entries in `entries.json` without clobbering other entries.
 
         Args:
             scene_id: Target scene ID (validated path segment).
             run_id: Optional run ID whose raw archive and case receipt to merge.
-            tags: Additional scene tags to associate with the playbook.
-            recent_runs: Number of recent run outcomes to summarize (`最近 N 次结果摘要`).
+            tags: Additional scene tags to associate with the playbook or notes.
+            recent_runs: Number of recent run outcomes to summarize (sections mode).
             max_inbox_items: Maximum unmerged inbox entries processed per pass.
-            max_section_items: Maximum bullets retained per lesson section.
-            max_item_chars: Maximum characters per bullet.
+            max_section_items: Maximum bullets retained per section or note group.
+            max_item_chars: Maximum characters per deterministic bullet.
             max_playbook_bytes: Maximum UTF-8 size of stored `playbook.md`.
             transcript_char_budget: Maximum evidence characters sent to optional `model`/`distiller`.
-            model: Optional chat model for LLM-assisted section refinement.
-            distiller: Optional custom callable returning section bullet mappings.
+            model: Optional chat model for LLM-assisted refinement (JSON note specs in index mode).
+            distiller: Optional custom callable returning section mappings (both modes) or
+                note spec mappings/sequences (index mode). In index mode a legacy
+                section mapping is converted into natural notes; invalid items are
+                skipped and unusable output or errors fall back to deterministic notes.
+            playbook_format: `'sections'` (default) or `'index'`.
+            max_note_chars: Maximum characters of a note's Markdown body (index mode).
+            index_max_bytes: Maximum UTF-8 bytes of derived `MEMORY.md` (index mode).
 
         Returns:
-            The persisted active `PlaybookState`.
+            Persisted `PlaybookState` (`sections` lists are empty in `index` mode while
+            `merged_inbox_entry_ids` and `consolidated_run_ids` reflect note bookkeeping).
 
         Raises:
-            ValueError: If path segments, tags, or positive limits are invalid.
+            ValueError: If path segments, tags, format, or positive limits are invalid.
         """
+        fmt = validate_playbook_format(playbook_format)
         limits = _validate_consolidate_limits(
             recent_runs, max_inbox_items, max_section_items, max_item_chars, max_playbook_bytes, transcript_char_budget
         )
         resolved_tags = validate_tags(tags)
         run_key = validate_segment(run_id, "run_id") if run_id is not None else None
+        if fmt == "index":
+            return self._consolidate_notes_sync(
+                scene_id,
+                run_key=run_key,
+                resolved_tags=resolved_tags,
+                limits=limits,
+                max_note_chars=max_note_chars,
+                index_max_bytes=index_max_bytes,
+                model=model,
+                distiller=distiller,
+            )
         with self._lock:
             data = self._load_consolidation_inputs(scene_id, run_key, resolved_tags, limits.recent_runs, limits.max_inbox_items)
             state = self._assemble_state(data, scene_id, run_key, limits.max_section_items, limits.max_item_chars, limits.recent_runs)
             payload = self._distill_payload(state, data, scene_id, run_key, limits.transcript_char_budget)
-            llm_sections = self._llm_sections_sync(payload, model, distiller, limits.max_section_items, limits.max_item_chars)
+            llm_sections = self._llm_sections_sync(
+                payload, model, cast("Distiller | None", distiller), limits.max_section_items, limits.max_item_chars
+            )
             if llm_sections:
                 state["sections"] = merge_llm_into_sections(
                     state["sections"], llm_sections, max_items=limits.max_section_items, max_chars=limits.max_item_chars
@@ -1035,24 +1482,210 @@ class SceneMemoryStore:
         max_playbook_bytes: int = DEFAULT_MAX_PLAYBOOK_BYTES,
         transcript_char_budget: int = 24_000,
         model: BaseChatModel | None = None,
-        distiller: Distiller | None = None,
+        distiller: Distiller | NoteDistiller | None = None,
+        playbook_format: PlaybookFormat = "sections",
+        max_note_chars: int = DEFAULT_MAX_NOTE_CHARS,
+        index_max_bytes: int = DEFAULT_INDEX_MAX_BYTES,
     ) -> PlaybookState:
         """Async counterpart of `consolidate` using async backend and model APIs."""
+        fmt = validate_playbook_format(playbook_format)
         limits = _validate_consolidate_limits(
             recent_runs, max_inbox_items, max_section_items, max_item_chars, max_playbook_bytes, transcript_char_budget
         )
         resolved_tags = validate_tags(tags)
         run_key = validate_segment(run_id, "run_id") if run_id is not None else None
+        if fmt == "index":
+            return await self._aconsolidate_notes_async(
+                scene_id,
+                run_key=run_key,
+                resolved_tags=resolved_tags,
+                limits=limits,
+                max_note_chars=max_note_chars,
+                index_max_bytes=index_max_bytes,
+                model=model,
+                distiller=distiller,
+            )
         with self._lock:
             data = await self._aload_consolidation_inputs(scene_id, run_key, resolved_tags, limits.recent_runs, limits.max_inbox_items)
             state = self._assemble_state(data, scene_id, run_key, limits.max_section_items, limits.max_item_chars, limits.recent_runs)
             payload = self._distill_payload(state, data, scene_id, run_key, limits.transcript_char_budget)
-            llm_sections = await self._llm_sections_async(payload, model, distiller, limits.max_section_items, limits.max_item_chars)
+            llm_sections = await self._llm_sections_async(
+                payload, model, cast("Distiller | None", distiller), limits.max_section_items, limits.max_item_chars
+            )
             if llm_sections:
                 state["sections"] = merge_llm_into_sections(
                     state["sections"], llm_sections, max_items=limits.max_section_items, max_chars=limits.max_item_chars
                 )
             return await self._afinalize_consolidation(state, limits.max_playbook_bytes, limits.recent_runs)
+
+    def _load_notes_inputs(self, scene_id: str, run_key: str | None, resolved_tags: list[str], max_inbox_items: int) -> _NotesConsolidationData:
+        state = _parse_notes_state(self._read_text(notes_state_file_path(self.memory_root, scene_id)), scene_id)
+        inbox_all = self.list_inbox_entries(scene_id)
+        merged_set = set(state["merged_inbox_entry_ids"])
+        pending = [e for e in inbox_all if e["entry_id"] not in merged_set][:max_inbox_items]
+        archive = self.read_run_archive(scene_id, run_key) if run_key else []
+        case = self._read_case(scene_id, run_key) if run_key else None
+        combined = validate_tags([*state["tags"], *resolved_tags, *[t for e in pending for t in e["tags"]]])
+        existing = {n.id: n for n in self.list_notes(scene_id, status=None)}
+        ledger = _parse_entries(self._read_text(entries_file_path(self.memory_root, scene_id)), scene_id)
+        return _NotesConsolidationData(state, pending, archive, case, combined, existing, ledger)
+
+    async def _aload_notes_inputs(
+        self, scene_id: str, run_key: str | None, resolved_tags: list[str], max_inbox_items: int
+    ) -> _NotesConsolidationData:
+        state = _parse_notes_state(await self._aread_text(notes_state_file_path(self.memory_root, scene_id)), scene_id)
+        inbox_all = await self.alist_inbox_entries(scene_id)
+        merged_set = set(state["merged_inbox_entry_ids"])
+        pending = [e for e in inbox_all if e["entry_id"] not in merged_set][:max_inbox_items]
+        archive = await self.aread_run_archive(scene_id, run_key) if run_key else []
+        case = await self._aread_case(scene_id, run_key) if run_key else None
+        combined = validate_tags([*state["tags"], *resolved_tags, *[t for e in pending for t in e["tags"]]])
+        existing = {n.id: n for n in await self.alist_notes(scene_id, status=None)}
+        ledger = _parse_entries(await self._aread_text(entries_file_path(self.memory_root, scene_id)), scene_id)
+        return _NotesConsolidationData(state, pending, archive, case, combined, existing, ledger)
+
+    def _note_custom_raw_sync(self, payload: DistillInput, model: BaseChatModel | None, distiller: NoteDistiller | Distiller | None) -> object | None:
+        try:
+            if distiller is not None:
+                raw = distiller(payload)
+                if inspect.isawaitable(raw):
+                    if inspect.iscoroutine(raw):
+                        raw.close()
+                    logger.warning("Async distiller callable requires aconsolidate; using deterministic notes")
+                    return None
+                return raw
+            if model is not None:
+                response = model.invoke(note_llm_messages(payload["evidence"]))
+                return parse_llm_note_output(text_from_content(response.content))
+        except GraphBubbleUp:
+            raise
+        except Exception:  # noqa: BLE001  # Optional custom/LLM notes fall back to deterministic notes.
+            logger.warning("LLM note distillation failed; using deterministic notes", exc_info=True)
+        return None
+
+    async def _note_custom_raw_async(
+        self, payload: DistillInput, model: BaseChatModel | None, distiller: NoteDistiller | Distiller | None
+    ) -> object | None:
+        try:
+            if distiller is not None:
+                raw = distiller(payload)
+                return await raw if inspect.isawaitable(raw) else raw
+            if model is not None:
+                response = await model.ainvoke(note_llm_messages(payload["evidence"]))
+                return parse_llm_note_output(text_from_content(response.content))
+        except GraphBubbleUp:
+            raise
+        except Exception:  # noqa: BLE001  # Optional custom/LLM notes fall back to deterministic notes.
+            logger.warning("Async LLM note distillation failed; using deterministic notes", exc_info=True)
+        return None
+
+    def _consolidate_notes_sync(
+        self,
+        scene_id: str,
+        *,
+        run_key: str | None,
+        resolved_tags: list[str],
+        limits: _ConsolidateLimits,
+        max_note_chars: int,
+        index_max_bytes: int,
+        model: BaseChatModel | None,
+        distiller: NoteDistiller | Distiller | None,
+    ) -> PlaybookState:
+        validate_segment(scene_id, "scene_id")
+        note_cap = cast("int", _positive_int("max_note_chars", max_note_chars))
+        index_cap = cast("int", _positive_int("index_max_bytes", index_max_bytes))
+        with self._lock:
+            data = self._load_notes_inputs(scene_id, run_key, resolved_tags, limits.max_inbox_items)
+            run_repeat = run_key is not None and run_key in data.state["consolidated_run_ids"]
+            drafts: list[NoteDraft] = []
+            if not run_repeat or data.pending:
+                fresh_archive = [] if run_repeat else data.archive
+                fresh_case = None if run_repeat else data.case
+                custom_requested = model is not None or distiller is not None
+                raw_custom: object | None = None
+                if custom_requested:
+                    payload = _note_distill_payload(
+                        scene_id, run_key, data.tags, fresh_archive, data.pending, fresh_case, limits.transcript_char_budget
+                    )
+                    raw_custom = self._note_custom_raw_sync(payload, model, distiller)
+                drafts = resolve_note_drafts(
+                    raw_custom=raw_custom,
+                    custom_requested=custom_requested,
+                    scene_id=scene_id,
+                    tags=data.tags,
+                    inbox=data.pending,
+                    archive=fresh_archive,
+                    case=fresh_case,
+                    max_items=limits.max_section_items,
+                    max_item_chars=limits.max_item_chars,
+                    max_note_chars=note_cap,
+                )
+            state, files = _assemble_notes_consolidation(
+                root=self.memory_root,
+                scene_id=scene_id,
+                run_key=run_key,
+                data=data,
+                drafts=drafts,
+                max_section_items=limits.max_section_items,
+                max_note_chars=note_cap,
+                index_max_bytes=index_cap,
+            )
+            self._write_files(files)
+            return state
+
+    async def _aconsolidate_notes_async(
+        self,
+        scene_id: str,
+        *,
+        run_key: str | None,
+        resolved_tags: list[str],
+        limits: _ConsolidateLimits,
+        max_note_chars: int,
+        index_max_bytes: int,
+        model: BaseChatModel | None,
+        distiller: NoteDistiller | Distiller | None,
+    ) -> PlaybookState:
+        validate_segment(scene_id, "scene_id")
+        note_cap = cast("int", _positive_int("max_note_chars", max_note_chars))
+        index_cap = cast("int", _positive_int("index_max_bytes", index_max_bytes))
+        with self._lock:
+            data = await self._aload_notes_inputs(scene_id, run_key, resolved_tags, limits.max_inbox_items)
+            run_repeat = run_key is not None and run_key in data.state["consolidated_run_ids"]
+            drafts: list[NoteDraft] = []
+            if not run_repeat or data.pending:
+                fresh_archive = [] if run_repeat else data.archive
+                fresh_case = None if run_repeat else data.case
+                custom_requested = model is not None or distiller is not None
+                raw_custom: object | None = None
+                if custom_requested:
+                    payload = _note_distill_payload(
+                        scene_id, run_key, data.tags, fresh_archive, data.pending, fresh_case, limits.transcript_char_budget
+                    )
+                    raw_custom = await self._note_custom_raw_async(payload, model, distiller)
+                drafts = resolve_note_drafts(
+                    raw_custom=raw_custom,
+                    custom_requested=custom_requested,
+                    scene_id=scene_id,
+                    tags=data.tags,
+                    inbox=data.pending,
+                    archive=fresh_archive,
+                    case=fresh_case,
+                    max_items=limits.max_section_items,
+                    max_item_chars=limits.max_item_chars,
+                    max_note_chars=note_cap,
+                )
+            state, files = _assemble_notes_consolidation(
+                root=self.memory_root,
+                scene_id=scene_id,
+                run_key=run_key,
+                data=data,
+                drafts=drafts,
+                max_section_items=limits.max_section_items,
+                max_note_chars=note_cap,
+                index_max_bytes=index_cap,
+            )
+            await self._awrite_files(files)
+            return state
 
     def _distill_payload(self, state: PlaybookState, data: _ConsolidationInputs, scene_id: str, run_id: str | None, budget: int) -> DistillInput:
         return {
@@ -1226,7 +1859,7 @@ class SceneMemoryStore:
         `merge_rate` = merged inbox entries divided by total persisted inbox
         entries for this scene (`0.0` when the inbox is empty). An inbox entry
         counts as merged once heavy consolidation has processed it into the
-        scene playbook (deduplicated lessons still count as merged).
+        scene playbook or scene notes (deduplicated lessons still count as merged).
 
         Args:
             scene_id: Validated scene ID.
@@ -1236,7 +1869,8 @@ class SceneMemoryStore:
         """
         inbox = self.list_inbox_entries(scene_id)
         playbook = self.get_playbook(scene_id)
-        merged_ids = set(playbook["merged_inbox_entry_ids"]) if playbook else set()
+        notes_state = _parse_notes_state(self._read_text(notes_state_file_path(self.memory_root, scene_id)), scene_id)
+        merged_ids = (set(playbook["merged_inbox_entry_ids"]) if playbook else set()) | set(notes_state["merged_inbox_entry_ids"])
         total = len(inbox)
         merged = sum(1 for entry in inbox if entry["entry_id"] in merged_ids)
         return {
@@ -1250,7 +1884,8 @@ class SceneMemoryStore:
         """Async counterpart of `inbox_stats`."""
         inbox = await self.alist_inbox_entries(scene_id)
         playbook = await self.aget_playbook(scene_id)
-        merged_ids = set(playbook["merged_inbox_entry_ids"]) if playbook else set()
+        notes_state = _parse_notes_state(await self._aread_text(notes_state_file_path(self.memory_root, scene_id)), scene_id)
+        merged_ids = (set(playbook["merged_inbox_entry_ids"]) if playbook else set()) | set(notes_state["merged_inbox_entry_ids"])
         total = len(inbox)
         merged = sum(1 for entry in inbox if entry["entry_id"] in merged_ids)
         return {

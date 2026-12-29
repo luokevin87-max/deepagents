@@ -26,8 +26,20 @@ Opt-in extensions (all default off so existing behavior is unchanged):
 - `enable_playbook=True`: matches the current `scene_id` playbook by exact scene
   isolation plus optional tag overlap (`scene_tags` in state or constructor) and
   injects a budget-bounded slice into the model system prompt. Explicitly cited
-  playbook bullet IDs (`pb-...`) flow into run receipts and `entries.json` ledgers;
-  injected bullet IDs are tracked separately in state `injected_playbook_ids`.
+  playbook bullet IDs (`pb-...`) or note IDs (`nt-...`) flow into run receipts and
+  `entries.json` ledgers; injected IDs are tracked separately in state
+  `injected_playbook_ids`.
+
+`playbook_format` selects the consolidation and injection shape when either
+extension is enabled (default `'index'` on middleware):
+- `'index'` (default): heavy consolidation writes free-form topic notes at
+  `/memory/scenes/<scene_id>/notes/<note_id>.md` plus a derived short index
+  `MEMORY.md` (only `active` ledger notes listed). Runs inject ONLY a budgeted
+  short index with a purpose hint, and `read_scene_note` is mounted on `self.tools`
+  to read note bodies on demand through the store's backend. Notes read via
+  `read_scene_note` are added to `cited_memory_ids` and counted as cited in receipts.
+- `'sections'`: legacy seven-section `playbook.md` behavior (`pb-` bullet IDs,
+  fixed sections, no extra tools) — 100% backward compatible.
 """
 
 from __future__ import annotations
@@ -43,7 +55,9 @@ from langchain_core.runnables.config import ensure_config
 from langgraph.errors import GraphBubbleUp
 
 from deepagents.middleware._scene_contracts import (
+    DEFAULT_MAX_NOTE_CHARS,
     DEFAULT_MEMORY_ROOT,
+    DEFAULT_NOTE_READ_MAX_CHARS,
     DEFAULT_RECENT_RUNS,
     DEFAULT_SCENE_ID,
     DEFAULT_STALE_AFTER_RUNS,
@@ -53,6 +67,8 @@ from deepagents.middleware._scene_contracts import (
     EntryStatus,
     InboxEntry,
     InboxStats,
+    MemoryIndexMatch,
+    PlaybookFormat,
     PlaybookMatch,
     PlaybookState,
     RunCase,
@@ -63,10 +79,13 @@ from deepagents.middleware._scene_contracts import (
     extract_todos,
     extract_tool_calls,
     validate_outcome,
+    validate_playbook_format,
     validate_segment,
     validate_tags,
 )
 from deepagents.middleware._scene_distill import extract_cited_bullet_ids, find_compacted_messages, text_from_content
+from deepagents.middleware._scene_note_tool import build_read_scene_note_tool
+from deepagents.middleware._scene_notes import NoteDistiller, SceneNote
 from deepagents.middleware._scene_store import Distiller, SceneMemoryStore
 from deepagents.middleware._utils import append_to_system_message
 
@@ -76,6 +95,7 @@ if TYPE_CHECKING:
     from langchain.agents.middleware.types import ModelRequest, ModelResponse, ToolCallRequest
     from langchain.chat_models import BaseChatModel
     from langchain_core.messages import ToolMessage
+    from langchain_core.tools import BaseTool
     from langgraph.runtime import Runtime
     from langgraph.types import Command
 
@@ -97,6 +117,9 @@ __all__ = [
     "EntryStatus",
     "InboxEntry",
     "InboxStats",
+    "MemoryIndexMatch",
+    "NoteDistiller",
+    "PlaybookFormat",
     "PlaybookMatch",
     "PlaybookState",
     "RunCase",
@@ -107,6 +130,7 @@ __all__ = [
     "SceneMemoryMiddleware",
     "SceneMemoryState",
     "SceneMemoryStore",
+    "SceneNote",
 ]
 
 _DEFAULT_INJECTION_BYTES = 4_000
@@ -121,10 +145,12 @@ class SceneMemoryState(AgentState):
             `agent_id` / graph name / `'default'` when omitted.
         run_id: Run identifier supplied by caller or generated at run start.
         outcome: Optional run outcome hint (`'success'` or `'failure'`).
-        cited_memory_ids: Scene memory entry IDs cited by this run.
+        cited_memory_ids: Scene memory entry IDs (`pb-` or `nt-`) cited or read by this run.
         scene_tags: Optional tags used for playbook tag-overlap matching.
-        playbook_context: Budget-bounded matched playbook slice loaded at run start.
-        injected_playbook_ids: Playbook bullet IDs included in `playbook_context`.
+        playbook_context: Budget-bounded playbook slice (`sections`) or short scene
+            memory index (`index`) loaded at run start.
+        injected_playbook_ids: `pb-` bullet IDs included in `playbook_context` in
+            `sections` mode, or `nt-` note IDs listed in the index in `index` mode.
     """
 
     scene_id: NotRequired[str]
@@ -213,8 +239,14 @@ class SceneMemoryMiddleware(AgentMiddleware[SceneMemoryState, ContextT, Response
         distill_model: Optional chat model for LLM-assisted heavy consolidation.
         distiller: Optional custom consolidation callable for heavy consolidation.
         count_injected_as_cited: When `enable_playbook=True`, count merely injected
-            playbook bullets as cited in run receipts. Defaults to `False` so only
-            explicit citations drive suspect/stale receipt transitions.
+            playbook bullets or index notes as cited in run receipts. Defaults to
+            `False` so only explicit citations (or `read_scene_note` reads) drive
+            suspect/stale receipt transitions.
+        playbook_format: `'index'` (default) for Claude-style `MEMORY.md` index +
+            free-form notes with `read_scene_note`, or `'sections'` for the legacy
+            seven-section `playbook.md` behavior.
+        max_note_chars: Maximum characters of a distilled note body (index mode).
+        max_note_read_chars: Maximum characters returned by `read_scene_note`.
     """
 
     trace_policy = TracePolicy(process_inputs=omit_payload, process_outputs=omit_payload)
@@ -241,8 +273,11 @@ class SceneMemoryMiddleware(AgentMiddleware[SceneMemoryState, ContextT, Response
         injection_max_bytes: int = _DEFAULT_INJECTION_BYTES,
         injection_max_lines: int = _DEFAULT_INJECTION_LINES,
         distill_model: BaseChatModel | None = None,
-        distiller: Distiller | None = None,
+        distiller: Distiller | NoteDistiller | None = None,
         count_injected_as_cited: bool = False,
+        playbook_format: PlaybookFormat = "index",
+        max_note_chars: int = DEFAULT_MAX_NOTE_CHARS,
+        max_note_read_chars: int = DEFAULT_NOTE_READ_MAX_CHARS,
     ) -> None:
         """Initialize middleware with backend/store, receipt thresholds, and opt-in flags."""
         super().__init__()
@@ -263,6 +298,9 @@ class SceneMemoryMiddleware(AgentMiddleware[SceneMemoryState, ContextT, Response
         )
         self._enable_distill = enable_distill
         self._enable_playbook = enable_playbook
+        self._playbook_format = validate_playbook_format(playbook_format)
+        self._max_note_chars = _positive_limit("max_note_chars", max_note_chars)
+        self._max_note_read_chars = _positive_limit("max_note_read_chars", max_note_read_chars)
         self._scene_tags = validate_tags(scene_tags)
         self._recent_runs = _positive_limit("recent_runs", recent_runs)
         self._injection_max_bytes = _positive_limit("injection_max_bytes", injection_max_bytes)
@@ -270,6 +308,16 @@ class SceneMemoryMiddleware(AgentMiddleware[SceneMemoryState, ContextT, Response
         self._distill_model = distill_model
         self._distiller = distiller
         self._count_injected_as_cited = count_injected_as_cited
+        self.tools: list[BaseTool] = []
+        if self._enable_playbook and self._playbook_format == "index":
+            self.tools = [
+                build_read_scene_note_tool(
+                    store=self._store,
+                    memory_root=self._store.memory_root,
+                    resolve_scene_id=self._resolve_scene_id,
+                    max_read_chars=self._max_note_read_chars,
+                )
+            ]
         if self._enable_distill and summarization is not None:
             self._register_summarization_hooks(summarization)
 
@@ -352,18 +400,22 @@ class SceneMemoryMiddleware(AgentMiddleware[SceneMemoryState, ContextT, Response
             "injected_playbook_ids": list(matches[0]["entry_ids"]) if matches else [],
         }
 
+    def _index_state_updates(self, match: MemoryIndexMatch) -> dict[str, object]:
+        return {"playbook_context": match["content"], "injected_playbook_ids": list(match["note_ids"])}
+
     def before_agent(self, state: SceneMemoryState, runtime: Runtime[ContextT]) -> dict[str, object] | None:
-        """Resolve `scene_id`/`run_id` and optionally load matched playbook context."""
+        """Resolve `scene_id`/`run_id` and optionally load matched playbook or index context."""
         mapping = cast("Mapping[str, object]", state)
         updates = self._base_agent_update(mapping, runtime)
         if self._enable_playbook:
-            matches = self._store.match_playbooks(
-                cast("str", updates["scene_id"]),
-                tags=self._resolve_tags(mapping),
-                max_bytes=self._injection_max_bytes,
-                max_lines=self._injection_max_lines,
-            )
-            updates.update(self._playbook_state_updates(matches))
+            scene_id = cast("str", updates["scene_id"])
+            tags = self._resolve_tags(mapping)
+            if self._playbook_format == "index":
+                match = self._store.get_memory_index(scene_id, tags=tags, max_bytes=self._injection_max_bytes, max_lines=self._injection_max_lines)
+                updates.update(self._index_state_updates(match))
+            else:
+                matches = self._store.match_playbooks(scene_id, tags=tags, max_bytes=self._injection_max_bytes, max_lines=self._injection_max_lines)
+                updates.update(self._playbook_state_updates(matches))
         return updates
 
     async def abefore_agent(self, state: SceneMemoryState, runtime: Runtime[ContextT]) -> dict[str, object] | None:
@@ -371,13 +423,18 @@ class SceneMemoryMiddleware(AgentMiddleware[SceneMemoryState, ContextT, Response
         mapping = cast("Mapping[str, object]", state)
         updates = self._base_agent_update(mapping, runtime)
         if self._enable_playbook:
-            matches = await self._store.amatch_playbooks(
-                cast("str", updates["scene_id"]),
-                tags=self._resolve_tags(mapping),
-                max_bytes=self._injection_max_bytes,
-                max_lines=self._injection_max_lines,
-            )
-            updates.update(self._playbook_state_updates(matches))
+            scene_id = cast("str", updates["scene_id"])
+            tags = self._resolve_tags(mapping)
+            if self._playbook_format == "index":
+                match = await self._store.aget_memory_index(
+                    scene_id, tags=tags, max_bytes=self._injection_max_bytes, max_lines=self._injection_max_lines
+                )
+                updates.update(self._index_state_updates(match))
+            else:
+                matches = await self._store.amatch_playbooks(
+                    scene_id, tags=tags, max_bytes=self._injection_max_bytes, max_lines=self._injection_max_lines
+                )
+                updates.update(self._playbook_state_updates(matches))
         return updates
 
     def _sync_receipt_from_state(self, state: Mapping[str, object], runtime: object | None, outcome: RunOutcome) -> None:
@@ -632,22 +689,26 @@ class SceneMemoryMiddleware(AgentMiddleware[SceneMemoryState, ContextT, Response
         run_id: str | None = None,
         tags: Sequence[str] | None = None,
         model: BaseChatModel | None = None,
-        distiller: Distiller | None = None,
+        distiller: Distiller | NoteDistiller | None = None,
+        playbook_format: PlaybookFormat | None = None,
+        max_note_chars: int | None = None,
     ) -> PlaybookState:
-        """Run heavy-tier consolidation into `playbook.md` for `scene_id`.
+        """Run heavy-tier consolidation into notes + `MEMORY.md` or `playbook.md` for `scene_id`.
 
         Args:
             scene_id: Target scene ID (defaults to configured default scene).
             run_id: Optional run ID whose raw archive and case receipt to merge.
-            tags: Optional additional tags for matching and playbook metadata.
+            tags: Optional additional tags for matching and playbook/note metadata.
             model: Optional LLM override (falls back to constructor `distill_model`).
             distiller: Optional custom callable override (falls back to constructor `distiller`).
+            playbook_format: Format override (defaults to constructor `playbook_format`, `'index'` by default).
+            max_note_chars: Note body character budget override (defaults to constructor `max_note_chars`).
 
         Returns:
-            Persisted active `PlaybookState`.
+            Persisted `PlaybookState` (`sections` lists are empty in `index` mode).
 
         Raises:
-            ValueError: If `scene_id`, `run_id`, or `tags` are invalid.
+            ValueError: If `scene_id`, `run_id`, `tags`, or format are invalid.
         """
         resolved = validate_segment(scene_id, "scene_id") if scene_id is not None else (self.default_scene_id or self.agent_id or DEFAULT_SCENE_ID)
         return self._store.consolidate(
@@ -657,6 +718,8 @@ class SceneMemoryMiddleware(AgentMiddleware[SceneMemoryState, ContextT, Response
             recent_runs=self._recent_runs,
             model=model if model is not None else self._distill_model,
             distiller=distiller if distiller is not None else self._distiller,
+            playbook_format=playbook_format if playbook_format is not None else self._playbook_format,
+            max_note_chars=max_note_chars if max_note_chars is not None else self._max_note_chars,
         )
 
     async def aconsolidate(
@@ -666,7 +729,9 @@ class SceneMemoryMiddleware(AgentMiddleware[SceneMemoryState, ContextT, Response
         run_id: str | None = None,
         tags: Sequence[str] | None = None,
         model: BaseChatModel | None = None,
-        distiller: Distiller | None = None,
+        distiller: Distiller | NoteDistiller | None = None,
+        playbook_format: PlaybookFormat | None = None,
+        max_note_chars: int | None = None,
     ) -> PlaybookState:
         """Async counterpart of `consolidate`."""
         resolved = validate_segment(scene_id, "scene_id") if scene_id is not None else (self.default_scene_id or self.agent_id or DEFAULT_SCENE_ID)
@@ -677,6 +742,40 @@ class SceneMemoryMiddleware(AgentMiddleware[SceneMemoryState, ContextT, Response
             recent_runs=self._recent_runs,
             model=model if model is not None else self._distill_model,
             distiller=distiller if distiller is not None else self._distiller,
+            playbook_format=playbook_format if playbook_format is not None else self._playbook_format,
+            max_note_chars=max_note_chars if max_note_chars is not None else self._max_note_chars,
+        )
+
+    def get_memory_index(
+        self,
+        scene_id: str,
+        *,
+        tags: Sequence[str] | None = None,
+        max_bytes: int | None = None,
+        max_lines: int | None = None,
+    ) -> MemoryIndexMatch:
+        """Return the budgeted scene memory index (`index` mode) for `scene_id`."""
+        return self._store.get_memory_index(
+            scene_id,
+            tags=tags,
+            max_bytes=self._injection_max_bytes if max_bytes is None else max_bytes,
+            max_lines=self._injection_max_lines if max_lines is None else max_lines,
+        )
+
+    async def aget_memory_index(
+        self,
+        scene_id: str,
+        *,
+        tags: Sequence[str] | None = None,
+        max_bytes: int | None = None,
+        max_lines: int | None = None,
+    ) -> MemoryIndexMatch:
+        """Async counterpart of `get_memory_index`."""
+        return await self._store.aget_memory_index(
+            scene_id,
+            tags=tags,
+            max_bytes=self._injection_max_bytes if max_bytes is None else max_bytes,
+            max_lines=self._injection_max_lines if max_lines is None else max_lines,
         )
 
     def match_playbooks(
