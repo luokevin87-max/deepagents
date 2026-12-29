@@ -3,23 +3,42 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from copy import deepcopy
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
 from langchain_core.messages import AIMessage, ToolMessage
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Mapping
 
     from langchain_core.messages import BaseMessage
 
 SCENE_CASE_SCHEMA_VERSION = 1
+PLAYBOOK_SCHEMA_VERSION = 1
 DEFAULT_SCENE_ID = "default"
 DEFAULT_MEMORY_ROOT = "/memory"
 DEFAULT_SUSPECT_FAILURE_THRESHOLD = 2
 DEFAULT_STALE_AFTER_RUNS = 20
+DEFAULT_RECENT_RUNS = 5
 MAX_SEGMENT_LENGTH = 200
+MAX_TAGS = 32
 MAX_TOOL_RESULT_CHARS = 4_000
+MAX_INBOX_CONTENT_CHARS = 800
+MAX_CONSOLIDATED_RUN_IDS = 500
+
+LESSON_SECTION_KEYS = ("trigger", "preconditions", "steps", "pitfalls", "verification", "boundaries")
+RECENT_RESULTS_KEY = "recent_results"
+PLAYBOOK_SECTION_KEYS = (*LESSON_SECTION_KEYS, RECENT_RESULTS_KEY)
+PLAYBOOK_SECTION_HEADINGS: dict[str, str] = {
+    "trigger": "触发条件 (Trigger)",
+    "preconditions": "前置检查 (Preconditions)",
+    "steps": "步骤序列 (Steps)",
+    "pitfalls": "已知坑 (Known Pitfalls)",
+    "verification": "验证方式 (Verification)",
+    "boundaries": "适用边界 (Boundaries)",
+    "recent_results": "最近 N 次结果摘要 (Recent Results)",
+}
 _CONTROL_CODE_MAX = 31
 _DELETE_CODE = 127
 _JSON_FENCE_OPEN = "```json\n"
@@ -109,6 +128,73 @@ class EntriesFile(TypedDict):
     entries: list[SceneMemoryEntry]
 
 
+class InboxEntry(TypedDict):
+    """One append-only raw detail entry persisted under `/memory/inbox/<scene_id>/`."""
+
+    entry_id: str
+    scene_id: str
+    run_id: str
+    kind: str
+    content: str
+    message_id: str | None
+    tags: list[str]
+    source: str
+
+
+class InboxStats(TypedDict):
+    """Inbox consolidation metrics for one scene."""
+
+    total_entries: int
+    merged_entries: int
+    unmerged_entries: int
+    merge_rate: float
+
+
+class ArchiveRecord(TypedDict):
+    """One raw transcript message persisted in a run archive JSONL file."""
+
+    key: str
+    type: str
+    content: str
+    tool_calls: list[dict[str, object]]
+    tool_call_id: str | None
+    status: str | None
+    is_summary: bool
+
+
+class PlaybookState(TypedDict):
+    """Structured scene playbook state persisted alongside `playbook.md`."""
+
+    schema_version: int
+    scene_id: str
+    tags: list[str]
+    sections: dict[str, list[str]]
+    merged_inbox_entry_ids: list[str]
+    consolidated_run_ids: list[str]
+
+
+class PlaybookMatch(TypedDict):
+    """A matched scene playbook and the prompt-ready injection slice."""
+
+    scene_id: str
+    tags: list[str]
+    score: float
+    content: str
+    path: str
+    matched_tags: list[str]
+    entry_ids: list[str]
+
+
+class DistillInput(TypedDict):
+    """Input payload passed to an optional custom `distiller` callable."""
+
+    scene_id: str
+    run_id: str | None
+    tags: list[str]
+    sections: dict[str, list[str]]
+    evidence: str
+
+
 def validate_segment(value: str, name: str) -> str:
     """Validate a safe single path segment for `scene_id` or `run_id`."""
     if not isinstance(value, str) or not value or value != value.strip():
@@ -121,6 +207,34 @@ def validate_segment(value: str, name: str) -> str:
         msg = f"{name} must not contain path separators or control characters: {value!r}"
         raise ValueError(msg)
     return value
+
+
+def validate_tags(tags: Sequence[str] | None) -> list[str]:
+    """Validate, lowercase, and deduplicate scene/playbook tags.
+
+    Tags reject path traversal and separators via `validate_segment`.
+
+    Args:
+        tags: Optional sequence of tag strings.
+
+    Returns:
+        Deduplicated lowercase tags in first-seen order (at most `MAX_TAGS`).
+
+    Raises:
+        TypeError: If `tags` is not a sequence (for example a bare string).
+        ValueError: If a tag is unsafe or empty.
+    """
+    if tags is None:
+        return []
+    if isinstance(tags, (str, bytes)) or not isinstance(tags, Sequence):
+        msg = f"tags must be a sequence of strings, got {type(tags).__name__}"
+        raise TypeError(msg)
+    normalized: list[str] = []
+    for tag in tags:
+        cleaned = validate_segment(tag, "tag").lower()
+        if cleaned not in normalized:
+            normalized.append(cleaned)
+    return normalized[:MAX_TAGS]
 
 
 def validate_outcome(value: str) -> RunOutcome:
@@ -162,6 +276,31 @@ def index_file_path(root: str, scene_id: str) -> str:
 def entries_file_path(root: str, scene_id: str) -> str:
     """Return the virtual path for a scene entries ledger."""
     return f"{scene_dir(root, scene_id)}/entries.json"
+
+
+def playbook_file_path(root: str, scene_id: str) -> str:
+    """Return the virtual path for a scene `playbook.md`."""
+    return f"{scene_dir(root, scene_id)}/playbook.md"
+
+
+def playbook_state_file_path(root: str, scene_id: str) -> str:
+    """Return the virtual path for structured `playbook.json` state."""
+    return f"{scene_dir(root, scene_id)}/playbook.json"
+
+
+def archive_file_path(root: str, scene_id: str, run_id: str) -> str:
+    """Return the virtual JSONL path for a run's raw transcript archive."""
+    return f"{scene_dir(root, scene_id)}/archive/{validate_segment(run_id, 'run_id')}.jsonl"
+
+
+def inbox_scene_dir(root: str, scene_id: str) -> str:
+    """Return the virtual inbox directory for one scene."""
+    return f"{root}/inbox/{validate_segment(scene_id, 'scene_id')}"
+
+
+def inbox_entry_file_path(root: str, scene_id: str, entry_id: str) -> str:
+    """Return the virtual path for one append-only inbox entry JSON file."""
+    return f"{inbox_scene_dir(root, scene_id)}/{validate_segment(entry_id, 'entry_id')}.json"
 
 
 def json_dicts(items: Sequence[Mapping[str, object]] | None) -> list[dict[str, object]]:
