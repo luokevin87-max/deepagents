@@ -197,4 +197,3 @@ describe('票 15：并行节点端口渲染与连线守卫', () => {
     expect(rejects.at(-1)?.reason).toContain('同一个并行开始');
   });
 });
-
