@@ -71,7 +71,7 @@ import mimetypes
 import urllib.parse
 import uuid
 import warnings
-from collections.abc import Generator, Mapping
+from collections.abc import Awaitable, Callable, Generator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Never, NotRequired, cast
@@ -131,8 +131,6 @@ DEEPAGENTS_DEFAULT_SUMMARY_PROMPT = DEFAULT_SUMMARY_PROMPT.replace(
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
-
     from langchain.agents.middleware.summarization import Summarizer
     from langchain.agents.middleware.types import ModelRequest, ModelResponse
     from langchain.chat_models import BaseChatModel
@@ -171,6 +169,29 @@ _AGENT_PROMPT_SUMMARY_FAILED = "Summary through the agent's prompt failed; summa
 
 class CompactConversationSchema(BaseModel):
     """Input schema for the `compact_conversation` tool."""
+
+
+class PreCompactContext(TypedDict):
+    """Payload passed to registered pre-compaction hooks before messages are summarized.
+
+    !!! warning "Experimental"
+
+        Pre-compaction hook contracts are experimental and may evolve.
+
+    Attributes:
+        messages: Messages about to be compacted away by summarization.
+        state: Current agent state mapping (may include `scene_id` and `run_id`).
+    """
+
+    messages: list[AnyMessage]
+    state: Mapping[str, Any]
+
+
+PreCompactHook = Callable[[PreCompactContext], None]
+"""Synchronous hook invoked before conversation messages are replaced by a summary."""
+
+AsyncPreCompactHook = Callable[[PreCompactContext], Awaitable[None]]
+"""Asynchronous hook invoked before conversation messages are replaced by a summary."""
 
 
 SUMMARIZATION_EVENT_KEY = "_summarization_event"
@@ -809,6 +830,8 @@ class _DeepAgentsSummarizationMiddleware(AgentMiddleware):
         )
 
         self._reuse_agent_prompt = reuse_agent_prompt and summarizer is None
+        self._pre_compact_hooks: list[tuple[PreCompactHook, bool]] = []
+        self._async_pre_compact_hooks: list[AsyncPreCompactHook] = []
 
         # Whether the configured token counter accepts a `tools` kwarg. Resolved
         # once here (the counter is fixed after construction) so the per-call
@@ -848,6 +871,66 @@ class _DeepAgentsSummarizationMiddleware(AgentMiddleware):
     def token_counter(self) -> TokenCounter:
         """Function to count tokens in messages."""
         return self._lc_helper.token_counter
+
+    def register_pre_compact_hook(self, hook: PreCompactHook, *, run_in_async: bool = True) -> None:
+        """Register a synchronous hook called before messages are summarized away.
+
+        Runs for both automatic summarization and the `compact_conversation` tool
+        (via the shared summarization engine). Hook exceptions other than
+        `GraphBubbleUp` are logged and never block compaction.
+
+        Args:
+            hook: Callable receiving a `PreCompactContext` payload.
+            run_in_async: Whether this sync hook also runs during async
+                compaction. Set `False` when registering a separate async hook
+                that uses async backend APIs.
+        """
+        for existing, _ in self._pre_compact_hooks:
+            if existing is hook or existing == hook:
+                return
+        self._pre_compact_hooks.append((hook, run_in_async))
+
+    def register_async_pre_compact_hook(self, hook: AsyncPreCompactHook) -> None:
+        """Register an asynchronous hook called before async compaction.
+
+        Only invoked on the async compaction path (`awrap_model_call` and the
+        async `compact_conversation` implementation). Exceptions other than
+        `GraphBubbleUp` are logged and never block compaction.
+
+        Args:
+            hook: Async callable receiving a `PreCompactContext` payload.
+        """
+        for existing in self._async_pre_compact_hooks:
+            if existing is hook or existing == hook:
+                return
+        self._async_pre_compact_hooks.append(hook)
+
+    def _run_pre_compact_hooks(self, context: PreCompactContext) -> None:
+        """Run sync pre-compact hooks, re-raising `GraphBubbleUp` and logging other errors."""
+        for hook, _run_in_async in list(self._pre_compact_hooks):
+            self._invoke_sync_pre_compact_hook(hook, context)
+
+    async def _arun_pre_compact_hooks(self, context: PreCompactContext) -> None:
+        """Run pre-compact hooks on the async path without blocking compaction on failure."""
+        for hook, run_in_async in list(self._pre_compact_hooks):
+            if run_in_async:
+                self._invoke_sync_pre_compact_hook(hook, context)
+        for hook in list(self._async_pre_compact_hooks):
+            try:
+                await hook(context)
+            except GraphBubbleUp:
+                raise
+            except Exception:  # noqa: BLE001  # Pre-compact capture must never block compaction.
+                logger.warning("Async pre-compact hook failed; compaction will continue", exc_info=True)
+
+    def _invoke_sync_pre_compact_hook(self, hook: PreCompactHook, context: PreCompactContext) -> None:
+        """Invoke one sync pre-compact hook with failure isolation."""
+        try:
+            hook(context)
+        except GraphBubbleUp:
+            raise
+        except Exception:  # noqa: BLE001  # Pre-compact capture must never block compaction.
+            logger.warning("Pre-compact hook failed; compaction will continue", exc_info=True)
 
     def _get_profile_limits(self) -> int | None:
         """Retrieve max input token limit from the model profile."""
@@ -1894,6 +1977,7 @@ A condensed summary follows:
             return self._with_replacements(response, replacements)
 
         messages_to_summarize, preserved_messages = self._partition_messages(truncated_messages, cutoff_index)
+        self._run_pre_compact_hooks({"messages": list(messages_to_summarize), "state": request.state})
 
         backend = self._backend
         # Upload inline media once so both offload and summary see path references.
@@ -2036,6 +2120,7 @@ A condensed summary follows:
             return self._with_replacements(response, replacements)
 
         messages_to_summarize, preserved_messages = self._partition_messages(truncated_messages, cutoff_index)
+        await self._arun_pre_compact_hooks({"messages": list(messages_to_summarize), "state": request.state})
 
         backend = self._backend
         # Upload inline media once so both offload and summary see path references.
@@ -2411,6 +2496,23 @@ class SummarizationToolMiddleware(AgentMiddleware):
         self.system_prompt = system_prompt
         self.tools: list[BaseTool] = [self._create_compact_tool()]
 
+    def register_pre_compact_hook(self, hook: PreCompactHook, *, run_in_async: bool = True) -> None:
+        """Register a sync pre-compact hook on the underlying summarization engine.
+
+        Args:
+            hook: Callable receiving a `PreCompactContext` before `compact_conversation` summarizes.
+            run_in_async: Whether the sync hook also runs during async compaction.
+        """
+        self._summarization.register_pre_compact_hook(hook, run_in_async=run_in_async)
+
+    def register_async_pre_compact_hook(self, hook: AsyncPreCompactHook) -> None:
+        """Register an async pre-compact hook on the underlying summarization engine.
+
+        Args:
+            hook: Async callable invoked before async `compact_conversation` summarizes.
+        """
+        self._summarization.register_async_pre_compact_hook(hook)
+
     def _create_compact_tool(self) -> BaseTool:
         """Create the `compact_conversation` structured tool.
 
@@ -2624,8 +2726,9 @@ class SummarizationToolMiddleware(AgentMiddleware):
             return self._nothing_to_compact(tool_call_id)
 
         session_id, create = s._resolve_session_id(runtime.state)
+        to_summarize, _ = s._partition_messages(effective, cutoff)
+        s._run_pre_compact_hooks({"messages": list(to_summarize), "state": runtime.state})
         try:
-            to_summarize, _ = s._partition_messages(effective, cutoff)
             summary = s._create_summary(to_summarize)
             file_path = s._offload_to_backend(s._backend, to_summarize, session_id, create=create)
         except Exception as exc:  # tool must return a ToolMessage, not raise
@@ -2658,8 +2761,9 @@ class SummarizationToolMiddleware(AgentMiddleware):
             return self._nothing_to_compact(tool_call_id)
 
         session_id, create = s._resolve_session_id(runtime.state)
+        to_summarize, _ = s._partition_messages(effective, cutoff)
+        await s._arun_pre_compact_hooks({"messages": list(to_summarize), "state": runtime.state})
         try:
-            to_summarize, _ = s._partition_messages(effective, cutoff)
             summary = await s._acreate_summary(to_summarize)
             file_path = await s._aoffload_to_backend(s._backend, to_summarize, session_id, create=create)
         except Exception as exc:  # tool must return a ToolMessage, not raise
