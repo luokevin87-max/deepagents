@@ -14,6 +14,8 @@ from langchain_quickjs import (
     validate_workflow_script,
 )
 
+from workflow_platform.cross_track.guards import quickjs_budget, tighten_budget
+from workflow_platform.cross_track.hitl_guard import concurrent_hitl_issue, serial_hitl_error_message
 from workflow_platform.storage.base import utc_now_iso
 
 if TYPE_CHECKING:
@@ -65,6 +67,7 @@ async def register_dynamic_asset(
     interrupt_approver_role: str = DEFAULT_INTERRUPT_ROLE,
     created_by: str = "local-user",
     budget: Mapping[str, Any] | None = None,
+    hitl_subagent_types: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Validate metadata, static rules, and dry-run before immutable storage.
 
@@ -85,13 +88,16 @@ async def register_dynamic_asset(
         }
         msg = f"动态脚本静态校验未通过: {exc}"
         raise AssetRegistrationError(msg, [issue]) from exc
+    hitl_issue = concurrent_hitl_issue(script, hitl_subagent_types)
+    if hitl_issue:
+        raise ValueError(serial_hitl_error_message(hitl_issue))
     if clean_name is not None and meta["name"] != clean_name:
         msg = f"资产 name ({clean_name}) 必须与脚本 meta.name ({meta['name']}) 一致"
         raise ValueError(msg)
     envelope = await arun_workflow(
         script,
         None,
-        {**ASSET_BUDGET, **dict(budget or {})},
+        {**ASSET_BUDGET, **quickjs_budget(tighten_budget(None, budget))},
         expected_name=meta["name"],
         allowed_subagents=allowed,
         dry_run=True,

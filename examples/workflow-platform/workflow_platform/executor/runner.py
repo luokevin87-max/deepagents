@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import logging
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from jsonschema import ValidationError as JsonSchemaError, validate as jsonschema_validate
 from langgraph.types import Command
 
 from workflow_platform.compiler import compile_workflow
+from workflow_platform.cross_track.scene_ids import workflow_scene_id
 from workflow_platform.ir.canonical import compute_ir_sha256
 from workflow_platform.ir.schema import WorkflowIR, WorkflowIRValidationError
 from workflow_platform.ir.subgraph import load_subgraph_snapshots
@@ -26,9 +28,18 @@ if TYPE_CHECKING:
     from langgraph.checkpoint.base import BaseCheckpointSaver
     from langgraph.graph.state import CompiledStateGraph
 
+    from workflow_platform.cross_track.memory_bridge import CrossTrackMemoryBridge
     from workflow_platform.registry import AgentRegistry, ToolRegistry
 
+logger = logging.getLogger(__name__)
 TERMINAL_EVENT_TYPES = frozenset({"run.completed", "run.failed", "run.cancelled"})
+_TODO_STATUS_BY_RUN_STATUS = {
+    "succeeded": "completed",
+    "completed": "completed",
+    "failed": "failed",
+    "running": "in_progress",
+    "cancelled": "cancelled",
+}
 TERMINAL_RUN_STATUSES = frozenset({"succeeded", "failed", "cancelled"})
 RESUMABLE_RUN_STATUSES = frozenset({"interrupted"})
 _DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 15.0
@@ -61,12 +72,14 @@ class WorkflowRunManager:
         tool_registry: ToolRegistry,
         heartbeat_interval: float = _DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
         resume_lease_seconds: float = 60.0,
+        memory_bridge: CrossTrackMemoryBridge | None = None,
     ) -> None:
         """Bind storage, shared checkpointer, registries, and SSE/resume settings."""
         self._storage = storage
         self._checkpointer = checkpointer
         self._agents = agent_registry
         self._tools = tool_registry
+        self._memory_bridge = memory_bridge
         self._heartbeat_interval = heartbeat_interval
         self._resume_lease_seconds = resume_lease_seconds
         self._tasks: set[asyncio.Task[Any]] = set()
@@ -211,12 +224,61 @@ class WorkflowRunManager:
         Redaction returns a fresh structure without mutating `data`, keeping
         `node_states` and run detail records intact.
         """
-        safe_data = redact_event_data(data, extra_fields=extra_fields, field_schemas=field_schemas)
         async with self._pub_lock:
-            envelope = await self._storage.append_event(run_id, event_type=event_type, ts=utc_now_iso(), data=safe_data)
-            for queue in list(self._subscribers.get(run_id, ())):
-                queue.put_nowait(envelope)
-            return envelope
+            return await self._publish_locked(run_id, event_type, data, extra_fields=extra_fields, field_schemas=field_schemas)
+
+    async def _publish_locked(
+        self,
+        run_id: str,
+        event_type: str,
+        data: dict[str, Any],
+        *,
+        extra_fields: tuple[str, ...] = (),
+        field_schemas: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Append and fan out one event while caller holds `_pub_lock`."""
+        safe_data = redact_event_data(data, extra_fields=extra_fields, field_schemas=field_schemas)
+        envelope = await self._storage.append_event(run_id, event_type=event_type, ts=utc_now_iso(), data=safe_data)
+        for queue in list(self._subscribers.get(run_id, ())):
+            queue.put_nowait(envelope)
+        return envelope
+
+    async def _finalize_terminal(
+        self,
+        run_id: str,
+        *,
+        status: str,
+        event_type: str,
+        event_data: dict[str, Any],
+        output_json: dict[str, Any] | None = None,
+        error: str | None = None,
+        node_states: dict[str, Any] | None = None,
+        field_schemas: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> bool:
+        """Atomically persist terminal run fields and publish terminal SSE event.
+
+        Run status and the terminal event become visible in the same `_pub_lock`
+        critical section, so idle SSE readers never observe a terminal status
+        without its terminal event, and live queues receive the terminal envelope
+        before they can time out into `_idle_batch`.
+        """
+        async with self._pub_lock:
+            run = await self._storage.get_run(run_id)
+            if run is None or run.get("status") in TERMINAL_RUN_STATUSES:
+                return False
+            await self._storage.update_run(
+                run_id,
+                status=status,
+                output_json=output_json,
+                error=error,
+                node_states=node_states,
+                finished_at=utc_now_iso(),
+            )
+            await self._publish_locked(run_id, event_type, event_data, field_schemas=field_schemas)
+        # Keep `_cancelled_runs` visible briefly for in-flight graph/resume CancelledError
+        # handlers, then release the marker once those handlers have drained.
+        asyncio.get_running_loop().call_later(5.0, self._cancelled_runs.discard, run_id)
+        return True
 
     async def stream_events(
         self,
@@ -277,17 +339,14 @@ class WorkflowRunManager:
             return None
 
     async def _idle_batch(self, run_id: str, last_sent: int) -> tuple[list[dict[str, Any]], int, bool]:
-        """On idle timeout, catch up missed events and decide whether to close stream."""
-        batch = await self._unseen_events(run_id, last_sent)
-        last_sent = max((int(e["seq"]) for e in batch), default=last_sent)
-        if any(e["type"] in TERMINAL_EVENT_TYPES for e in batch):
-            return batch, last_sent, True
-        run = await self._storage.get_run(run_id)
-        if run is None or run.get("status") in TERMINAL_RUN_STATUSES:
-            await asyncio.sleep(0)
-            tail = await self._unseen_events(run_id, last_sent)
-            return [*batch, *tail], last_sent, True
-        return batch, last_sent, False
+        """On idle timeout, read missed events and run status atomically under `_pub_lock`."""
+        async with self._pub_lock:
+            batch = await self._unseen_events(run_id, last_sent)
+            last_sent = max((int(e["seq"]) for e in batch), default=last_sent)
+            if any(e["type"] in TERMINAL_EVENT_TYPES for e in batch):
+                return batch, last_sent, True
+            run = await self._storage.get_run(run_id)
+            return batch, last_sent, run is None or run.get("status") in TERMINAL_RUN_STATUSES
 
     def _node_redact_hints(
         self,
@@ -351,6 +410,12 @@ class WorkflowRunManager:
             entry["error"] = event["error"]
         if "duration_ms" in event:
             entry["duration_ms"] = event["duration_ms"]
+        if "playbook_injected" in event:
+            entry["playbook_injected"] = bool(event["playbook_injected"])
+        if "playbook_available" in event:
+            entry["playbook_available"] = bool(event["playbook_available"])
+        if "playbook_scene_id" in event:
+            entry["playbook_scene_id"] = str(event["playbook_scene_id"])
         node_states[node_id] = entry
         await self._storage.update_run(run_id, node_states=node_states)
         if kind == "node.started" and node_id == dedupe_start_node_id and previous_status == "waiting":
@@ -394,6 +459,8 @@ class WorkflowRunManager:
             on_node_event=on_node_event,
             subgraph_versions=subgraph_versions or {},
             check_deprecated=check_deprecated,
+            node_hooks=self._memory_bridge.node_hooks if self._memory_bridge is not None else None,
+            run_id=run_id,
         )
 
     async def _process_graph_result(
@@ -420,16 +487,23 @@ class WorkflowRunManager:
 
         result = state.get("result") if isinstance(state, Mapping) else {}
         result_dict = dict(result) if isinstance(result, Mapping) else {"result": result}
-        await self._storage.update_run(
-            run_id,
-            status="succeeded",
-            output_json=result_dict,
-            node_states=node_states,
-            finished_at=utc_now_iso(),
-        )
-        if run_id not in self._cancelled_runs:
+        async with await self._run_lock(run_id):
+            if run_id in self._cancelled_runs:
+                return
+            run = await self._storage.get_run(run_id)
+            if run is None or run.get("status") in TERMINAL_RUN_STATUSES:
+                return
+            await self._write_flow_receipt(run_id, "success", node_states=node_states, target_status="succeeded")
             output_schema = ir.get("output_schema") if ir and isinstance(ir.get("output_schema"), Mapping) else None
-            await self._publish(run_id, "run.completed", {"output": result_dict}, field_schemas={"output": output_schema} if output_schema else None)
+            await self._finalize_terminal(
+                run_id,
+                status="succeeded",
+                event_type="run.completed",
+                event_data={"output": result_dict},
+                output_json=result_dict,
+                node_states=node_states,
+                field_schemas={"output": output_schema} if output_schema else None,
+            )
 
     @staticmethod
     def _interrupt_meta(item: Mapping[str, Any], lg_interrupt_id: str | None) -> dict[str, Any]:
@@ -530,6 +604,56 @@ class WorkflowRunManager:
             interrupt_id=first_interrupt_id or None,
         )
 
+    async def _write_flow_receipt(
+        self,
+        run_id: str,
+        outcome: Literal["success", "failure"],
+        reason: str = "",
+        *,
+        node_states: Mapping[str, Any] | None = None,
+        target_status: str | None = None,
+    ) -> None:
+        """Persist flow-level scene receipt (`flow:<workflow_id>`) before terminal SSE."""
+        if self._memory_bridge is None:
+            return
+        try:
+            run = await self._storage.get_run(run_id)
+            if run is None:
+                return
+            wf_id = str(run.get("workflow_id") or "workflow")
+            ir = run.get("ir_snapshot") or {}
+            states = node_states if node_states is not None else (run.get("node_states") or {})
+            todos: list[dict[str, str]] = []
+            phases = (ir.get("meta") or {}).get("phases") if isinstance(ir, Mapping) else None
+            if isinstance(phases, list):
+                todos = [
+                    {"content": f"{phase} (phase)", "status": _TODO_STATUS_BY_RUN_STATUS.get(str((states.get(phase) or {}).get("status")), "pending")}
+                    for phase in phases
+                ]
+            else:
+                for node in ir.get("nodes") or [] if isinstance(ir, Mapping) else []:
+                    if not isinstance(node, Mapping) or not node.get("id"):
+                        continue
+                    st = str((states.get(str(node["id"])) or {}).get("status"))
+                    cfg = node.get("config") if isinstance(node.get("config"), Mapping) else {}
+                    agent_ref = cfg.get("agent_ref")
+                    label = f"{node['id']} ({node.get('type')}" + (f", agent_ref={agent_ref}" if agent_ref else "") + ")"
+                    todos.append({"content": label, "status": _TODO_STATUS_BY_RUN_STATUS.get(st, "pending")})
+            scene_id = workflow_scene_id(wf_id)
+            run_status = target_status or str(run.get("status") or "")
+            evidence = [f"scene_id={scene_id}", f"run_id={run_id}", f"workflow_id={wf_id}", f"run_status={run_status}"]
+            if reason:
+                evidence.append(f"reason={reason[:1000]}")
+            await self._memory_bridge.record_flow_receipt(
+                run_id=run_id,
+                workflow_id=wf_id,
+                outcome=outcome,
+                todos=todos,
+                evidence=evidence,
+            )
+        except Exception as exc:  # noqa: BLE001 - flow memory receipt must never alter terminal run status
+            logger.warning("flow receipt skipped for run %s: %s", run_id, exc)
+
     async def _mark_failed(self, run_id: str, node_states: dict[str, dict[str, Any]], exc: Exception) -> None:
         if run_id in self._cancelled_runs:
             return
@@ -538,8 +662,21 @@ class WorkflowRunManager:
             if entry.get("status") == "running":
                 entry["status"] = "failed"
         failed_node = next((nid for nid, item in node_states.items() if item.get("status") == "failed"), None)
-        await self._storage.update_run(run_id, status="failed", error=error_text, node_states=node_states, finished_at=utc_now_iso())
-        await self._publish(run_id, "run.failed", {"error": error_text, "node_id": failed_node})
+        async with await self._run_lock(run_id):
+            if run_id in self._cancelled_runs:
+                return
+            current = await self._storage.get_run(run_id)
+            if current is None or current.get("status") in TERMINAL_RUN_STATUSES:
+                return
+            await self._write_flow_receipt(run_id, "failure", error_text, node_states=node_states, target_status="failed")
+            await self._finalize_terminal(
+                run_id,
+                status="failed",
+                event_type="run.failed",
+                event_data={"error": error_text, "node_id": failed_node},
+                error=error_text,
+                node_states=node_states,
+            )
 
     async def _mark_cancelled_once(
         self,
@@ -548,15 +685,34 @@ class WorkflowRunManager:
         reason: str,
     ) -> None:
         async with await self._run_lock(run_id):
-            if run_id in self._cancel_emitted:
-                return
-            states = node_states if node_states is not None else ((await self._storage.get_run(run_id)) or {}).get("node_states") or {}
-            states = copy.deepcopy(states)
-            _mark_open_nodes_cancelled(states)
-            await self._storage.update_run(run_id, status="cancelled", error=reason, node_states=states, finished_at=utc_now_iso())
-            self._cancelled_runs.add(run_id)
-            self._cancel_emitted.add(run_id)
-            await self._publish(run_id, "run.cancelled", {"error": reason, "reason": reason})
+            await self._mark_cancelled_core(run_id, node_states, reason)
+
+    async def _mark_cancelled_core(
+        self,
+        run_id: str,
+        node_states: dict[str, dict[str, Any]] | None,
+        reason: str,
+    ) -> None:
+        """Write cancelled receipt and terminal status while caller holds `_run_lock`."""
+        if run_id in self._cancel_emitted:
+            return
+        current = await self._storage.get_run(run_id)
+        if current and current.get("status") in TERMINAL_RUN_STATUSES:
+            return
+        states = node_states if node_states is not None else ((current or {}).get("node_states") or {})
+        states = copy.deepcopy(states)
+        _mark_open_nodes_cancelled(states)
+        self._cancelled_runs.add(run_id)
+        await self._write_flow_receipt(run_id, "failure", reason, node_states=states, target_status="cancelled")
+        await self._finalize_terminal(
+            run_id,
+            status="cancelled",
+            event_type="run.cancelled",
+            event_data={"error": reason, "reason": reason},
+            error=reason,
+            node_states=states,
+        )
+        self._cancel_emitted.add(run_id)
 
     async def cancel_run(self, run_id: str) -> dict[str, Any]:
         """Cancel a running or interrupted run; idempotent on `cancelled`, 409 on done.
@@ -785,4 +941,5 @@ class WorkflowRunManager:
         payload["node_outputs"] = {
             nid: st["output"] for nid, st in (payload.get("node_states") or {}).items() if isinstance(st, dict) and "output" in st
         }
+        payload["flow_scene_id"] = workflow_scene_id(str(payload.get("workflow_id") or "workflow"))
         return payload

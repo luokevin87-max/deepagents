@@ -5,12 +5,23 @@ from __future__ import annotations
 import inspect
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
+    from langchain_core.language_models import BaseChatModel
     from langchain_core.tools import BaseTool
 
 RunnerFn = Callable[[Mapping[str, Any]], Mapping[str, Any] | Awaitable[Mapping[str, Any]]]
+
+
+def runner_accepts_playbook(runner: Callable[..., object]) -> bool:
+    """Return True when `runner` explicitly declares a `playbook_context` parameter."""
+    try:
+        params = inspect.signature(runner).parameters
+    except (TypeError, ValueError):
+        return False
+    param = params.get("playbook_context")
+    return param is not None and param.kind in (param.KEYWORD_ONLY, param.POSITIONAL_OR_KEYWORD)
 
 
 @dataclass(frozen=True)
@@ -23,10 +34,21 @@ class AgentTemplate:
     output_schema: dict[str, Any]
     runner: RunnerFn
     timeout_seconds: float = 120.0
+    model: BaseChatModel | None = None
+    tools: tuple[BaseTool, ...] = ()
 
-    async def run(self, inputs: Mapping[str, Any]) -> dict[str, Any]:
-        """Execute template runner and require a dict result."""
-        result = self.runner(dict(inputs))
+    async def run(self, inputs: Mapping[str, Any], *, playbook_context: str | None = None) -> dict[str, Any]:
+        """Execute template runner, optionally passing `playbook_context` when supported.
+
+        `playbook_context` is forwarded only when `runner` explicitly declares
+        that parameter; ordinary fixture runners are called with `inputs` alone.
+        """
+        result: object
+        if playbook_context is not None and runner_accepts_playbook(self.runner):
+            runner_call = cast("Callable[..., object]", self.runner)
+            result = runner_call(dict(inputs), playbook_context=playbook_context)
+        else:
+            result = self.runner(dict(inputs))
         if inspect.isawaitable(result):
             result = await result
         if not isinstance(result, Mapping):
@@ -117,6 +139,7 @@ class AgentRegistry:
                 "input_schema": t.input_schema,
                 "output_schema": t.output_schema,
                 "timeout_seconds": t.timeout_seconds,
+                "model_driven": t.model is not None,
             }
             for t in self._items.values()
         ]

@@ -1,4 +1,4 @@
-.PHONY: format lint test tests type typecheck help
+.PHONY: format lint test tests test-e2e type typecheck help
 
 .DEFAULT_GOAL := help
 
@@ -18,6 +18,9 @@ test: ## Run unit tests
 test tests:
 	uv run --no-sync --group test pytest -n auto -vvv $(PYTEST_EXTRA) --disable-socket --allow-unix-socket $(TEST_FILE) \
 		$(COV_ARGS)
+
+test-e2e: ## Run headless Playwright cross-track E2E (fails instead of skipping when prerequisites are missing)
+	WORKFLOW_PLATFORM_REQUIRE_E2E=1 uv run --no-sync --group test pytest -q -p no:xdist tests/integration_tests/test_cross_track_e2e.py
 
 ######################
 # LINTING AND FORMATTING

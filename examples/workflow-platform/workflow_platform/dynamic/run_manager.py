@@ -5,42 +5,60 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import logging
+import time
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
+from deepagents.middleware import NoProgressMiddleware
 from langchain_core.callbacks import UsageMetadataCallbackHandler
 from langchain_core.messages import HumanMessage
 from langchain_quickjs import SUBAGENT_STREAM_EVENT_TYPE
 from langgraph.types import Command
 
 from workflow_platform.compiler.state_graph import compile_workflow
+from workflow_platform.cross_track.guards import (
+    BudgetGuardMiddleware,
+    PhasePlaybookMiddleware,
+    RunTrackerRegistry,
+    apply_cross_track_subagent_guards,
+    runner_recursion_limit,
+    tighten_budget,
+    validate_subagent_specs,
+)
+from workflow_platform.cross_track.hitl_guard import concurrent_hitl_issue, serial_hitl_error_message
+from workflow_platform.cross_track.scene_ids import phase_scene_id
 from workflow_platform.dynamic.run_service import DynamicRunService
 from workflow_platform.dynamic.runner_graph import WORKFLOW_RUNNER_GRAPH_ID, build_workflow_runner_graph
-from workflow_platform.executor.runner import WorkflowRunManager
+from workflow_platform.executor.runner import TERMINAL_RUN_STATUSES, WorkflowRunManager
 from workflow_platform.ir.template_data import (
     CONDITION_INVOICE_TEMPLATE_IR,
     INVOICE_APPROVAL_TEMPLATE_IR,
     INVOICE_TEMPLATE_IR,
     PARALLEL_INVOICE_TEMPLATE_IR,
 )
-from workflow_platform.storage.base import InterruptConflictError, utc_now_iso
+from workflow_platform.limits import CallLimitConfig
+from workflow_platform.storage.base import InterruptConflictError, RunConflictError, utc_now_iso
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
 
+    from langchain.agents.middleware.types import AgentMiddleware
     from langchain_core.runnables import RunnableConfig
     from langgraph.checkpoint.base import BaseCheckpointSaver
     from langgraph.graph.state import CompiledStateGraph
     from langgraph.types import StateSnapshot
 
+    from workflow_platform.cross_track.memory_bridge import CrossTrackMemoryBridge
     from workflow_platform.dynamic.graph_registry import GraphRegistry
     from workflow_platform.registry import AgentRegistry, ToolRegistry
     from workflow_platform.storage.base import PlatformStorage
     from workflow_platform.storage.dynamic_assets import DynamicPlatformStore
 
 RESUMABLE_STATUSES = frozenset({"interrupted"})
+logger = logging.getLogger(__name__)
 
 
 class _GraphCancelledError(Exception):
@@ -86,8 +104,13 @@ class DynamicRunManager(WorkflowRunManager):
         pricing: Mapping[str, Mapping[str, float]] | None = None,
         heartbeat_interval: float = 15.0,
         resume_lease_seconds: float = 60.0,
+        memory_bridge: CrossTrackMemoryBridge | None = None,
+        guard_limits: CallLimitConfig | None = None,
+        budget_ceiling: Mapping[str, Any] | None = None,
+        no_progress_threshold: int = 3,
     ) -> None:
-        """Initialize shared base state, graph registry entries, and subagent tools."""
+        """Initialize shared base state, graph registry entries, and guarded subagent tools."""
+        validate_subagent_specs(subagents)
         super().__init__(
             storage=storage,
             checkpointer=checkpointer,
@@ -95,18 +118,53 @@ class DynamicRunManager(WorkflowRunManager):
             tool_registry=tool_registry,
             heartbeat_interval=heartbeat_interval,
             resume_lease_seconds=resume_lease_seconds,
+            memory_bridge=memory_bridge,
         )
         self._dynamic_store = dynamic_store
         self._graphs = graph_registry
         self._run_service = run_service or DynamicRunService(max_concurrency=4)
         self._cost_per_1k_tokens = float(cost_per_1k_tokens)
         self._pricing = {k: dict(v) for k, v in (pricing or {}).items()}
-        self._subagents_spec = [dict(s) for s in subagents]
-        _, names = build_workflow_runner_graph(subagents=self._subagents_spec)
+        self._trackers = memory_bridge.trackers if memory_bridge is not None else RunTrackerRegistry()
+        self._budget_ceiling = dict(budget_ceiling) if budget_ceiling else None
+        self._guard_limits = guard_limits or CallLimitConfig(model_run_limit=10, tool_run_limit=20, model_exit_behavior="error")
+        extra_mw: list[AgentMiddleware] = []
+        if memory_bridge is not None:
+            extra_mw.append(
+                PhasePlaybookMiddleware(
+                    store=memory_bridge.store,
+                    registry=self._trackers,
+                    playbook_format=memory_bridge.playbook_format,
+                    injection_max_bytes=memory_bridge.injection_max_bytes,
+                )
+            )
+        extra_mw.append(BudgetGuardMiddleware(registry=self._trackers, cost_per_1k_tokens=self._cost_per_1k_tokens, pricing=self._pricing))
+        no_progress = NoProgressMiddleware(threshold=no_progress_threshold, exit_behavior="error") if no_progress_threshold > 0 else None
+        self._subagents_spec = [
+            apply_cross_track_subagent_guards(dict(s), guard_limits=self._guard_limits, extra_middleware=extra_mw, no_progress=no_progress)
+            for s in subagents
+        ]
+        self._hitl_subagent_types = [str(s["name"]) for s in subagents if s.get("name") and s.get("interrupt_on")]
+        _, names = build_workflow_runner_graph(
+            subagents=self._subagents_spec,
+            trackers=self._trackers,
+            budget_ceiling=self._budget_ceiling,
+            load_task_cache=self._dynamic_store.load_task_cache,
+            save_task_cache=self._dynamic_store.save_task_cache_entry,
+            hitl_subagent_types=self._hitl_subagent_types,
+        )
         self._subagent_names: list[str] = names
         self._graphs.register(
             WORKFLOW_RUNNER_GRAPH_ID,
-            lambda **_: build_workflow_runner_graph(subagents=self._subagents_spec, checkpointer=self._checkpointer)[0],
+            lambda **_: build_workflow_runner_graph(
+                subagents=self._subagents_spec,
+                checkpointer=self._checkpointer,
+                trackers=self._trackers,
+                budget_ceiling=self._budget_ceiling,
+                load_task_cache=self._dynamic_store.load_task_cache,
+                save_task_cache=self._dynamic_store.save_task_cache_entry,
+                hitl_subagent_types=self._hitl_subagent_types,
+            )[0],
             kind="dynamic",
             metadata={"tools": ["run_workflow"], "subagent_names": list(names)},
         )
@@ -121,6 +179,15 @@ class DynamicRunManager(WorkflowRunManager):
                 )
         self._contexts: dict[str, _RunContext] = {}
         self._meta_cache: dict[str, dict[str, Any]] = {}
+        self._graph_step_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._usage_tasks: dict[str, asyncio.Task[Any]] = {}
+
+    async def aclose(self) -> None:
+        """Release background tasks and clear run trackers on manager shutdown."""
+        try:
+            await super().aclose()
+        finally:
+            self._trackers.clear()
 
     @property
     def subagent_names(self) -> list[str]:
@@ -135,9 +202,13 @@ class DynamicRunManager(WorkflowRunManager):
         parent_run_id: str | None = None,
         require_launch_approval: bool | None = None,
         actor_id: str = "local-user",
+        budget: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Persist a dynamic run first, then launch immediately or await launch approval."""
         del actor_id
+        hitl_issue = concurrent_hitl_issue(str(asset.get("script") or ""), self._hitl_subagent_types)
+        if hitl_issue:
+            raise ValueError(serial_hitl_error_message(hitl_issue))
         try:
             payload_input = json.loads(json.dumps(dict(input_data), ensure_ascii=False))
         except (TypeError, ValueError) as exc:
@@ -153,6 +224,7 @@ class DynamicRunManager(WorkflowRunManager):
         now = utc_now_iso()
         name = str(asset["name"])
         version = int(asset["version"])
+        effective_budget = tighten_budget(self._budget_ceiling, asset.get("budget"), budget)
         ir_snapshot = {
             "kind": "dynamic",
             "workflow_id": name,
@@ -161,7 +233,7 @@ class DynamicRunManager(WorkflowRunManager):
             "asset_version": version,
             "asset_sha256": asset["sha256"],
             "script": asset["script"],
-            "budget": asset.get("budget"),
+            "budget": effective_budget,
             "meta": meta,
             "roster": list(asset.get("roster") or []),
             "interrupt_approver_role": asset.get("interrupt_approver_role") or "finance_lead",
@@ -212,6 +284,7 @@ class DynamicRunManager(WorkflowRunManager):
             root_run_id=root_run_id,
         )
         self._contexts[run_id] = ctx
+        self._trackers.register(thread_id, run_id=run_id, workflow_name=name, budget=effective_budget)
 
         if approval_required:
             record["interrupt_id"] = await self._create_launch_interrupt(ctx, asset, payload_input)
@@ -311,6 +384,15 @@ class DynamicRunManager(WorkflowRunManager):
         if run_id in self._cancelled_runs:
             await self._mark_cancelled_once(run_id, ctx.node_states, "动态工作流运行被取消")
             return
+        raw_budget = ctx.ir.get("budget")
+        self._trackers.register(
+            ctx.thread_id,
+            run_id=run_id,
+            workflow_name=str(ctx.ir.get("asset_name") or ""),
+            budget=raw_budget if isinstance(raw_budget, Mapping) else None,
+        )
+        if isinstance(payload, Command):
+            await self._seed_tracker_usage(ctx)
         if not isinstance(payload, Command):
             await self._storage.update_run(run_id, status="running", node_states=ctx.node_states)
             await self._publish(
@@ -337,13 +419,23 @@ class DynamicRunManager(WorkflowRunManager):
             return
         await self._process_snapshot(ctx, snapshot)
 
+    async def _seed_tracker_usage(self, ctx: _RunContext) -> None:
+        """Initialize cumulative guard usage from persisted root usage on resume/rebuild."""
+        tracker = self._trackers.get(ctx.thread_id)
+        if tracker is None:
+            return
+        cost_usd, total_tokens = await self._dynamic_store.sum_root_usage(ctx.root_run_id)
+        async with tracker.lock:
+            tracker.used_tokens = max(tracker.used_tokens, int(total_tokens))
+            tracker.cost_usd = max(tracker.cost_usd, float(cost_usd))
+
     async def _drive_graph(self, ctx: _RunContext, payload: object) -> StateSnapshot:
         graph: CompiledStateGraph[Any, Any, Any, Any] = self._graphs.get_or_load(WORKFLOW_RUNNER_GRAPH_ID)
         usage_handler = UsageMetadataCallbackHandler()
         config: RunnableConfig = {
             "configurable": {"thread_id": ctx.thread_id},
             "callbacks": [usage_handler],
-            "recursion_limit": 2000,
+            "recursion_limit": runner_recursion_limit(self._guard_limits),
         }
 
         async def _consume() -> None:
@@ -354,17 +446,30 @@ class DynamicRunManager(WorkflowRunManager):
                         await self._handle_custom(ctx, chunk)
 
         task = asyncio.create_task(_consume(), name=f"dynamic-graph-step:{ctx.run_id}")
-        self._run_tasks[ctx.run_id] = task
-        self._track_task(task, ctx.run_id)
+        self._graph_step_tasks[ctx.run_id] = task
+        self._track_task(task)
         try:
             await task
         except asyncio.CancelledError as exc:
+            task.cancel()
             current = asyncio.current_task()
             if current is not None and current.cancelling() > 0:
                 raise
             raise _GraphCancelledError from exc
         finally:
-            await self._record_usage(ctx, usage_handler)
+            if self._graph_step_tasks.get(ctx.run_id) is task:
+                self._graph_step_tasks.pop(ctx.run_id, None)
+            usage_task = asyncio.create_task(self._record_usage(ctx, usage_handler), name=f"dynamic-usage:{ctx.run_id}")
+            self._usage_tasks[ctx.run_id] = usage_task
+
+            def _drop_usage(done: asyncio.Task[Any], rid: str = ctx.run_id) -> None:
+                if self._usage_tasks.get(rid) is done:
+                    self._usage_tasks.pop(rid, None)
+
+            usage_task.add_done_callback(_drop_usage)
+            # Shield so cancelling the runner task never cancels `_record_usage`;
+            # `cancel_run`/`_mark_cancelled_core` also await this task before settling.
+            await asyncio.shield(usage_task)
         return await graph.aget_state(config)
 
     async def _record_usage(self, ctx: _RunContext, handler: UsageMetadataCallbackHandler) -> None:
@@ -433,11 +538,69 @@ class DynamicRunManager(WorkflowRunManager):
         entry = dict(ctx.node_states.get(phase) or {})
         entry.update(status="succeeded", title=phase, index=idx)
         ctx.node_states[phase] = entry
+        scene_id = phase_scene_id(str(wf_name or ctx.ir.get("asset_name") or ""), phase)
         await self._publish(
             ctx.run_id,
             "phase.completed",
-            {"phase": phase, "index": idx, "total_phases": total or len(phases), "workflow_name": wf_name, "node_id": phase},
+            {
+                "phase": phase,
+                "index": idx,
+                "total_phases": total or len(phases),
+                "workflow_name": wf_name,
+                "node_id": phase,
+                "scene_id": scene_id,
+            },
         )
+        await self._record_phase_receipt(ctx, idx, "success", str(wf_name or ctx.ir.get("asset_name") or ""))
+
+    async def _record_phase_receipt(self, ctx: _RunContext, idx: int, outcome: str, wf_name: str) -> None:
+        """Write one phase scene receipt (`phase:<workflow_name>:<phase>`) idempotently."""
+        if self._memory_bridge is None or not wf_name:
+            return
+        phases = list((ctx.ir.get("meta") or {}).get("phases") or [])
+        if idx < 0 or idx >= len(phases):
+            return
+        try:
+            phase = phases[idx]
+            scene_id = phase_scene_id(wf_name, phase)
+            tracker = self._trackers.get(ctx.thread_id)
+            calls = [c for c in tracker.subagent_calls.values() if c.phase == phase] if tracker else []
+            sub_types = sorted({str(s.get("subagent_type") or "") for s in ctx.subagents.values() if s.get("subagent_type")})
+            fallback = f"{phase} (phase, subagent_type={','.join(sub_types) or 'subagent'}) 计划与执行"
+            todos: list[dict[str, str]] = []
+            for order, c in enumerate(calls, start=1):
+                info = ctx.subagents.get(c.subagent_id) or {}
+                desc = str(info.get("description") or "").strip()
+                st = _phase_todo_status(outcome, c.status)
+                label = f"{phase} task#{order} subagent_type={c.subagent_type}" + (f" desc={desc}" if desc else "") + f" status={st}"
+                todos.append({"content": label, "status": st})
+            if not todos:
+                st = _phase_todo_status(outcome, "complete")
+                todos.append({"content": f"{fallback} status={st}", "status": st})
+            evidence = [
+                f"scene_id={scene_id}",
+                f"phase_index={idx}",
+                f"workflow_name={wf_name}",
+                f"run_id={ctx.run_id}",
+                f"asset_version={ctx.ir.get('asset_version')}",
+            ]
+            tool_calls = [{"name": f"subagent:{c.subagent_type}", "status": c.status} for c in calls]
+            cited = list(tracker.injected_refs.get(scene_id) or ()) if tracker else []
+            phase_outcome: Literal["success", "failure"] = "success" if outcome == "success" else "failure"
+            if outcome == "cancelled":
+                evidence.append("phase_status=cancelled")
+            await self._memory_bridge.store.arecord_run_receipt(
+                scene_id,
+                ctx.run_id,
+                phase_outcome,
+                cited_memory_ids=cited or None,
+                evidence=evidence,
+                todos=todos,
+                tool_calls=tool_calls,
+                agent_id=wf_name,
+            )
+        except Exception as exc:  # noqa: BLE001 - phase receipt failure must never change run outcome
+            logger.warning("phase receipt skipped for %s idx=%s: %s", wf_name, idx, exc)
 
     async def _on_subagent_event(self, ctx: _RunContext, event: Mapping[str, Any]) -> None:
         sub_id = str(event.get("id") or "")
@@ -512,34 +675,47 @@ class DynamicRunManager(WorkflowRunManager):
         return [copy.deepcopy(ctx.subagents[i]) for i in ctx.subagent_order if i in ctx.subagents]
 
     async def _mark_dynamic_failed(self, ctx: _RunContext, error_text: str, envelope: Mapping[str, Any] | None = None) -> None:
-        for entry in ctx.node_states.values():
-            if entry.get("status") in ("running", "waiting"):
-                entry["status"] = "failed"
-        failed_phase = envelope.get("failed_phase") if envelope else ctx.current_phase
-        err_info = envelope.get("error") if envelope else None
-        stage = err_info.get("stage") if isinstance(err_info, Mapping) else None
-        sub_type = None
-        if len(ctx.active_subagents) == 1:
-            sub_type = next(iter(ctx.active_subagents.values())).get("subagent_type")
-        await self._storage.update_run(
-            ctx.run_id,
-            status="failed",
-            error=error_text,
-            output_json=dict(envelope) if envelope else None,
-            node_states=ctx.node_states,
-            finished_at=utc_now_iso(),
-        )
-        await self._settle_root_once(ctx.run_id, ctx.root_run_id)
-        if ctx.run_id not in self._cancelled_runs:
-            await self._publish(
+        async with await self._run_lock(ctx.run_id):
+            current = await self._storage.get_run(ctx.run_id)
+            if current is None or current.get("status") in TERMINAL_RUN_STATUSES:
+                return
+            if ctx.run_id in self._cancelled_runs:
+                # Already hold `_run_lock`: delegate to the unlocked core, never wrapper.
+                await self._mark_cancelled_core(ctx.run_id, ctx.node_states, "动态工作流运行被取消")
+                return
+            for entry in ctx.node_states.values():
+                if entry.get("status") in ("running", "waiting"):
+                    entry["status"] = "failed"
+            failed_phase = envelope.get("failed_phase") if envelope else ctx.current_phase
+            err_info = envelope.get("error") if envelope else None
+            stage = err_info.get("stage") if isinstance(err_info, Mapping) else None
+            sub_type = None
+            if len(ctx.active_subagents) == 1:
+                sub_type = next(iter(ctx.active_subagents.values())).get("subagent_type")
+            await self._settle_root_once(ctx.run_id, ctx.root_run_id)
+            wf_name = str(ctx.ir.get("asset_name") or "")
+            phases = list((ctx.ir.get("meta") or {}).get("phases") or [])
+            failed_idx = phases.index(str(failed_phase)) if failed_phase is not None and str(failed_phase) in phases else -1
+            pending_indexes = {i for i in ctx.seen_phase_indexes if i not in ctx.completed_phase_indexes}
+            if failed_idx >= 0:
+                pending_indexes.add(failed_idx)
+            for idx in sorted(pending_indexes):
+                await self._record_phase_receipt(ctx, idx, "failure", wf_name)
+            await self._write_flow_receipt(ctx.run_id, "failure", error_text, node_states=ctx.node_states, target_status="failed")
+            self._trackers.remove(ctx.thread_id)
+            await self._finalize_terminal(
                 ctx.run_id,
-                "run.failed",
-                {
+                status="failed",
+                event_type="run.failed",
+                event_data={
                     "error": error_text,
                     "stage": stage or "workflow",
                     "failed_phase": failed_phase,
                     "subagent_type": sub_type,
                 },
+                error=error_text,
+                output_json=dict(envelope) if envelope else None,
+                node_states=ctx.node_states,
             )
 
     async def _settle_root_once(self, run_id: str, root_run_id: str) -> None:
@@ -554,11 +730,68 @@ class DynamicRunManager(WorkflowRunManager):
                 {"root_run_id": root_run_id, "run_id": run_id, "cost_usd": cost_usd, "total_tokens": total_tokens},
             )
 
-    async def _mark_cancelled_once(self, run_id: str, node_states: dict[str, dict[str, Any]] | None, reason: str) -> None:
-        meta = self._meta_cache.get(run_id) or await self._dynamic_store.get_run_meta(run_id)
+    async def _await_usage_task(self, run_id: str, budget_seconds: float) -> None:
+        """Wait (never cancel) a pending usage persistence task within `budget_seconds`."""
+        usage_task = self._usage_tasks.get(run_id)
+        if usage_task is None or usage_task.done():
+            return
+        # `asyncio.wait` leaves `usage_task` running on timeout (never cancels `_record_usage`).
+        await asyncio.wait({usage_task}, timeout=max(0.0, budget_seconds))
+
+    async def _mark_cancelled_core(self, run_id: str, node_states: dict[str, dict[str, Any]] | None, reason: str) -> None:
+        """Unlocked cancel core; caller holds `_run_lock(run_id)`."""
+        if run_id in self._cancel_emitted:
+            return
+        current = await self._storage.get_run(run_id)
+        if current is not None and current.get("status") in TERMINAL_RUN_STATUSES:
+            return
+        # Flush final usage before settling root cost so `cost.settled` includes last tokens.
+        await self._await_usage_task(run_id, budget_seconds=5.0)
+        meta = await self._dynamic_store.get_run_meta(run_id)
         root_run_id = str(meta["root_run_id"]) if meta else run_id
+        # Write all phase cancelled receipts before run status/SSE become terminal.
         await self._settle_root_once(run_id, root_run_id)
-        await super()._mark_cancelled_once(run_id, node_states, reason)
+        ctx = self._contexts.get(run_id)
+        if ctx is not None:
+            wf_name = str(ctx.ir.get("asset_name") or "")
+            for idx in sorted(ctx.started_phase_indexes - ctx.completed_phase_indexes):
+                await self._record_phase_receipt(ctx, idx, "cancelled", wf_name)
+        await super()._mark_cancelled_core(run_id, node_states, reason)
+        if ctx is not None:
+            self._trackers.remove(ctx.thread_id)
+
+    async def cancel_run(self, run_id: str) -> dict[str, Any]:
+        """Cancel a dynamic run after graph tasks finish usage persistence, then settle once."""
+        started = time.monotonic()
+        budget = 7.0  # Total cancel budget <8s (well under the <10s API gate).
+        run = await self._storage.get_run(run_id)
+        if run is None:
+            raise KeyError(run_id)
+        status = run.get("status")
+        if status == "cancelled":
+            payload = await self.build_detail_payload(run)
+            payload["idempotent"] = True
+            return payload
+        if status in TERMINAL_RUN_STATUSES:
+            msg = f"运行记录当前状态为 {status}, 已进入终态不能取消"
+            raise RunConflictError(msg)
+        self._cancelled_runs.add(run_id)
+        cancelled_interrupts = await self._storage.cancel_pending_interrupts(run_id)
+        inner = self._graph_step_tasks.get(run_id)
+        outer = self._run_tasks.get(run_id)
+        targets = [t for t in {inner, outer} if t is not None and t is not asyncio.current_task() and not t.done()]
+        for task in targets:
+            task.cancel()
+        if targets:
+            # `asyncio.wait` does NOT cancel targets again on timeout (unlike `wait_for(gather(...))`).
+            await asyncio.wait(targets, timeout=max(0.0, min(4.5, budget - (time.monotonic() - started) - 1.5)))
+        await self._await_usage_task(run_id, budget_seconds=budget - (time.monotonic() - started) - 1.0)
+        ctx = self._contexts.get(run_id)
+        await self._mark_cancelled_once(run_id, ctx.node_states if ctx else None, "用户手动取消工作流运行")
+        updated = await self._storage.get_run(run_id) or run
+        payload = await self.build_detail_payload(updated)
+        payload["cancelled_interrupts"] = len(cancelled_interrupts)
+        return payload
 
     async def _process_snapshot(self, ctx: _RunContext, snapshot: StateSnapshot) -> None:
         if ctx.run_id in self._cancelled_runs:
@@ -579,20 +812,27 @@ class DynamicRunManager(WorkflowRunManager):
         await self._mark_dynamic_failed(ctx, err_text, envelope if isinstance(envelope, Mapping) else None)
 
     async def _mark_dynamic_succeeded(self, ctx: _RunContext, envelope: dict[str, Any]) -> None:
-        total = len((ctx.ir.get("meta") or {}).get("phases") or [])
-        for idx in sorted(ctx.seen_phase_indexes):
-            if idx not in ctx.completed_phase_indexes:
-                await self._complete_phase(ctx, idx, total=total, wf_name=ctx.ir.get("asset_name"))
-        await self._storage.update_run(
-            ctx.run_id,
-            status="succeeded",
-            output_json=envelope,
-            node_states=ctx.node_states,
-            finished_at=utc_now_iso(),
-        )
-        await self._settle_root_once(ctx.run_id, ctx.root_run_id)
-        if ctx.run_id not in self._cancelled_runs:
-            await self._publish(ctx.run_id, "run.completed", {"output": envelope, "result": envelope.get("result")})
+        async with await self._run_lock(ctx.run_id):
+            if ctx.run_id in self._cancelled_runs:
+                return
+            current = await self._storage.get_run(ctx.run_id)
+            if current is None or current.get("status") in TERMINAL_RUN_STATUSES:
+                return
+            total = len((ctx.ir.get("meta") or {}).get("phases") or [])
+            for idx in sorted(ctx.seen_phase_indexes):
+                if idx not in ctx.completed_phase_indexes:
+                    await self._complete_phase(ctx, idx, total=total, wf_name=ctx.ir.get("asset_name"))
+            await self._settle_root_once(ctx.run_id, ctx.root_run_id)
+            await self._write_flow_receipt(ctx.run_id, "success", node_states=ctx.node_states, target_status="succeeded")
+            self._trackers.remove(ctx.thread_id)
+            await self._finalize_terminal(
+                ctx.run_id,
+                status="succeeded",
+                event_type="run.completed",
+                event_data={"output": envelope, "result": envelope.get("result")},
+                output_json=envelope,
+                node_states=ctx.node_states,
+            )
 
     async def _persist_runtime_interrupts(self, ctx: _RunContext, lg_interrupts: Sequence[Any]) -> None:
         existing = await self._storage.list_interrupts(run_id=ctx.run_id)
@@ -623,11 +863,13 @@ class DynamicRunManager(WorkflowRunManager):
         title = ", ".join(action_names) if action_names else "子代理工具审批" if is_hitl else "动态工作流运行中审批"
         sub_type, sub_id = self._active_subagent_identity(ctx)
         node_id = ctx.current_phase or "workflow_runner"
+        review_configs = raw_value.get("review_configs") if isinstance(raw_value, dict) else None
         payload = {
             "approval_kind": "interrupt",
             "langgraph_interrupt_id": lg_id,
             "is_hitl": is_hitl,
             "action_requests": action_requests or [],
+            "review_configs": review_configs if isinstance(review_configs, list) else [],
             "raw_value": raw_value,
             "subagent_type": sub_type,
             "subagent_id": sub_id,
@@ -679,12 +921,23 @@ class DynamicRunManager(WorkflowRunManager):
         if run is not None:
             ir_snapshot = run.get("ir_snapshot") or {}
             if not (isinstance(ir_snapshot, Mapping) and ir_snapshot.get("kind") == "dynamic"):
-                return await super().resume_run(run_id, interrupt_id, decision=decision, comment=comment, request_id=request_id)
+                return await super().resume_run(
+                    run_id,
+                    interrupt_id,
+                    decision=decision,
+                    comment=comment,
+                    request_id=request_id,
+                    actor_id=actor_id,
+                )
         async with await self._run_lock(run_id):
             run = await self._storage.get_run(run_id)
             record = await self._storage.get_interrupt(interrupt_id)
             if run is None or record is None or record.get("run_id") != run_id:
                 raise KeyError(interrupt_id)
+            rec_payload = record.get("payload") or {}
+            if isinstance(rec_payload, Mapping) and rec_payload.get("approval_kind") != "workflow_launch" and record.get("status") == "pending":
+                # Validate HITL decision count and allowed_decisions before consuming interrupt.
+                _build_runtime_resume_value(rec_payload, decision, comment)
             claimed, should_invoke = await self._storage.claim_interrupt(
                 interrupt_id,
                 decision=decision,
@@ -747,15 +1000,7 @@ class DynamicRunManager(WorkflowRunManager):
             await self._storage.release_interrupt(interrupt_id, error="缺少 langgraph_interrupt_id")
             msg = "运行中审批缺少 langgraph_interrupt_id, 无法恢复"
             raise ValueError(msg)
-        resume_value: Any
-        if payload.get("is_hitl") or payload.get("action_requests"):
-            resume_value = (
-                {"decisions": [{"type": "approve"}]}
-                if decision == "approve"
-                else {"decisions": [{"type": "reject", "message": comment or "Rejected by approver"}]}
-            )
-        else:
-            resume_value = {"decision": decision, "comment": comment}
+        resume_value = _build_runtime_resume_value(payload, decision, comment)
         await self._storage.update_run(run_id, status="running", node_states=ctx.node_states)
         await self._publish(
             run_id,
@@ -769,16 +1014,29 @@ class DynamicRunManager(WorkflowRunManager):
             },
         )
         try:
-            snapshot = await self._drive_graph(ctx, Command(resume={str(lg_id): resume_value}))
+            # Same-thread HITL resume sets `skip_task_cache=True` and replays via
+            # LangGraph subgraph checkpoints (`dynamic_task_cache` remains an
+            # audit/cache-interface record, not the resume-skip mechanism).
+            snapshot = await self._drive_graph(
+                ctx,
+                Command(update={"skip_task_cache": True}, resume={str(lg_id): resume_value}),
+            )
         except (_GraphCancelledError, asyncio.CancelledError):
             return await self._resume_cancelled_result(run_id, ctx.node_states)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - post-consume boundary fails run once without retry
             if run_id in self._cancelled_runs:
                 return await self._resume_cancelled_result(run_id, ctx.node_states)
-            await self._storage.release_interrupt(interrupt_id, error=str(exc) or type(exc).__name__)
-            await self._storage.update_run(run_id, status="interrupted", node_states=ctx.node_states)
-            msg = f"子代理中断恢复失败, 待办已回滚为待审批可重试: {exc}"
-            raise RuntimeError(msg) from exc
+            # Graph already began consuming resume: never release back to pending for replay.
+            logger.warning("dynamic resume consumed interrupt %s then failed: %s", interrupt_id, exc)
+            await self._storage.complete_interrupt(
+                interrupt_id,
+                decision=decision,
+                comment=f"{comment}\n[resume-consumed-error] {exc}"[:1500],
+                resolved_by=actor_id,
+            )
+            await self._storage.cancel_pending_interrupts(run_id)
+            await self._mark_dynamic_failed(ctx, f"子代理中断恢复执行失败 (中断已消费, 不回滚重试): {exc}")
+            return await self.build_detail_payload((await self._storage.get_run(run_id)) or run)
 
         if run_id in self._cancelled_runs:
             return await self._resume_cancelled_result(run_id, ctx.node_states)
@@ -830,7 +1088,50 @@ def _initial_state(ctx: _RunContext, registered_names: Sequence[str]) -> dict[st
         "budget": ctx.ir.get("budget"),
         "approved": True,
         "allowed_subagents": allowed,
+        "skip_task_cache": False,
     }
+
+
+def _build_runtime_resume_value(payload: Mapping[str, Any], decision: str, comment: str) -> dict[str, Any]:
+    """Build HITL `decisions` matching `action_requests` length and `allowed_decisions`."""
+    actions = payload.get("action_requests")
+    if not (payload.get("is_hitl") or isinstance(actions, list)):
+        return {"decision": decision, "comment": comment}
+    action_list = list(actions) if isinstance(actions, list) else []
+    if not action_list:
+        msg = "HITL 审批载荷缺少非空 action_requests, 无法生成等长 decisions"
+        raise ValueError(msg)
+    raw = payload.get("raw_value")
+    raw_configs = raw.get("review_configs") if isinstance(raw, Mapping) else None
+    top_configs = payload.get("review_configs")
+    review_configs = top_configs if isinstance(top_configs, list) and top_configs else raw_configs
+    for candidate in (top_configs, raw_configs):
+        if isinstance(candidate, list) and candidate and len(candidate) != len(action_list):
+            msg = f"review_configs 数量 ({len(candidate)}) 与 action_requests 数量 ({len(action_list)}) 不一致"
+            raise ValueError(msg)
+    if isinstance(review_configs, list) and review_configs and len(review_configs) != len(action_list):
+        msg = f"review_configs 数量 ({len(review_configs)}) 与 action_requests 数量 ({len(action_list)}) 不一致"
+        raise ValueError(msg)
+    decisions: list[dict[str, Any]] = []
+    for idx, _action in enumerate(action_list):
+        allowed = None
+        if isinstance(review_configs, list) and idx < len(review_configs) and isinstance(review_configs[idx], Mapping):
+            allowed = review_configs[idx].get("allowed_decisions")
+        if isinstance(allowed, (list, tuple)) and decision not in allowed:
+            msg = f"第 {idx + 1} 个审批工具不允许 decision={decision} (allowed_decisions={list(allowed)})"
+            raise ValueError(msg)
+        item: dict[str, Any] = {"type": "approve"} if decision == "approve" else {"type": "reject", "message": comment or "Rejected by approver"}
+        decisions.append(item)
+    return {"decisions": decisions}
+
+
+def _phase_todo_status(outcome: str, call_status: str) -> str:
+    """Map phase outcome and subagent call status onto a concise todo status label."""
+    if outcome == "cancelled":
+        return "cancelled"
+    if outcome == "success":
+        return "completed"
+    return "failed" if call_status in ("error", "complete") else "pending"
 
 
 def _json_safe(value: object) -> object:

@@ -300,6 +300,7 @@ jobs:
               # The example editable-installs the SDK, so an SDK change must
               # run its jobs too (same rule as the package filters above).
               - 'libs/deepagents/**'
+              - 'libs/partners/quickjs/**'
               - '.github/workflows/ci.yml'
               - '.github/workflows/_lint.yml'
               - '.github/actions/**'
@@ -571,6 +572,74 @@ jobs:
       - name: "🧪 Run Tests"
         shell: bash
         run: make test COV_ARGS= PYTEST_EXTRA="-q"
+
+      - name: "🧹 Verify Clean Working Directory"
+        shell: bash
+        run: |
+          set -eu
+          STATUS="$(git status)"
+          echo "$STATUS"
+          echo "$STATUS" | grep 'nothing to commit, working tree clean'
+
+  e2e-workflow-platform:
+    name: "🎭 E2E workflow-platform"
+    needs: changes
+    if: needs.changes.outputs.workflow-platform == 'true' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      UV_FROZEN: "true"
+    defaults:
+      run:
+        working-directory: "examples/workflow-platform"
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: workflow_t21
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd "pg_isready -U postgres -d workflow_t21"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: "📋 Checkout Code"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: "🐍 Set up Python 3.12 + UV"
+        uses: "./.github/actions/uv_setup"
+        with:
+          python-version: "3.12"
+          cache-suffix: e2e-workflow-platform
+          working-directory: "examples/workflow-platform"
+
+      - name: "📦 Install Test Dependencies"
+        shell: bash
+        run: uv sync --group test
+
+      - name: "🟢 Setup Node"
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
+        with:
+          node-version: "24"
+
+      - name: "📦 Install Web Dependencies"
+        shell: bash
+        working-directory: "examples/workflow-platform/web"
+        run: npm ci
+
+      - name: "🌐 Install Playwright Chromium"
+        shell: bash
+        run: uv run --no-sync playwright install --with-deps chromium
+
+      - name: "🎭 Run Cross-Track E2E and Postgres Live Tests"
+        shell: bash
+        run: WORKFLOW_PLATFORM_REQUIRE_E2E=1 WORKFLOW_PLATFORM_TEST_PG_DSN=postgresql://postgres:postgres@127.0.0.1:5432/workflow_t21 uv run --no-sync pytest -q -p no:xdist tests/integration_tests/test_cross_track_e2e.py tests/integration_tests/test_cross_track_pg_live.py
 
       - name: "🧹 Verify Clean Working Directory"
         shell: bash
@@ -925,6 +994,7 @@ jobs:
       - test-vercel
       - test-quickjs
       - test-workflow-platform
+      - e2e-workflow-platform
       - lint-workflow-platform-web
       - test-workflow-platform-web
       - test-quickjs-sdk-smoke
@@ -1081,7 +1151,9 @@ jobs:
               expected.update(jobs)
               if event != "push" and selected == "false":
                   allowed_skips.update(jobs)
-          expected.update({"text-hygiene", "drbench-dataset", "test-quickjs-sdk-smoke"})
+          expected.update({"text-hygiene", "drbench-dataset", "test-quickjs-sdk-smoke", "e2e-workflow-platform"})
+          if event != "push" and selection["workflow-platform"] == "false":
+              allowed_skips.add("e2e-workflow-platform")
           if event != "push" and selection["evals"] == "false":
               allowed_skips.add("drbench-dataset")
           if event == "push":
