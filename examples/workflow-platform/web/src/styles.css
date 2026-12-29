@@ -942,3 +942,12 @@ body {
   gap: 8px;
   margin-top: 6px;
 }
+.wf-subgraph-pin-badge {
+  display: inline-block;
+  margin: 4px 0;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #eef2ff;
+  color: #3730a3;
+  font-size: 12px;
+}

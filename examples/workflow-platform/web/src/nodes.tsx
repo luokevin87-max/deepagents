@@ -270,6 +270,58 @@ export const endFormMeta: FormMeta = {
   },
 };
 
+/** 子流程节点中文表单：目标子流程、固定版本号 pin、输入映射校验。 */
+export const subgraphFormMeta: FormMeta = {
+  render: () => (
+    <div className="wf-subgraph-form">
+      <Field<string>
+        name="target_workflow_id"
+        render={({ field, fieldState }) => (
+          <div className="wf-field">
+            <label htmlFor={`wf-sg-target-${field.key}`}>目标子流程</label>
+            <input
+              id={`wf-sg-target-${field.key}`}
+              value={field.value ?? ''}
+              onChange={(event) => field.onChange(event.target.value)}
+            />
+            {Object.values(fieldState.errors ?? {}).flat()[0]?.message ? (
+              <span role="alert" className="wf-field-error">
+                {Object.values(fieldState.errors ?? {}).flat()[0]?.message}
+              </span>
+            ) : null}
+          </div>
+        )}
+      />
+      <Field<number>
+        name="target_version"
+        render={({ field }) => (
+          <div className="wf-field">
+            <label htmlFor={`wf-sg-pin-${field.key}`}>固定版本号 (pin)</label>
+            <input
+              id={`wf-sg-pin-${field.key}`}
+              type="number"
+              value={field.value ?? 1}
+              onChange={(event) => field.onChange(Number(event.target.value))}
+            />
+          </div>
+        )}
+      />
+    </div>
+  ),
+  validate: {
+    target_workflow_id: ({ value }) =>
+      typeof value === 'string' && value.trim().length > 0 ? undefined : '请选择目标子流程',
+    target_version: ({ value }) =>
+      typeof value === 'number' && Number.isInteger(value) && value >= 1
+        ? undefined
+        : '固定版本号必须是大于等于 1 的整数（不允许跟随最新）',
+    input_mapping: ({ value }) =>
+      value === undefined || (typeof value === 'object' && value !== null && !Array.isArray(value))
+        ? undefined
+        : '输入参数映射必须是对象',
+  },
+};
+
 const startFormMeta: FormMeta = {
   render: () => <div className="wf-ir-node-hint">开始节点参数来自流程入口表单</div>,
 };
@@ -308,6 +360,7 @@ const IR_TITLE_FALLBACK: Record<string, string> = {
   approval: '审批节点',
   parallel_fork: '并行开始',
   parallel_join: '并行汇合',
+  subgraph: '子流程',
   end: '结束',
 };
 
@@ -381,6 +434,12 @@ export const parallelJoinNodeRegistry: WorkflowNodeRegistry = {
   formMeta: parallelJoinFormMeta,
 };
 
+export const subgraphNodeRegistry: WorkflowNodeRegistry = {
+  type: 'subgraph',
+  meta: { title: IR_TITLE_FALLBACK.subgraph },
+  formMeta: subgraphFormMeta,
+};
+
 export const nodeRegistries: WorkflowNodeRegistry[] = [
   startNodeRegistry,
   agentNodeRegistry,
@@ -392,6 +451,7 @@ export const nodeRegistries: WorkflowNodeRegistry[] = [
   approvalNodeRegistry,
   parallelForkNodeRegistry,
   parallelJoinNodeRegistry,
+  subgraphNodeRegistry,
 ];
 
 const APP_NODE_HINTS: Record<string, string> = {
@@ -403,6 +463,7 @@ const APP_NODE_HINTS: Record<string, string> = {
   approval: '人工审批路由 (右侧配置)',
   parallel_fork: '并行开始 (右侧查看提示)',
   parallel_join: '并行汇合 (右侧查看提示)',
+  subgraph: '子流程 (右侧选择已发布目标与固定版本)',
   end: '结束 (右侧编辑最终输出)',
   task: '任务节点',
 };
@@ -513,10 +574,27 @@ function formatOutputPreview(output: unknown): string {
  * 默认节点渲染组件（materials.renderDefaultNode）。
  * 只用 FlowGram 自带组件 + 原生 DOM，并支持试运行蓝 → 绿状态高亮与输出预览。
  */
+function subgraphPinBadgeText(node: WorkflowNodeEntity): string | null {
+  if (String(node.flowNodeType) !== 'subgraph') {
+    return null;
+  }
+  try {
+    const values = node.getData(FlowNodeFormData).formModel.toJSON() as Record<string, unknown>;
+    const pin = values.target_version;
+    if (typeof pin === 'number' && Number.isInteger(pin) && pin >= 1) {
+      return `已固定版本 pin v${pin}`;
+    }
+  } catch {
+    // fall through to invalid pin hint
+  }
+  return '未固定有效版本（禁止跟随最新）';
+}
+
 export function RenderDefaultNode({ node }: { node: WorkflowNodeEntity }) {
   const runtime = useNodeStatusContext();
   const runState = runtime.statuses[node.id];
   const status: NodeRunStatus | 'idle' = runState?.status ?? 'idle';
+  const pinBadge = subgraphPinBadgeText(node);
 
   return (
     <WorkflowNodeRenderer node={node} className={`wf-node wf-node--${status}`}>
@@ -543,6 +621,11 @@ export function RenderDefaultNode({ node }: { node: WorkflowNodeEntity }) {
             {STATUS_TEXT[status]}
           </span>
         </div>
+        {pinBadge ? (
+          <div className="wf-subgraph-pin-badge" data-testid={`wf.subgraph.pin.${node.id}`}>
+            {pinBadge}
+          </div>
+        ) : null}
         <PortLabels node={node} />
         <NodeRender node={node} />
         {runState?.error ? (

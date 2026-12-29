@@ -90,12 +90,14 @@ CREATE TABLE IF NOT EXISTS interrupts (
     resolved_at TIMESTAMPTZ,
     resolved_by TEXT,
     kind TEXT NOT NULL DEFAULT 'approval',
-    created_by TEXT
+    created_by TEXT,
+    interrupt_meta JSONB
 );
 CREATE INDEX IF NOT EXISTS idx_interrupts_status_run ON interrupts (status, run_id);
 ALTER TABLE interrupts ADD COLUMN IF NOT EXISTS resolved_by TEXT;
 ALTER TABLE interrupts ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'approval';
 ALTER TABLE interrupts ADD COLUMN IF NOT EXISTS created_by TEXT;
+ALTER TABLE interrupts ADD COLUMN IF NOT EXISTS interrupt_meta JSONB;
 """
 
 _INSERT_DRAFT_SQL = (

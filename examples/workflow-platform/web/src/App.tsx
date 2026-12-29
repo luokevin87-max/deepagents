@@ -28,11 +28,13 @@ import {
 import {
   ADDABLE_NODE_TYPES,
   buildNodeJSON,
+  buildSubgraphNodeFromModule,
   duplicateNodeJSON,
   isForbiddenNodeType,
   nextNodeId,
   nextNodePosition,
 } from './node-library';
+import { SubgraphInspector } from './subgraph-editor';
 import { IDENTITY_PRESETS, buildIdentitySelection, createAuthFetch } from './identity';
 import { ALL_PERMISSION_NAMES } from './identity';
 import { defaultRegistryCatalog, roleOptionsFromCatalog } from './registry-catalog';
@@ -48,6 +50,7 @@ import {
   getWorkflowDraft,
   getWorkflowVersion,
   listInterruptTodos,
+  listPublishedModules,
   listWorkflowVersions,
   publishWorkflow,
   resumeApprovalInterrupt,
@@ -93,6 +96,7 @@ import type {
   ConditionBranch,
   IFlowValue,
   IRNode,
+  ModuleItem,
   NodeRunState,
   RunEventEnvelope,
   ValidationIssue,
@@ -165,6 +169,11 @@ export function App() {
   const [highlightedIssueKey, setHighlightedIssueKey] = useState<string | null>(null);
   const [historyTick, setHistoryTick] = useState<number>(0);
   const [libraryType, setLibraryType] = useState<string>('agent');
+  const [publishedModules, setPublishedModules] = useState<ModuleItem[]>([]);
+  const [subgraphModuleChoice, setSubgraphModuleChoice] = useState<string>('');
+  const [subgraphInsertPin, setSubgraphInsertPin] = useState<string>('');
+  const [insertVersions, setInsertVersions] = useState<WorkflowVersion[]>([]);
+  const [subgraphTargetVersions, setSubgraphTargetVersions] = useState<WorkflowVersion[]>([]);
   const previewReturnRef = useRef<{ ir: WorkflowIR; canvas: WorkflowJSON; selectedNodeId: string } | null>(null);
   const lastSeqRef = useRef<number>(0);
   const sseGenRef = useRef<number>(0);
@@ -262,6 +271,71 @@ export function App() {
   useEffect(() => {
     void refreshVersions(ir.workflow_id);
   }, [ir.workflow_id, refreshVersions]);
+
+  const refreshPublishedModules = useCallback(async () => {
+    try {
+      setPublishedModules(await listPublishedModules(DEFAULT_API_BASE, authFetch));
+    } catch {
+      setPublishedModules([]);
+    }
+  }, [authFetch]);
+
+  useEffect(() => {
+    void refreshPublishedModules();
+  }, [refreshPublishedModules]);
+
+  const selectedNodeForTarget = ir.nodes.find((node) => node.id === selectedNodeId) ?? ir.nodes[0];
+  const selectedSubgraphTargetId =
+    selectedNodeForTarget?.type === 'subgraph'
+      ? String(selectedNodeForTarget.config.target_workflow_id ?? '')
+      : '';
+
+  useEffect(() => {
+    if (!selectedSubgraphTargetId) {
+      setSubgraphTargetVersions([]);
+      return;
+    }
+    let cancelled = false;
+    listWorkflowVersions(DEFAULT_API_BASE, selectedSubgraphTargetId, authFetch)
+      .then((items) => {
+        if (!cancelled) {
+          setSubgraphTargetVersions(items);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setSubgraphTargetVersions([]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedSubgraphTargetId, authFetch]);
+
+  useEffect(() => {
+    const chosen = publishedModules.find((item) => item.workflow_id === subgraphModuleChoice);
+    if (!chosen) {
+      setInsertVersions([]);
+      setSubgraphInsertPin('');
+      return;
+    }
+    setSubgraphInsertPin(String(chosen.version));
+    let cancelled = false;
+    listWorkflowVersions(DEFAULT_API_BASE, chosen.workflow_id, authFetch)
+      .then((items) => {
+        if (!cancelled) {
+          setInsertVersions(items);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setInsertVersions([]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [subgraphModuleChoice, publishedModules, authFetch]);
 
   const canAddLine = useMemo(
     () => createCycleGuardCanAddLine((info) => setRejectInfo(info)),
@@ -710,6 +784,52 @@ export function App() {
     setHighlightedIssueKey(null);
   };
 
+  const handleInsertSubgraphFromModule = async () => {
+    if (readonly || !canEdit || !subgraphModuleChoice) {
+      return;
+    }
+    const mod = publishedModules.find((item) => item.workflow_id === subgraphModuleChoice);
+    if (!mod) {
+      return;
+    }
+    const rawPin = Number(subgraphInsertPin);
+    const pin = Number.isInteger(rawPin) && rawPin >= 1 ? rawPin : mod.version;
+    let inputSchema = mod.input_schema;
+    let outputSchema: Record<string, unknown> | undefined;
+    try {
+      const versionDetail = await getWorkflowVersion(DEFAULT_API_BASE, mod.workflow_id, pin, authFetch);
+      inputSchema = versionDetail.ir_snapshot?.input_schema ?? inputSchema;
+      outputSchema = versionDetail.ir_snapshot?.output_schema;
+    } catch {
+      // Keep module-provided input_schema when snapshot fetch is unavailable.
+    }
+    const currentIr = lastSnapshotRef.current;
+    const nodeId = nextNodeId(currentIr.nodes, 'subgraph');
+    const position = nextNodePosition(currentIr, selectedNode?.id ?? null, currentIr.nodes.length);
+    const newNode = buildSubgraphNodeFromModule(mod, {
+      version: pin,
+      nodeId,
+      inputSchema,
+      ...(outputSchema !== undefined ? { outputSchema } : {}),
+    });
+    applyIrMutation((prev) => ({
+      ...prev,
+      nodes: [...prev.nodes, newNode],
+      ui: { ...(prev.ui ?? {}), positions: { ...(prev.ui?.positions ?? {}), [nodeId]: position } },
+    }));
+    const ctx = ctxRef.current;
+    if (ctx) {
+      const data: Record<string, unknown> = { ...cloneJson(newNode.config) };
+      if (newNode.output_schema !== undefined) {
+        data.output_schema = cloneJson(newNode.output_schema);
+      }
+      ctx.document.createWorkflowNodeByType('subgraph', position, { id: nodeId, data }, ctx.document.root.id);
+    }
+    setSelectedNodeId(nodeId);
+    setHighlightedFieldPath(null);
+    setHighlightedIssueKey(null);
+  };
+
   const handleDuplicateNode = () => {
     if (readonly || !selectedNode) {
       return;
@@ -887,6 +1007,7 @@ export function App() {
       setPublishModalOpen(false);
       setPublishResult(published);
       await refreshVersions(ir.workflow_id);
+      void refreshPublishedModules();
     } catch (error) {
       const info = classifyPublishFailure(error);
       setPublishError(info.message);
@@ -967,6 +1088,37 @@ export function App() {
           for (const [key, value] of Object.entries(patch)) {
             formModel.setValueIn(key, value);
           }
+        });
+      }
+    }
+  };
+
+  const handleNodeOutputSchemaChange = (nextSchema: Record<string, unknown> | undefined) => {
+    if (readonly || !selectedNode) {
+      return;
+    }
+    const nodeId = selectedNode.id;
+    applyIrMutation((prev) => ({
+      ...prev,
+      nodes: prev.nodes.map((node) => {
+        if (node.id !== nodeId) {
+          return node;
+        }
+        const next = { ...node };
+        if (nextSchema === undefined) {
+          delete next.output_schema;
+        } else {
+          next.output_schema = cloneJson(nextSchema);
+        }
+        return next;
+      }),
+    }));
+    const entity = ctxRef.current?.document.getNode(nodeId);
+    if (entity) {
+      const formModel = entity.getData(FlowNodeFormData).formModel;
+      if (isFormModelV2(formModel)) {
+        withCanvasSyncSuppressed(() => {
+          formModel.setValueIn('output_schema', nextSchema ? cloneJson(nextSchema) : undefined);
         });
       }
     }
@@ -1364,6 +1516,53 @@ export function App() {
         >
           添加审批节点
         </button>
+        <label className="wf-input-item">
+          已发布子流程
+          <select
+            aria-label="选择要插入的已发布子流程"
+            data-testid="wf.subgraph.module-select"
+            value={subgraphModuleChoice}
+            disabled={readonly}
+            onChange={(event) => setSubgraphModuleChoice(event.target.value)}
+          >
+            <option value="">请选择已发布子流程</option>
+            {publishedModules.map((item) => (
+              <option key={item.workflow_id} value={item.workflow_id}>
+                {item.title} ({item.workflow_id}) · 最新 {item.version_label || `v${item.version}`}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="wf-input-item">
+          固定版本
+          <select
+            aria-label="选择插入子流程的固定版本"
+            data-testid="wf.subgraph.insert-version"
+            value={subgraphInsertPin}
+            disabled={readonly || !subgraphModuleChoice}
+            onChange={(event) => setSubgraphInsertPin(event.target.value)}
+          >
+            {!insertVersions.some((item) => !item.deprecated && String(item.version) === subgraphInsertPin) && subgraphInsertPin ? (
+              <option value={subgraphInsertPin}>v{subgraphInsertPin}</option>
+            ) : null}
+            {insertVersions
+              .filter((item) => !item.deprecated)
+              .map((item) => (
+                <option key={item.version} value={item.version}>
+                  v{item.version}
+                </option>
+              ))}
+          </select>
+        </label>
+        <button
+          type="button"
+          className="wf-btn"
+          data-testid="wf.subgraph.insert-button"
+          disabled={readonly || !subgraphModuleChoice}
+          onClick={() => void handleInsertSubgraphFromModule()}
+        >
+          从已发布子流程插入
+        </button>
         <button
           type="button"
           className="wf-btn"
@@ -1661,6 +1860,21 @@ export function App() {
                   disabled={readonly}
                   onConfigChange={handleNodeConfigPatch}
                   onMappingChange={handleMappingChange}
+                  onLocateIssue={handleLocateIssueFromField}
+                />
+              ) : selectedNode.type === 'subgraph' ? (
+                <SubgraphInspector
+                  node={selectedNode}
+                  modules={publishedModules}
+                  targetVersions={subgraphTargetVersions}
+                  currentWorkflowId={ir.workflow_id}
+                  upstreamOptions={upstreamOptions}
+                  highlightedFieldPath={highlightedFieldPath}
+                  issues={inspectorIssues}
+                  disabled={readonly}
+                  onConfigChange={handleNodeConfigPatch}
+                  onMappingChange={handleMappingChange}
+                  onOutputSchemaChange={handleNodeOutputSchemaChange}
                   onLocateIssue={handleLocateIssueFromField}
                 />
               ) : (
