@@ -131,6 +131,12 @@ def test_tags_and_path_traversal_rejected(tmp_path: Path) -> None:
         mw.record_pre_compact(_rich_messages(), scene_id="ok-scene", run_id="../escape")
     with pytest.raises(ValueError, match="scene_id"):
         mw.record_pre_compact(_rich_messages(), scene_id="../escape", run_id="r1")
+    with pytest.raises(ValueError, match="playbook_format"):
+        SceneMemoryMiddleware(backend=_fs_backend(tmp_path, "bad-fmt"), playbook_format="bogus")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="playbook_format"):
+        store.consolidate("good-scene", playbook_format="bogus")  # type: ignore[arg-type]
+    sec_mw = SceneMemoryMiddleware(backend=_fs_backend(tmp_path, "sec-tools"), enable_playbook=True, playbook_format="sections")
+    assert sec_mw.tools == []
 
 
 def test_default_flags_off_do_not_write_playbook_or_inbox(tmp_path: Path) -> None:
@@ -145,6 +151,11 @@ def test_default_flags_off_do_not_write_playbook_or_inbox(tmp_path: Path) -> Non
     assert mw.store.get_playbook_markdown("default-scene") is None
     assert mw.store.list_inbox_entries("default-scene") == []
     assert mw.store.read_run_archive("default-scene", "r-default") == []
+    assert mw.store.get_memory_index_markdown("default-scene") is None
+    assert mw.store.list_notes("default-scene") == []
+    assert mw.store.list_entries("default-scene") == []
+    assert mw.tools == []
+    assert "playbook_context" not in result
 
 
 def test_record_pre_compact_append_only_dedup_and_light_alias(tmp_path: Path) -> None:
@@ -172,7 +183,7 @@ def test_record_pre_compact_append_only_dedup_and_light_alias(tmp_path: Path) ->
 
     mw.store.record_run_receipt("ops-scene", "run-p1", "success", todos=[{"content": "verify ledger", "status": "completed"}])
     mw.store.archive_run_messages("ops-scene", "run-p1", messages)
-    state = mw.consolidate("ops-scene", run_id="run-p1")
+    state = mw.consolidate("ops-scene", run_id="run-p1", playbook_format="sections")
     assert mw.store.inbox_merge_rate("ops-scene") >= 0.8
     assert _inbox_snapshot(tmp_path, "ops-scene") == snapshot_before
     assert state["sections"]["pitfalls"]
@@ -191,7 +202,7 @@ def test_auto_summarization_registered_hook_captures_before_summary(tmp_path: Pa
 
     summ_model = GenericFakeChatModel(messages=iter([AIMessage(content="unused")]))
     summ = SummarizationMiddleware(model=summ_model, backend=backend, trigger=("messages", 5), keep=("messages", 2), summarizer=summarizer)
-    mw = SceneMemoryMiddleware(store=store, enable_distill=True, summarization=summ)
+    mw = SceneMemoryMiddleware(store=store, enable_distill=True, summarization=summ, playbook_format="sections")
 
     script = [
         AIMessage(
@@ -318,7 +329,7 @@ async def test_compact_conversation_tool_async_native_hook(tmp_path: Path) -> No
         summarizer=lambda _m: "async compact summary",
     )
     summ_tool = SummarizationToolMiddleware(summ, system_prompt=None)
-    mw = SceneMemoryMiddleware(backend=backend, enable_distill=True, summarization=summ)
+    mw = SceneMemoryMiddleware(backend=backend, enable_distill=True, summarization=summ, playbook_format="sections")
     script = [
         AIMessage(
             content="",
@@ -351,7 +362,7 @@ def test_pre_compact_hook_error_isolation_and_graph_interrupt(tmp_path: Path) ->
         raise RuntimeError(msg)
 
     summ.register_pre_compact_hook(flaky_hook)
-    mw = SceneMemoryMiddleware(backend=backend, enable_distill=True, summarization=summ)
+    mw = SceneMemoryMiddleware(backend=backend, enable_distill=True, summarization=summ, playbook_format="sections")
     msgs = [HumanMessage(content=f"Run python /opt/task_{i}.py on /tmp/input_{i}.csv", id=f"m{i}") for i in range(6)]
     state = cast("AgentState", {"messages": msgs, "scene_id": "hook-scene", "run_id": "hook-run"})
     request = ModelRequest(model=GenericFakeChatModel(messages=iter([])), messages=state["messages"], state=state, runtime=None)
@@ -596,7 +607,7 @@ def test_optional_distiller_and_model_and_fallback(tmp_path: Path) -> None:
 async def test_async_optional_model_and_async_distiller() -> None:
     backend = StoreBackend(store=InMemoryStore(), namespace=lambda _rt: ("distill-async",))
     store = SceneMemoryStore(backend=backend)
-    mw = SceneMemoryMiddleware(store=store)
+    mw = SceneMemoryMiddleware(store=store, playbook_format="sections")
     await mw.arecord_pre_compact(_rich_messages(), scene_id="ascene", run_id="ar-1", tags=["async-tag"])
     await store.arecord_run_receipt("ascene", "ar-1", "success", todos=[{"content": "verify", "status": "completed"}])
 
@@ -642,14 +653,14 @@ async def test_async_graph_compaction_and_state_backend() -> None:
         keep=("messages", 2),
         summarizer=lambda _m: "async summary",
     )
-    mw = SceneMemoryMiddleware(backend=sb, enable_distill=True, enable_playbook=True, summarization=summ)
+    mw = SceneMemoryMiddleware(backend=sb, enable_distill=True, enable_playbook=True, summarization=summ, playbook_format="sections")
     agent = _make_agent(model=main_model, tools=[_execute_tool()], middleware=[summ, mw])
     result = await agent.ainvoke({"messages": [HumanMessage(content="async reconcile")], "scene_id": "async-sc", "run_id": "as-1"})
     assert result["messages"][-1].content == "done async"
     assert await mw.ainbox_merge_rate("async-sc") >= 0.5
     assert (await mw.store.aget_playbook_markdown("async-sc")) is not None
 
-    st_mw = SceneMemoryMiddleware(backend=StateBackend(), enable_distill=True, enable_playbook=True)
+    st_mw = SceneMemoryMiddleware(backend=StateBackend(), enable_distill=True, enable_playbook=True, playbook_format="sections")
     agent_st = _make_agent(model=GenericFakeChatModel(messages=iter([AIMessage(content="st ok"), AIMessage(content="st ok2")])), middleware=[st_mw])
     res_st = await agent_st.ainvoke({"messages": [HumanMessage(content="hi")], "scene_id": "st-sc", "run_id": "st-r"})
     assert res_st["messages"][-1].content == "st ok"
@@ -781,7 +792,13 @@ def _fallback_policy_step(
 
 
 def test_same_scene_improvement_against_no_memory_baseline(tmp_path: Path) -> None:
-    mw = SceneMemoryMiddleware(backend=_fs_backend(tmp_path, "mem"), enable_distill=True, enable_playbook=True, scene_tags=["billing"])
+    mw = SceneMemoryMiddleware(
+        backend=_fs_backend(tmp_path, "mem"),
+        enable_distill=True,
+        enable_playbook=True,
+        scene_tags=["billing"],
+        playbook_format="sections",
+    )
     scene_id = "invoice-reconcile"
 
     box1 = _make_box()
@@ -857,7 +874,7 @@ def test_same_scene_improvement_against_no_memory_baseline(tmp_path: Path) -> No
 
 
 def test_cross_scene_misuse_rate_below_threshold(tmp_path: Path) -> None:
-    mw = SceneMemoryMiddleware(backend=_fs_backend(tmp_path, "multi"), enable_distill=True, enable_playbook=True)
+    mw = SceneMemoryMiddleware(backend=_fs_backend(tmp_path, "multi"), enable_distill=True, enable_playbook=True, playbook_format="sections")
     scenes = [
         ("sc-alpha", "alpha-tag", "ALPHA_EXCLUSIVE_TOKEN"),
         ("sc-beta", "beta-tag", "BETA_EXCLUSIVE_TOKEN"),
@@ -906,7 +923,7 @@ def test_cross_scene_misuse_rate_below_threshold(tmp_path: Path) -> None:
 
 
 def test_repeated_after_agent_and_inline_citations(tmp_path: Path) -> None:
-    mw = SceneMemoryMiddleware(backend=_fs_backend(tmp_path), enable_distill=True, enable_playbook=True)
+    mw = SceneMemoryMiddleware(backend=_fs_backend(tmp_path), enable_distill=True, enable_playbook=True, playbook_format="sections")
     mw.record_pre_compact(_rich_messages(), scene_id="rep-scene", run_id="r-rep")
     mw.store.record_run_receipt("rep-scene", "r-rep", "success")
     mw.consolidate("rep-scene", run_id="r-rep")
@@ -941,6 +958,7 @@ def test_injected_playbook_bullets_not_marked_cited_by_default(tmp_path: Path) -
         enable_distill=True,
         enable_playbook=True,
         suspect_failure_threshold=1,
+        playbook_format="sections",
     )
     mw.record_pre_compact(_rich_messages(), scene_id="cite-scene", run_id="r-seed")
     mw.store.record_run_receipt("cite-scene", "r-seed", "success")

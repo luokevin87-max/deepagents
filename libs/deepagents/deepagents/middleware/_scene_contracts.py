@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from copy import deepcopy
-from typing import TYPE_CHECKING, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, Required, TypedDict, cast
 
 from langchain_core.messages import AIMessage, ToolMessage
 
@@ -26,6 +26,13 @@ MAX_TAGS = 32
 MAX_TOOL_RESULT_CHARS = 4_000
 MAX_INBOX_CONTENT_CHARS = 800
 MAX_CONSOLIDATED_RUN_IDS = 500
+MAX_NOTE_SUMMARY_CHARS = 200
+MAX_NOTE_SOURCE_RUNS = 50
+DEFAULT_MAX_NOTE_CHARS = 4_000
+DEFAULT_INDEX_MAX_BYTES = 25_000
+DEFAULT_INDEX_MAX_LINES = 200
+DEFAULT_NOTE_READ_MAX_CHARS = 8_000
+DEFAULT_NOTE_TYPE_MAX_LENGTH = 32
 
 LESSON_SECTION_KEYS = ("trigger", "preconditions", "steps", "pitfalls", "verification", "boundaries")
 RECENT_RESULTS_KEY = "recent_results"
@@ -46,6 +53,7 @@ _JSON_FENCE_CLOSE = "\n```"
 
 RunOutcome = Literal["success", "failure"]
 EntryStatus = Literal["active", "suspect", "stale"]
+PlaybookFormat = Literal["index", "sections"]
 
 
 class RunReceipt(TypedDict):
@@ -185,6 +193,53 @@ class PlaybookMatch(TypedDict):
     entry_ids: list[str]
 
 
+class NoteSpec(TypedDict, total=False):
+    """User/custom-distiller note specification before deterministic validation."""
+
+    type: Required[str]
+    summary: Required[str]
+    body: Required[str]
+    tags: list[str]
+    title: str
+    topic: str
+
+
+class NotesState(TypedDict):
+    """Consolidation bookkeeping persisted in `notes.json` for index-format scenes."""
+
+    schema_version: int
+    scene_id: str
+    tags: list[str]
+    merged_inbox_entry_ids: list[str]
+    consolidated_run_ids: list[str]
+
+
+class MemoryIndexMatch(TypedDict):
+    """Budget-bounded scene memory index slice and included note IDs.
+
+    !!! warning "Experimental"
+
+        Index-based scene memory contracts are experimental and may evolve.
+
+    Attributes:
+        scene_id: Exact scene identifier the index belongs to.
+        content: Prompt-ready index text (empty string when nothing matched).
+        note_ids: Note IDs listed in `content` (`nt-` prefix).
+        tags: Query tags used for overlap filtering.
+        matched_tags: Query tags shared with the scene's listed notes.
+        score: Maximum tag overlap score among listed notes.
+        path: Virtual path of the derived `MEMORY.md` file.
+    """
+
+    scene_id: str
+    content: str
+    note_ids: list[str]
+    tags: list[str]
+    matched_tags: list[str]
+    score: float
+    path: str
+
+
 class DistillInput(TypedDict):
     """Input payload passed to an optional custom `distiller` callable."""
 
@@ -237,6 +292,14 @@ def validate_tags(tags: Sequence[str] | None) -> list[str]:
     return normalized[:MAX_TAGS]
 
 
+def validate_playbook_format(value: object) -> PlaybookFormat:
+    """Validate the playbook/note output format selector."""
+    if value not in ("index", "sections"):
+        msg = f"playbook_format must be 'index' or 'sections', got {value!r}"
+        raise ValueError(msg)
+    return cast("PlaybookFormat", value)
+
+
 def validate_outcome(value: str) -> RunOutcome:
     """Validate and narrow a run outcome string."""
     if value not in {"success", "failure"}:
@@ -286,6 +349,26 @@ def playbook_file_path(root: str, scene_id: str) -> str:
 def playbook_state_file_path(root: str, scene_id: str) -> str:
     """Return the virtual path for structured `playbook.json` state."""
     return f"{scene_dir(root, scene_id)}/playbook.json"
+
+
+def notes_dir(root: str, scene_id: str) -> str:
+    """Return the virtual directory holding a scene's topic note files."""
+    return f"{scene_dir(root, scene_id)}/notes"
+
+
+def note_file_path(root: str, scene_id: str, note_id: str) -> str:
+    """Return the virtual Markdown path for one scene note."""
+    return f"{notes_dir(root, scene_id)}/{validate_segment(note_id, 'note_id')}.md"
+
+
+def memory_index_file_path(root: str, scene_id: str) -> str:
+    """Return the virtual path for a scene's `MEMORY.md` short index."""
+    return f"{scene_dir(root, scene_id)}/MEMORY.md"
+
+
+def notes_state_file_path(root: str, scene_id: str) -> str:
+    """Return the virtual path for index-mode `notes.json` bookkeeping."""
+    return f"{scene_dir(root, scene_id)}/notes.json"
 
 
 def archive_file_path(root: str, scene_id: str, run_id: str) -> str:
