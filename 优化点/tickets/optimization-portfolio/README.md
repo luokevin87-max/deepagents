@@ -25,7 +25,7 @@
 | 16 | [16: 发布不可变版本 pin、草稿乐观锁与模块接口端到端](issues/16-release-version-pin-modules.md) | Blocked by: 15 (并行与 SSE/取消) | completed（已合入 main，PR #27） |
 | 17 | [17: 节点中文配置表单、模板选择与业务防错完善](issues/17-node-forms-guards.md) | Blocked by: 16 (发布与模块接口) | completed（已合入 main，PR #32） |
 | 18 | [18: 审批中心独立页、权限隔离与原子恢复加固](issues/18-approval-center-rbac-atomic.md) | Blocked by: 17 (节点表单与防错) | completed（已合入 main，PR #34） |
-| 19 | [19: 子流程（subgraph）固定版本引用端到端](issues/19-subgraph-version-pin.md) | Blocked by: 18 (审批中心与权限) | ready-for-agent |
+| 19 | [19: 子流程（subgraph）固定版本引用端到端](issues/19-subgraph-version-pin.md) | Blocked by: 18 (审批中心与权限) | completed（已合入 main，PR #38） |
 | 20 | [20: 平台接入动态工作流（模型起草入口 + workflow_runner/Registry/SSE/成本/审批）](issues/20-platform-dynamic-workflow.md) | Blocked by: 07 (模型起草入口), 16 (平台发布/模块接口) | completed（已合入 main，PR #36） |
 | 21 | [21: 跨轨集成：01 scene_id/回执/playbook 与 05 护栏注入验收](issues/21-cross-track-integration.md) | Blocked by: 10 (蒸馏与 playbook), 19 (子流程), 20 (平台接入动态工作流) | ready-for-agent |
 | 22 | [22: 生产硬化收尾：审计、负载基线、模板库与 E2E](issues/22-production-hardening.md) | Blocked by: 21 (跨轨集成) | ready-for-agent |
