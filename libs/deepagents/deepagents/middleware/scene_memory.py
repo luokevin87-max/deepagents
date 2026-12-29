@@ -25,9 +25,9 @@ Opt-in extensions (all default off so existing behavior is unchanged):
   `wrap_model_call` so default `create_deep_agent` summarization is also covered.
 - `enable_playbook=True`: matches the current `scene_id` playbook by exact scene
   isolation plus optional tag overlap (`scene_tags` in state or constructor) and
-  injects a budget-bounded slice into the model system prompt. Injected and cited
-  playbook bullet IDs (`pb-...`) flow into run receipts to connect citations to
-  outcomes in `entries.json`.
+  injects a budget-bounded slice into the model system prompt. Explicitly cited
+  playbook bullet IDs (`pb-...`) flow into run receipts and `entries.json` ledgers;
+  injected bullet IDs are tracked separately in state `injected_playbook_ids`.
 """
 
 from __future__ import annotations
@@ -212,8 +212,9 @@ class SceneMemoryMiddleware(AgentMiddleware[SceneMemoryState, ContextT, Response
         injection_max_lines: Maximum lines of playbook text injected into prompts.
         distill_model: Optional chat model for LLM-assisted heavy consolidation.
         distiller: Optional custom consolidation callable for heavy consolidation.
-        count_injected_as_cited: When `enable_playbook=True`, count injected playbook
-            bullets as cited in run receipts so outcomes update their entry ledgers.
+        count_injected_as_cited: When `enable_playbook=True`, count merely injected
+            playbook bullets as cited in run receipts. Defaults to `False` so only
+            explicit citations drive suspect/stale receipt transitions.
     """
 
     trace_policy = TracePolicy(process_inputs=omit_payload, process_outputs=omit_payload)
@@ -241,7 +242,7 @@ class SceneMemoryMiddleware(AgentMiddleware[SceneMemoryState, ContextT, Response
         injection_max_lines: int = _DEFAULT_INJECTION_LINES,
         distill_model: BaseChatModel | None = None,
         distiller: Distiller | None = None,
-        count_injected_as_cited: bool = True,
+        count_injected_as_cited: bool = False,
     ) -> None:
         """Initialize middleware with backend/store, receipt thresholds, and opt-in flags."""
         super().__init__()

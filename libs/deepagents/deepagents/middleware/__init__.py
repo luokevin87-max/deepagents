@@ -90,6 +90,9 @@ from deepagents.middleware.subagents import (
 )
 from deepagents.middleware.summarization import (
     DEEPAGENTS_DEFAULT_SUMMARY_PROMPT,
+    AsyncPreCompactHook,
+    PreCompactContext,
+    PreCompactHook,
     SummarizationMiddleware,
     SummarizationToolMiddleware,
     create_summarization_tool_middleware,
@@ -102,6 +105,7 @@ __all__ = [
     "GRADER_SYSTEM_PROMPT",
     "PLAYBOOK_SECTION_HEADINGS",
     "RUBRIC_GRADER_MESSAGE_SOURCE",
+    "AsyncPreCompactHook",
     "AsyncSubAgent",
     "AsyncSubAgentMiddleware",
     "CompiledSubAgent",
@@ -120,6 +124,8 @@ __all__ = [
     "NoProgressMiddleware",
     "PlaybookMatch",
     "PlaybookState",
+    "PreCompactContext",
+    "PreCompactHook",
     "RubricEvaluation",
     "RubricMiddleware",
     "RubricResult",

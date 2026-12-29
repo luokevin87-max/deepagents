@@ -819,7 +819,8 @@ def test_same_scene_improvement_against_no_memory_baseline(tmp_path: Path) -> No
         memory_outcomes.append(res["outcome"])
         memory_steps.append(cast("int", box["steps"]))
         memory_errors.append(cast("int", box["errors"]))
-        assert mw.store.replay_plan(scene_id, f"run-{i}")["cited"]
+        assert res["injected_playbook_ids"]
+        assert mw.store.replay_plan(scene_id, f"run-{i}")["cited"] == []
 
     base_mw = SceneMemoryMiddleware(backend=_fs_backend(tmp_path, "baseline"), enable_distill=False, enable_playbook=False)
     baseline_outcomes: list[str] = []
@@ -851,8 +852,8 @@ def test_same_scene_improvement_against_no_memory_baseline(tmp_path: Path) -> No
     assert mean_memory_errors == 0.0 and mean_baseline_errors == 3.0
 
     ledger_pb = [e for e in mw.store.list_entries(scene_id) if e["memory_id"].startswith("pb-")]
-    cited_success_receipts = [r for e in ledger_pb for r in e["runs"] if r["cited"] and r["outcome"] == "success"]
-    assert len(cited_success_receipts) >= len(memory_outcomes)
+    uncited_success_runs = {r["run_id"] for e in ledger_pb for r in e["runs"] if not r["cited"] and r["outcome"] == "success"}
+    assert all(f"run-{i}" in uncited_success_runs for i in range(2, 7))
 
 
 def test_cross_scene_misuse_rate_below_threshold(tmp_path: Path) -> None:
@@ -932,3 +933,32 @@ def test_repeated_after_agent_and_inline_citations(tmp_path: Path) -> None:
     target_entry = next(e for e in mw.store.list_entries("rep-scene") if e["memory_id"] == first_bullet_id)
     receipt = next(r for r in target_entry["runs"] if r["run_id"] == "r-next")
     assert receipt["cited"] is True and receipt["outcome"] == "success"
+
+
+def test_injected_playbook_bullets_not_marked_cited_by_default(tmp_path: Path) -> None:
+    mw = SceneMemoryMiddleware(
+        backend=_fs_backend(tmp_path),
+        enable_distill=True,
+        enable_playbook=True,
+        suspect_failure_threshold=1,
+    )
+    mw.record_pre_compact(_rich_messages(), scene_id="cite-scene", run_id="r-seed")
+    mw.store.record_run_receipt("cite-scene", "r-seed", "success")
+    mw.consolidate("cite-scene", run_id="r-seed")
+    initial = mw.before_agent(cast("Any", {"scene_id": "cite-scene"}), cast("Any", None))
+    injected = initial["injected_playbook_ids"]
+    assert injected
+    state = {
+        **initial,
+        "messages": [HumanMessage(content="task"), AIMessage(content="plain answer without lesson id")],
+        "scene_id": "cite-scene",
+        "run_id": "r-fail",
+        "outcome": "failure",
+    }
+    mw.after_agent(cast("Any", state), cast("Any", None))
+    case = mw.store.replay_plan("cite-scene", "r-fail")
+    assert all(bid not in case["cited"] for bid in injected)
+    for bid in injected:
+        entry = next(e for e in mw.store.list_entries("cite-scene") if e["memory_id"] == bid)
+        assert entry["status"] == "active"
+        assert any(r["run_id"] == "r-fail" and not r["cited"] for r in entry["runs"])
