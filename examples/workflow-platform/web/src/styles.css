@@ -433,3 +433,23 @@ body {
   align-items: center;
   margin-top: 6px;
 }
+
+.wf-node-card--cancelled {
+  border-color: #86909c;
+  background: #f2f3f5;
+}
+
+.wf-node-badge--cancelled {
+  color: #4e5969;
+  background: #e5e6eb;
+}
+
+.wf-parallel-hint {
+  font-size: 12px;
+  color: #4e5969;
+  line-height: 1.5;
+  padding: 8px;
+  background: #f7f8fa;
+  border-radius: 6px;
+  margin-bottom: 8px;
+}

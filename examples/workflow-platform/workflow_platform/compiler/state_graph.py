@@ -128,8 +128,8 @@ async def _compute_node(
         return await _run_agent_node(node, state, start_id, agents)
     if node.type == "tool":
         return await _run_tool_node(node, state, start_id, tools)
-    if node.type == "condition":
-        return {"branch": choose_branch_handle(node, state, start_id)}
+    if node.type in ("condition", "parallel_fork", "parallel_join"):
+        return {"branch": choose_branch_handle(node, state, start_id)} if node.type == "condition" else {}
     if node.type in ("assign", "end"):
         key = "values" if node.type == "assign" else "outputs"
         mapping = node.config.get(key)
@@ -139,6 +139,8 @@ async def _compute_node(
 
 
 def _node_timeout(node: IRNode, agents: AgentRegistry, tools: ToolRegistry) -> float:
+    if node.config.get("timeout_seconds") is not None:
+        return float(node.config["timeout_seconds"])
     if node.type == "tool":
         tool_def = tools.get(str(node.config.get("tool_id") or ""))
         default_t = tool_def.timeout_seconds if tool_def else _DEFAULT_NODE_TIMEOUT
@@ -181,7 +183,8 @@ def _wrap_node(
         except GraphBubbleUp:
             raise
         except Exception as exc:
-            wrapped = exc if isinstance(exc, NodeExecutionError) else NodeExecutionError(node.id, node.display_name(), exc)
+            cause = TimeoutError(f"执行超时 (超过 timeout_seconds={timeout:g} 秒)") if isinstance(exc, TimeoutError) else exc
+            wrapped = exc if isinstance(exc, NodeExecutionError) else NodeExecutionError(node.id, node.display_name(), cause)
             if on_event is not None:
                 await on_event(
                     {
@@ -239,6 +242,29 @@ def _add_approval_router(builder: StateGraph, node: IRNode, edges: list[IREdge])
         return str(decision) if decision in mapping else APPROVAL_HANDLES[0]
 
     builder.add_conditional_edges(node.id, route, mapping)
+
+
+def _add_parallel_fork_router(builder: StateGraph, node: IRNode, edges: list[IREdge]) -> None:
+    """Fan out unconditionally to every branch handle target in one superstep."""
+    mapping: dict[Hashable, str] = {str(edge.source_handle): edge.target for edge in edges if edge.source == node.id and edge.source_handle}
+    handles = sorted(str(h) for h in mapping)
+
+    def route(_state: WorkflowState) -> list[str]:
+        return list(handles)
+
+    builder.add_conditional_edges(node.id, route, mapping)
+
+
+def _add_parallel_join_barrier(builder: StateGraph, node: IRNode, edges: list[IREdge]) -> None:
+    """Attach a LangGraph `waiting_edges` barrier joining all branch tail nodes.
+
+    Individual `add_edge(tail, join)` edges are OR-triggers in LangGraph 1.3.6 and
+    can fire `join` before a branch-internal convergence node finishes. Passing the
+    full predecessor list installs a `NamedBarrierValue` channel that fires once
+    after every listed branch tail (all guaranteed to run by validator) completes.
+    """
+    preds = sorted({edge.source for edge in edges if edge.target == node.id})
+    builder.add_edge(preds, node.id)
 
 
 def _approval_payload_mappings(ir: WorkflowIR, agents: AgentRegistry, tools: ToolRegistry) -> dict[str, dict[str, list[str]]]:
@@ -302,18 +328,27 @@ def compile_workflow(
             approval_mapping=approval_mappings.get(node.id),
         )
         builder.add_node(node.id, runner)
+    _wire_graph_edges(builder, ir, start_node.id)
+    return builder.compile(checkpointer=checkpointer if checkpointer is not None else MemorySaver())
+
+
+def _wire_graph_edges(builder: StateGraph, ir: WorkflowIR, start_id: str) -> None:
+    """Wire static edges, conditional routers, and parallel join barriers."""
     nodes_by_id = {node.id: node for node in ir.nodes}
-    builder.add_edge(START, start_node.id)
+    builder.add_edge(START, start_id)
     for edge in ir.edges:
         source_type = nodes_by_id[edge.source].type if edge.source in nodes_by_id else ""
-        if source_type not in ("condition", "approval"):
+        target_type = nodes_by_id[edge.target].type if edge.target in nodes_by_id else ""
+        if source_type not in ("condition", "approval", "parallel_fork") and target_type != "parallel_join":
             builder.add_edge(edge.source, edge.target)
     for node in ir.nodes:
         if node.type == "condition":
             _add_condition_router(builder, node, ir.edges)
         elif node.type == "approval":
             _add_approval_router(builder, node, ir.edges)
+        elif node.type == "parallel_fork":
+            _add_parallel_fork_router(builder, node, ir.edges)
+        elif node.type == "parallel_join":
+            _add_parallel_join_barrier(builder, node, ir.edges)
         if node.type == "end":
             builder.add_edge(node.id, END)
-
-    return builder.compile(checkpointer=checkpointer if checkpointer is not None else MemorySaver())

@@ -18,6 +18,7 @@ export interface IREdge {
   source: string;
   target: string;
   source_handle?: string;
+  target_handle?: string;
 }
 
 export interface WorkflowIR {
@@ -49,7 +50,7 @@ export interface ConditionBranch {
   conditions: ConditionRule[];
 }
 
-export type NodeRunStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'waiting';
+export type NodeRunStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'waiting' | 'cancelled';
 
 export interface NodeRunState {
   status: NodeRunStatus;

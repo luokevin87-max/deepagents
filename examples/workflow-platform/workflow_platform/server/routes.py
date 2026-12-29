@@ -15,6 +15,7 @@ from workflow_platform.ir.template_data import (
     CONDITION_INVOICE_TEMPLATE_IR,
     INVOICE_APPROVAL_TEMPLATE_IR,
     INVOICE_TEMPLATE_IR,
+    PARALLEL_INVOICE_TEMPLATE_IR,
 )
 from workflow_platform.ir.validate import (
     build_variable_catalog,
@@ -22,7 +23,7 @@ from workflow_platform.ir.validate import (
     validate_workflow,
 )
 from workflow_platform.registry import default_approver_registry
-from workflow_platform.storage.base import DraftConflictError, InterruptConflictError
+from workflow_platform.storage.base import DraftConflictError, InterruptConflictError, RunConflictError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -84,7 +85,7 @@ async def registries(request: Request) -> dict[str, Any]:
 
 
 def _builtin_template(workflow_id: str) -> dict[str, Any] | None:
-    for template in (INVOICE_TEMPLATE_IR, CONDITION_INVOICE_TEMPLATE_IR, INVOICE_APPROVAL_TEMPLATE_IR):
+    for template in (INVOICE_TEMPLATE_IR, CONDITION_INVOICE_TEMPLATE_IR, INVOICE_APPROVAL_TEMPLATE_IR, PARALLEL_INVOICE_TEMPLATE_IR):
         if template["workflow_id"] == workflow_id:
             return dict(template)
     return None
@@ -106,6 +107,12 @@ async def condition_template() -> dict[str, Any]:
 async def approval_template() -> dict[str, Any]:
     """Return the invoice approval template IR (`workflow_id="invoice_approval"`)."""
     return {"ir": INVOICE_APPROVAL_TEMPLATE_IR}
+
+
+@router.get("/templates/parallel")
+async def parallel_template() -> dict[str, Any]:
+    """Return the built-in parallel fork/join invoice review template IR."""
+    return {"ir": PARALLEL_INVOICE_TEMPLATE_IR}
 
 
 @router.get("/workflows")
@@ -264,14 +271,26 @@ async def _sse_frames(runner: WorkflowRunManager, run_id: str, after_seq: int) -
         yield f"id: {envelope['seq']}\nevent: {envelope['type']}\ndata: {payload}\n\n"
 
 
+@router.post("/runs/{run_id}/cancel")
+async def cancel_run(request: Request, run_id: str) -> JSONResponse:
+    """Cancel a running or approval-paused run; 409 on already-finished runs."""
+    try:
+        result = await _runner(request).cancel_run(run_id)
+    except KeyError:
+        return JSONResponse(status_code=404, content={"detail": f"运行记录「{run_id}」不存在"})
+    except RunConflictError as exc:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+    return JSONResponse(status_code=200, content=result)
+
+
 @router.get("/runs/{run_id}/stream")
-async def stream_run(request: Request, run_id: str) -> StreamingResponse:
-    """Stream SSE `run.*`/`node.*` events, honoring `Last-Event-ID` replay."""
+async def stream_run(request: Request, run_id: str, last_event_id: str | None = None) -> StreamingResponse:
+    """Stream SSE `run.*`/`node.*` events, honoring `Last-Event-ID` header/query replay."""
     run = await _storage(request).get_run(run_id)
     if run is None:
         msg = f"运行记录「{run_id}」不存在"
         raise HTTPException(status_code=404, detail=msg)
-    raw_last_id = request.headers.get("last-event-id", "0")
+    raw_last_id = request.headers.get("last-event-id") or last_event_id or "0"
     try:
         after_seq = max(0, int(raw_last_id))
     except ValueError:

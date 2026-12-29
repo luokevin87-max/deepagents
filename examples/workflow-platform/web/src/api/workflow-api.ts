@@ -156,6 +156,129 @@ function rootUrl(baseUrl: string): string {
   return baseUrl.replace(/\/$/, '');
 }
 
+const TERMINAL_SSE_TYPES = new Set(['run.completed', 'run.failed', 'run.cancelled']);
+
+export interface ConsumeRunSseReconnectOptions {
+  lastEventId?: number;
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+  maxReconnectAttempts?: number;
+  reconnectDelayMs?: number;
+  maxReconnectDelayMs?: number;
+  shouldReconnect?: () => boolean;
+  onReconnect?: (attempt: number, lastSeq: number) => void;
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const finish = (): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal?.addEventListener('abort', finish, { once: true });
+  });
+}
+
+/**
+ * Consume SSE with automatic reconnect using `Last-Event-ID` after unexpected close.
+ * Ignores heartbeat comment frames (handled by `consumeRunSse`) and skips replayed
+ * business envelopes with `seq <= lastSeq` so overlapping reconnects never duplicate
+ * node status callbacks. Stops once a terminal event arrives or `signal` aborts.
+ */
+export async function consumeRunSseWithReconnect(
+  baseUrl: string,
+  runId: string,
+  onEvent: (event: RunEventEnvelope) => void,
+  options: ConsumeRunSseReconnectOptions = {},
+): Promise<RunEventEnvelope[]> {
+  const maxAttempts = options.maxReconnectAttempts ?? 5;
+  const baseDelay = options.reconnectDelayMs ?? 500;
+  const maxDelay = options.maxReconnectDelayMs ?? 3000;
+  const delivered: RunEventEnvelope[] = [];
+  let lastSeq = options.lastEventId ?? 0;
+  let sawTerminal = false;
+  let attempt = 0;
+
+  while (!options.signal?.aborted) {
+    let streamFailed = false;
+    let lastError: unknown;
+    try {
+      await consumeRunSse(
+        baseUrl,
+        runId,
+        (event) => {
+          if (sawTerminal) {
+            return;
+          }
+          if (typeof event.seq === 'number') {
+            if (event.seq <= lastSeq) {
+              return;
+            }
+            lastSeq = event.seq;
+          }
+          delivered.push(event);
+          if (TERMINAL_SSE_TYPES.has(event.type)) {
+            sawTerminal = true;
+          }
+          onEvent(event);
+        },
+        {
+          lastEventId: lastSeq > 0 ? lastSeq : undefined,
+          signal: options.signal,
+          fetchImpl: options.fetchImpl,
+        },
+      );
+    } catch (error) {
+      if (options.signal?.aborted) {
+        break;
+      }
+      streamFailed = true;
+      lastError = error;
+    }
+
+    if (sawTerminal || options.signal?.aborted) {
+      break;
+    }
+    if (options.shouldReconnect && !options.shouldReconnect()) {
+      break;
+    }
+    if (attempt >= maxAttempts) {
+      if (streamFailed && lastError !== undefined) {
+        throw lastError;
+      }
+      break;
+    }
+    attempt += 1;
+    options.onReconnect?.(attempt, lastSeq);
+    const delayMs = Math.min(maxDelay, baseDelay * 2 ** (attempt - 1));
+    await sleepWithAbort(delayMs, options.signal);
+  }
+  return delivered;
+}
+
+/** Cancel a running or approval-paused workflow run (`POST /api/v1/runs/{run_id}/cancel`). */
+export async function cancelWorkflowRun(
+  baseUrl: string,
+  runId: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<Record<string, unknown>> {
+  const response = await fetchImpl(`${rootUrl(baseUrl)}/api/v1/runs/${encodeURIComponent(runId)}/cancel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+  });
+  const payload = (await response.json().catch(() => ({}))) as unknown;
+  if (!response.ok) {
+    throw new Error(detailMessage(payload, response.status));
+  }
+  return (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>;
+}
+
 /** Save workflow draft IR via `PUT /api/v1/workflows/{id}/draft`. */
 export async function saveWorkflowDraft(
   baseUrl: string,

@@ -19,6 +19,10 @@ class InterruptConflictError(RuntimeError):
     """Raised when an approval interrupt cannot be resumed in its current state."""
 
 
+class RunConflictError(RuntimeError):
+    """Raised when a run state transition (such as cancel) conflicts with status."""
+
+
 class PlatformStorage(Protocol):
     """Async persistence contract for drafts, runs, and run events."""
 
@@ -118,4 +122,8 @@ class PlatformStorage(Protocol):
 
     async def release_interrupt(self, interrupt_id: str, *, error: str) -> None:
         """Roll back a failed resume claim back to `pending` with error note."""
+        ...
+
+    async def cancel_pending_interrupts(self, run_id: str) -> list[dict[str, Any]]:
+        """Mark a run's `pending`/`resuming` interrupts `cancelled` and return them."""
         ...

@@ -1,4 +1,4 @@
-"""In-process run execution, HITL pause/resume, status tracking, and SSE fan-out."""
+"""In-process run execution, HITL pause/resume, cancellation, and SSE fan-out."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 import copy
 import uuid
 from collections.abc import AsyncIterator, Mapping
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 from jsonschema import ValidationError as JsonSchemaError, validate as jsonschema_validate
@@ -14,7 +15,8 @@ from langgraph.types import Command
 from workflow_platform.compiler import compile_workflow
 from workflow_platform.ir.schema import WorkflowIR, WorkflowIRValidationError
 from workflow_platform.ir.validate import validate_workflow
-from workflow_platform.storage.base import InterruptConflictError, PlatformStorage, utc_now_iso
+from workflow_platform.limits import DEFAULT_LIMITS, NodeExecutionLimitExceededError
+from workflow_platform.storage.base import InterruptConflictError, PlatformStorage, RunConflictError, utc_now_iso
 
 if TYPE_CHECKING:
     from langchain_core.runnables import RunnableConfig
@@ -26,7 +28,7 @@ if TYPE_CHECKING:
 TERMINAL_EVENT_TYPES = frozenset({"run.completed", "run.failed", "run.cancelled"})
 TERMINAL_RUN_STATUSES = frozenset({"succeeded", "failed", "cancelled"})
 RESUMABLE_RUN_STATUSES = frozenset({"interrupted"})
-_HEARTBEAT_INTERVAL_SECONDS = 15.0
+_DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 15.0
 _STATUS_BY_NODE_EVENT = {
     "node.started": "running",
     "node.completed": "succeeded",
@@ -36,6 +38,12 @@ _STATUS_BY_NODE_EVENT = {
 
 class RunInputValidationError(ValueError):
     """Raised when run `input` fails the workflow's `input_schema`."""
+
+
+def _mark_open_nodes_cancelled(node_states: dict[str, dict[str, Any]]) -> None:
+    for entry in node_states.values():
+        if entry.get("status") in ("running", "waiting", "pending"):
+            entry["status"] = "cancelled"
 
 
 class WorkflowRunManager:
@@ -48,13 +56,18 @@ class WorkflowRunManager:
         checkpointer: BaseCheckpointSaver,
         agent_registry: AgentRegistry,
         tool_registry: ToolRegistry,
+        heartbeat_interval: float = _DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
     ) -> None:
-        """Bind storage, shared checkpointer, and registries."""
+        """Bind storage, shared checkpointer, registries, and SSE heartbeat interval."""
         self._storage = storage
         self._checkpointer = checkpointer
         self._agents = agent_registry
         self._tools = tool_registry
-        self._tasks: set[asyncio.Task[None]] = set()
+        self._heartbeat_interval = heartbeat_interval
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._run_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._cancelled_runs: set[str] = set()
+        self._cancel_emitted: set[str] = set()
         self._subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
         self._pub_lock = asyncio.Lock()
         self._locks_guard = asyncio.Lock()
@@ -122,7 +135,8 @@ class WorkflowRunManager:
             self._execute(run_id, thread_id, ir, dict(input_data), node_states),
             name=f"workflow-run:{run_id}",
         )
-        self._track_task(task)
+        self._run_tasks[run_id] = task
+        self._track_task(task, run_id)
         return {
             "run_id": run_id,
             "thread_id": thread_id,
@@ -130,55 +144,63 @@ class WorkflowRunManager:
             "workflow_id": ir["workflow_id"],
         }
 
-    def _track_task(self, task: asyncio.Task[None]) -> None:
+    def _track_task(self, task: asyncio.Task[Any], run_id: str | None = None) -> None:
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+
+        def _cleanup(done: asyncio.Task[Any]) -> None:
+            self._tasks.discard(done)
+            if run_id is not None and self._run_tasks.get(run_id) is done:
+                self._run_tasks.pop(run_id, None)
+
+        task.add_done_callback(_cleanup)
 
     async def _publish(self, run_id: str, event_type: str, data: dict[str, Any]) -> dict[str, Any]:
-        envelope = await self._storage.append_event(run_id, event_type=event_type, ts=utc_now_iso(), data=data)
+        """Persist event and fan out under one lock so queue order matches `seq`."""
         async with self._pub_lock:
-            queues = list(self._subscribers.get(run_id, ()))
-        for queue in queues:
-            queue.put_nowait(envelope)
-        return envelope
+            envelope = await self._storage.append_event(run_id, event_type=event_type, ts=utc_now_iso(), data=data)
+            for queue in list(self._subscribers.get(run_id, ())):
+                queue.put_nowait(envelope)
+            return envelope
 
-    async def stream_events(self, run_id: str, *, after_seq: int = 0) -> AsyncIterator[dict[str, Any] | None]:
-        """Subscribe with gapless replay after `after_seq`, ending on terminal run events.
+    async def stream_events(
+        self,
+        run_id: str,
+        *,
+        after_seq: int = 0,
+        heartbeat_interval: float | None = None,
+    ) -> AsyncIterator[dict[str, Any] | None]:
+        """Subscribe with gapless replay after `after_seq`, ending on terminal events.
 
-        During `interrupted` the stream stays open (heartbeat comments on idle)
-        so `run.resumed` and subsequent events flow on the same connection.
+        Subscribes BEFORE reading history, deduplicates buffered live envelopes by
+        `seq > last_sent`, and yields `None` on idle timeouts so callers emit `: heartbeat`
+        SSE comments that never advance business `seq`. During `interrupted` the
+        stream stays open for `run.resumed` and later events on the same connection.
         """
+        interval = heartbeat_interval if heartbeat_interval is not None else self._heartbeat_interval
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         async with self._pub_lock:
             self._subscribers.setdefault(run_id, set()).add(queue)
         last_sent = after_seq
+        saw_terminal = False
         try:
-            history = await self._storage.list_events(run_id, after_seq=after_seq)
-            saw_terminal = False
-            for envelope in history:
-                seq = int(envelope["seq"])
-                if seq > last_sent:
-                    last_sent = seq
-                    yield envelope
-                    saw_terminal = saw_terminal or envelope["type"] in TERMINAL_EVENT_TYPES
-            while not saw_terminal:
-                try:
-                    envelope = await asyncio.wait_for(queue.get(), timeout=_HEARTBEAT_INTERVAL_SECONDS)
-                except TimeoutError:
-                    run = await self._storage.get_run(run_id)
-                    if run is None or run.get("status") in TERMINAL_RUN_STATUSES:
-                        break
-                    for missed in await self._storage.list_events(run_id, after_seq=last_sent):
-                        last_sent = int(missed["seq"])
-                        yield missed
-                    yield None
-                    continue
-                seq = int(envelope["seq"])
-                if seq <= last_sent:
-                    continue
-                last_sent = seq
+            for envelope in await self._unseen_events(run_id, last_sent):
+                last_sent = int(envelope["seq"])
+                saw_terminal = saw_terminal or envelope["type"] in TERMINAL_EVENT_TYPES
                 yield envelope
-                saw_terminal = envelope["type"] in TERMINAL_EVENT_TYPES
+            while not saw_terminal:
+                envelope = await self._poll_queue(queue, interval)
+                if envelope is not None:
+                    if int(envelope["seq"]) > last_sent:
+                        last_sent = int(envelope["seq"])
+                        saw_terminal = envelope["type"] in TERMINAL_EVENT_TYPES
+                        yield envelope
+                    continue
+                batch, last_sent, closed = await self._idle_batch(run_id, last_sent)
+                for missed in batch:
+                    yield missed
+                if closed:
+                    break
+                yield None
         finally:
             async with self._pub_lock:
                 subs = self._subscribers.get(run_id)
@@ -187,6 +209,30 @@ class WorkflowRunManager:
                     if not subs:
                         self._subscribers.pop(run_id, None)
 
+    async def _unseen_events(self, run_id: str, last_sent: int) -> list[dict[str, Any]]:
+        events = await self._storage.list_events(run_id, after_seq=last_sent)
+        return [e for e in events if int(e["seq"]) > last_sent]
+
+    @staticmethod
+    async def _poll_queue(queue: asyncio.Queue[dict[str, Any]], interval: float) -> dict[str, Any] | None:
+        try:
+            return await asyncio.wait_for(queue.get(), timeout=interval)
+        except TimeoutError:
+            return None
+
+    async def _idle_batch(self, run_id: str, last_sent: int) -> tuple[list[dict[str, Any]], int, bool]:
+        """On idle timeout, catch up missed events and decide whether to close stream."""
+        batch = await self._unseen_events(run_id, last_sent)
+        last_sent = max((int(e["seq"]) for e in batch), default=last_sent)
+        if any(e["type"] in TERMINAL_EVENT_TYPES for e in batch):
+            return batch, last_sent, True
+        run = await self._storage.get_run(run_id)
+        if run is None or run.get("status") in TERMINAL_RUN_STATUSES:
+            await asyncio.sleep(0)
+            tail = await self._unseen_events(run_id, last_sent)
+            return [*batch, *tail], last_sent, True
+        return batch, last_sent, False
+
     async def _handle_node_event(
         self,
         run_id: str,
@@ -194,12 +240,19 @@ class WorkflowRunManager:
         event: dict[str, Any],
         *,
         dedupe_start_node_id: str | None = None,
+        max_exec: int | None = None,
     ) -> None:
         node_id = str(event.get("node_id") or "")
         kind = str(event.get("kind") or "")
-        status = _STATUS_BY_NODE_EVENT.get(kind, "running")
         entry = dict(node_states.get(node_id) or {})
         previous_status = entry.get("status")
+        if kind == "node.started":
+            used = sum(int(st.get("exec_count", 0)) for st in node_states.values() if isinstance(st, dict))
+            if max_exec is not None and used >= max_exec:
+                msg = f"节点执行次数超过限额 limits.max_node_executions ({max_exec}), 工作流已终止"
+                raise NodeExecutionLimitExceededError(msg)
+            entry["exec_count"] = int(entry.get("exec_count", 0)) + 1
+        status = _STATUS_BY_NODE_EVENT.get(kind, "running")
         entry["status"] = status
         entry["title"] = event.get("title") or entry.get("title") or node_id
         if "output" in event:
@@ -216,8 +269,8 @@ class WorkflowRunManager:
         await self._publish(run_id, kind, data)
 
     def _graph_config(self, ir: dict[str, Any], thread_id: str) -> RunnableConfig:
-        max_exec = ir.get("limits", {}).get("max_node_executions", 200)
-        recursion_limit = max(50, min(int(max_exec) * 4, len(ir["nodes"]) * 20 + 50))
+        max_exec = int((ir.get("limits") or {}).get("max_node_executions", DEFAULT_LIMITS["max_node_executions"]))
+        recursion_limit = max(10, min(max_exec * 2, 5000))
         return {"configurable": {"thread_id": thread_id}, "recursion_limit": recursion_limit}
 
     def _compile_for_run(
@@ -227,8 +280,10 @@ class WorkflowRunManager:
         node_states: dict[str, dict[str, Any]],
         dedupe_node: str | None,
     ) -> CompiledStateGraph[Any, Any, Any, Any]:
+        max_exec = int((ir.get("limits") or {}).get("max_node_executions", DEFAULT_LIMITS["max_node_executions"]))
+
         async def on_node_event(event: dict[str, Any]) -> None:
-            await self._handle_node_event(run_id, node_states, event, dedupe_start_node_id=dedupe_node)
+            await self._handle_node_event(run_id, node_states, event, dedupe_start_node_id=dedupe_node, max_exec=max_exec)
 
         return compile_workflow(
             ir,
@@ -244,51 +299,14 @@ class WorkflowRunManager:
         state: Mapping[str, Any],
         node_states: dict[str, dict[str, Any]],
     ) -> None:
+        if run_id in self._cancelled_runs:
+            return
         interrupts = state.get("__interrupt__") if isinstance(state, Mapping) else None
         approval_items = [
             item.value for item in (interrupts or []) if isinstance(getattr(item, "value", None), Mapping) and item.value.get("kind") == "approval"
         ]
         if approval_items:
-            first_interrupt_id = ""
-            for item in approval_items:
-                interrupt_id = str(uuid.uuid4())
-                if not first_interrupt_id:
-                    first_interrupt_id = interrupt_id
-                node_id = str(item.get("node_id") or "")
-                title = str(item.get("title") or node_id)
-                role = str(item.get("approver_role") or "")
-                payload = dict(item.get("payload") or {})
-                record = {
-                    "interrupt_id": interrupt_id,
-                    "run_id": run_id,
-                    "node_id": node_id,
-                    "title": title,
-                    "approver_role": role,
-                    "payload": payload,
-                    "status": "pending",
-                    "created_at": utc_now_iso(),
-                }
-                await self._storage.create_interrupt(record)
-                entry = dict(node_states.get(node_id) or {})
-                entry.update(status="waiting", interrupt_id=interrupt_id)
-                node_states[node_id] = entry
-                await self._publish(
-                    run_id,
-                    "interrupt",
-                    {
-                        "interrupt_id": interrupt_id,
-                        "node_id": node_id,
-                        "title": title,
-                        "approver_role": role,
-                        "payload": payload,
-                    },
-                )
-            await self._storage.update_run(
-                run_id,
-                status="interrupted",
-                node_states=node_states,
-                interrupt_id=first_interrupt_id,
-            )
+            await self._persist_interrupts(run_id, approval_items, node_states)
             return
 
         result = state.get("result") if isinstance(state, Mapping) else {}
@@ -300,13 +318,114 @@ class WorkflowRunManager:
             node_states=node_states,
             finished_at=utc_now_iso(),
         )
-        await self._publish(run_id, "run.completed", {"output": result_dict})
+        if run_id not in self._cancelled_runs:
+            await self._publish(run_id, "run.completed", {"output": result_dict})
+
+    async def _persist_interrupts(
+        self,
+        run_id: str,
+        approval_items: list[Mapping[str, Any]],
+        node_states: dict[str, dict[str, Any]],
+    ) -> None:
+        first_interrupt_id = ""
+        for item in approval_items:
+            interrupt_id = str(uuid.uuid4())
+            if not first_interrupt_id:
+                first_interrupt_id = interrupt_id
+            node_id = str(item.get("node_id") or "")
+            title = str(item.get("title") or node_id)
+            role = str(item.get("approver_role") or "")
+            payload = dict(item.get("payload") or {})
+            record = {
+                "interrupt_id": interrupt_id,
+                "run_id": run_id,
+                "node_id": node_id,
+                "title": title,
+                "approver_role": role,
+                "payload": payload,
+                "status": "pending",
+                "created_at": utc_now_iso(),
+            }
+            await self._storage.create_interrupt(record)
+            entry = dict(node_states.get(node_id) or {})
+            entry.update(status="waiting", interrupt_id=interrupt_id)
+            node_states[node_id] = entry
+            await self._publish(
+                run_id,
+                "interrupt",
+                {
+                    "interrupt_id": interrupt_id,
+                    "node_id": node_id,
+                    "title": title,
+                    "approver_role": role,
+                    "payload": payload,
+                },
+            )
+        await self._storage.update_run(
+            run_id,
+            status="interrupted",
+            node_states=node_states,
+            interrupt_id=first_interrupt_id,
+        )
 
     async def _mark_failed(self, run_id: str, node_states: dict[str, dict[str, Any]], exc: Exception) -> None:
+        if run_id in self._cancelled_runs:
+            return
         error_text = str(exc) or type(exc).__name__
+        for entry in node_states.values():
+            if entry.get("status") == "running":
+                entry["status"] = "failed"
         failed_node = next((nid for nid, item in node_states.items() if item.get("status") == "failed"), None)
-        await self._storage.update_run(run_id, status="failed", error=error_text, finished_at=utc_now_iso())
+        await self._storage.update_run(run_id, status="failed", error=error_text, node_states=node_states, finished_at=utc_now_iso())
         await self._publish(run_id, "run.failed", {"error": error_text, "node_id": failed_node})
+
+    async def _mark_cancelled_once(
+        self,
+        run_id: str,
+        node_states: dict[str, dict[str, Any]] | None,
+        reason: str,
+    ) -> None:
+        async with await self._run_lock(run_id):
+            if run_id in self._cancel_emitted:
+                return
+            states = node_states if node_states is not None else ((await self._storage.get_run(run_id)) or {}).get("node_states") or {}
+            states = copy.deepcopy(states)
+            _mark_open_nodes_cancelled(states)
+            await self._storage.update_run(run_id, status="cancelled", error=reason, node_states=states, finished_at=utc_now_iso())
+            self._cancelled_runs.add(run_id)
+            self._cancel_emitted.add(run_id)
+            await self._publish(run_id, "run.cancelled", {"error": reason, "reason": reason})
+
+    async def cancel_run(self, run_id: str) -> dict[str, Any]:
+        """Cancel a running or interrupted run; idempotent on `cancelled`, 409 on done.
+
+        Raises:
+            KeyError: If `run_id` does not exist.
+            RunConflictError: If the run already finished as `succeeded`/`failed`.
+        """
+        run = await self._storage.get_run(run_id)
+        if run is None:
+            raise KeyError(run_id)
+        status = run.get("status")
+        if status == "cancelled":
+            payload = self.run_detail_payload(run)
+            payload["idempotent"] = True
+            return payload
+        if status in TERMINAL_RUN_STATUSES:
+            msg = f"运行记录当前状态为 {status}, 已进入终态不能取消"
+            raise RunConflictError(msg)
+        self._cancelled_runs.add(run_id)
+        cancelled_interrupts = await self._storage.cancel_pending_interrupts(run_id)
+        await self._mark_cancelled_once(run_id, None, "用户手动取消工作流运行")
+        task = self._run_tasks.get(run_id)
+        if task is not None and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+            with suppress(TimeoutError):
+                await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=2.0)
+        updated = await self._storage.get_run(run_id) or run
+        payload = self.run_detail_payload(updated)
+        payload["cancelled_interrupts"] = len(cancelled_interrupts)
+        return payload
 
     async def _execute(
         self,
@@ -316,22 +435,28 @@ class WorkflowRunManager:
         input_data: dict[str, Any],
         node_states: dict[str, dict[str, Any]],
     ) -> None:
+        if run_id in self._cancelled_runs:
+            await self._mark_cancelled_once(run_id, node_states, "工作流运行被取消")
+            return
         await self._storage.update_run(run_id, status="running")
         await self._publish(run_id, "run.started", {"workflow_id": ir["workflow_id"], "title": ir.get("title", ""), "input": input_data})
         graph = self._compile_for_run(run_id, ir, node_states, None)
         initial = {"inputs": input_data, "node_outputs": {}, "meta": {"run_id": run_id}, "result": {}}
-        run_timeout = float(ir.get("limits", {}).get("run_timeout_seconds", 1800))
+        run_timeout = float((ir.get("limits") or {}).get("run_timeout_seconds", DEFAULT_LIMITS["run_timeout_seconds"]))
         try:
             state = await asyncio.wait_for(graph.ainvoke(initial, config=self._graph_config(ir, thread_id)), timeout=run_timeout)
         except asyncio.CancelledError:
-            msg = "工作流运行被取消"
-            await self._storage.update_run(run_id, status="cancelled", error=msg, finished_at=utc_now_iso())
-            await self._publish(run_id, "run.cancelled", {"error": msg})
+            await self._mark_cancelled_once(run_id, node_states, "工作流运行被取消")
             raise
+        except TimeoutError:
+            timeout_exc = TimeoutError(f"工作流运行超过全局超时 limits.run_timeout_seconds ({run_timeout:g} 秒), 已终止")
+            await self._mark_failed(run_id, node_states, timeout_exc)
+            return
         except Exception as exc:  # noqa: BLE001 - run boundary captures node failures
             await self._mark_failed(run_id, node_states, exc)
             return
-        await self._process_graph_result(run_id, state, node_states)
+        if run_id not in self._cancelled_runs:
+            await self._process_graph_result(run_id, state, node_states)
 
     async def resume_run(
         self,
@@ -362,19 +487,51 @@ class WorkflowRunManager:
                 result["idempotent"] = True
                 result["interrupt"] = claimed
                 return result
-            if run.get("status") not in RESUMABLE_RUN_STATUSES:
+            if run.get("status") not in RESUMABLE_RUN_STATUSES or run_id in self._cancelled_runs:
                 await self._storage.release_interrupt(interrupt_id, error="run 不在 interrupted 状态")
                 msg = f"运行记录当前状态为 {run.get('status')}, 不能从审批恢复"
                 raise InterruptConflictError(msg)
-
-            node_states = copy.deepcopy(run.get("node_states") or {})
-            ir = run.get("ir_snapshot")
-            if not isinstance(ir, dict):
-                await self._storage.release_interrupt(interrupt_id, error="缺少 ir_snapshot")
-                msg = "运行记录缺少 IR 快照, 无法恢复"
-                raise TypeError(msg)
             node_id = str(interrupt_record.get("node_id") or "")
-            thread_id = str(run["thread_id"])
+        return await self._invoke_resume(run_id, interrupt_id, run, node_id=node_id, decision=decision, comment=comment)
+
+    async def _rollback_resume(
+        self,
+        run_id: str,
+        interrupt_id: str,
+        node_states: dict[str, dict[str, Any]],
+        node_id: str,
+        exc: Exception,
+    ) -> None:
+        await self._storage.release_interrupt(interrupt_id, error=str(exc) or type(exc).__name__)
+        if node_id in node_states:
+            node_states[node_id]["status"] = "waiting"
+        await self._storage.update_run(run_id, status="interrupted", node_states=node_states)
+
+    async def _resume_cancelled_result(self, run_id: str, node_states: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        await self._storage.cancel_pending_interrupts(run_id)
+        await self._mark_cancelled_once(run_id, node_states, "工作流运行被取消")
+        return self.run_detail_payload(await self._storage.get_run(run_id) or {"node_states": node_states})
+
+    async def _invoke_resume(
+        self,
+        run_id: str,
+        interrupt_id: str,
+        run: dict[str, Any],
+        *,
+        node_id: str,
+        decision: str,
+        comment: str,
+    ) -> dict[str, Any]:
+        node_states = copy.deepcopy(run.get("node_states") or {})
+        ir = run.get("ir_snapshot")
+        if not isinstance(ir, dict):
+            await self._storage.release_interrupt(interrupt_id, error="缺少 ir_snapshot")
+            msg = "运行记录缺少 IR 快照, 无法恢复"
+            raise TypeError(msg)
+        thread_id = str(run["thread_id"])
+        run_timeout = float((ir.get("limits") or {}).get("run_timeout_seconds", DEFAULT_LIMITS["run_timeout_seconds"]))
+        try:
+            graph = self._compile_for_run(run_id, ir, node_states, node_id)
             await self._storage.update_run(run_id, status="running", node_states=node_states)
             await self._publish(
                 run_id,
@@ -382,28 +539,33 @@ class WorkflowRunManager:
                 {"interrupt_id": interrupt_id, "node_id": node_id, "decision": decision, "comment": comment},
             )
             command = Command(resume={"interrupt_id": interrupt_id, "decision": decision, "comment": comment})
-            run_timeout = float(ir.get("limits", {}).get("run_timeout_seconds", 1800))
-            try:
-                graph = self._compile_for_run(run_id, ir, node_states, node_id)
-                state = await asyncio.wait_for(
-                    graph.ainvoke(command, config=self._graph_config(ir, thread_id)),
-                    timeout=run_timeout,
-                )
-            except asyncio.CancelledError:
-                await self._storage.release_interrupt(interrupt_id, error="resume cancelled")
-                raise
-            except Exception as exc:
-                await self._storage.release_interrupt(interrupt_id, error=str(exc) or type(exc).__name__)
-                if node_id in node_states:
-                    node_states[node_id]["status"] = "waiting"
-                await self._storage.update_run(run_id, status="interrupted", node_states=node_states)
-                msg = f"审批恢复执行失败, 待办已回滚为待审批可重试: {exc}"
-                raise RuntimeError(msg) from exc
+            invoke_task = asyncio.create_task(
+                asyncio.wait_for(graph.ainvoke(command, config=self._graph_config(ir, thread_id)), timeout=run_timeout),
+                name=f"workflow-resume:{run_id}",
+            )
+            self._run_tasks[run_id] = invoke_task
+            self._track_task(invoke_task, run_id)
+            if run_id in self._cancelled_runs:
+                invoke_task.cancel()
+            state = await invoke_task
+        except asyncio.CancelledError:
+            if run_id in self._cancelled_runs:
+                return await self._resume_cancelled_result(run_id, node_states)
+            await self._storage.release_interrupt(interrupt_id, error="resume cancelled")
+            raise
+        except Exception as exc:
+            if run_id in self._cancelled_runs:
+                return await self._resume_cancelled_result(run_id, node_states)
+            await self._rollback_resume(run_id, interrupt_id, node_states, node_id, exc)
+            msg = f"审批恢复执行失败, 待办已回滚为待审批可重试: {exc}"
+            raise RuntimeError(msg) from exc
 
-            await self._storage.complete_interrupt(interrupt_id, decision=decision, comment=comment)
-            await self._process_graph_result(run_id, state, node_states)
-            updated = await self._storage.get_run(run_id)
-            return self.run_detail_payload(updated or run)
+        if run_id in self._cancelled_runs:
+            return self.run_detail_payload(await self._storage.get_run(run_id) or run)
+        await self._storage.complete_interrupt(interrupt_id, decision=decision, comment=comment)
+        await self._process_graph_result(run_id, state, node_states)
+        updated = await self._storage.get_run(run_id)
+        return self.run_detail_payload(updated or run)
 
     @staticmethod
     def run_detail_payload(run: dict[str, Any]) -> dict[str, Any]:

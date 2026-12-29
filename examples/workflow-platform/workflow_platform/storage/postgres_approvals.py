@@ -195,7 +195,22 @@ class PostgresInterruptMixin:
     def _release_interrupt_sync(self, interrupt_id: str, error: str) -> None:
         with psycopg.connect(self._dsn) as conn, conn.cursor() as cur:
             cur.execute(
-                "UPDATE interrupts SET status='pending', resume_started_at=NULL, resume_error=%s WHERE interrupt_id=%s",
+                "UPDATE interrupts SET status='pending', resume_started_at=NULL, resume_error=%s WHERE interrupt_id=%s AND status='resuming'",
                 (error, interrupt_id),
             )
             conn.commit()
+
+    async def cancel_pending_interrupts(self, run_id: str) -> list[dict[str, Any]]:
+        """Mark a run's `pending`/`resuming` interrupts `cancelled` in one transaction."""
+        return await asyncio.to_thread(self._cancel_pending_interrupts_sync, run_id)
+
+    def _cancel_pending_interrupts_sync(self, run_id: str) -> list[dict[str, Any]]:
+        with psycopg.connect(self._dsn) as conn, conn.transaction(), conn.cursor() as cur:
+            cur.execute(
+                "UPDATE interrupts SET status='cancelled', resolved_at=%s "
+                "WHERE run_id=%s AND status IN ('pending', 'resuming') "
+                "RETURNING interrupt_id, run_id, node_id, title, approver_role, payload, status, decision, comment, "
+                "request_id, resume_started_at, resume_error, created_at, resolved_at",
+                (utc_now_iso(), run_id),
+            )
+            return [d for r in cur.fetchall() if (d := _row_to_dict(r)) is not None]

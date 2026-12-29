@@ -4,6 +4,7 @@ from workflow_platform.storage.base import (
     DraftConflictError,
     InterruptConflictError,
     PlatformStorage,
+    RunConflictError,
     utc_now_iso,
 )
 from workflow_platform.storage.memory import InMemoryStorage
@@ -16,5 +17,6 @@ __all__ = [
     "InterruptConflictError",
     "PlatformStorage",
     "PostgresStorage",
+    "RunConflictError",
     "utc_now_iso",
 ]

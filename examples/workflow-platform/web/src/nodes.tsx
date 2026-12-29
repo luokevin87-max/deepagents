@@ -27,6 +27,8 @@ export const OUTPUT_PORT_LABELS: Record<string, string> = {
   high: '大额分支',
   low: '小额分支',
   default: '其他情况',
+  branch_1: '分支1',
+  branch_2: '分支2',
 };
 
 /** 条件分支静态命名端口：1 入 + high/low/default 三个命名输出端口。 */
@@ -144,6 +146,8 @@ const IR_TITLE_FALLBACK: Record<string, string> = {
   assign: '结果汇总',
   condition: '条件分支',
   approval: '审批节点',
+  parallel_fork: '并行开始',
+  parallel_join: '并行汇合',
   end: '结束',
 };
 
@@ -206,6 +210,29 @@ export const endNodeRegistry: WorkflowNodeRegistry = {
   formMeta: irNodeHintMeta,
 };
 
+const parallelForkPorts: WorkflowPort[] = [
+  { type: 'input' },
+  { type: 'output', portID: 'branch_1' },
+  { type: 'output', portID: 'branch_2' },
+];
+
+const parallelJoinPorts: WorkflowPort[] = [
+  { type: 'input', portID: 'in_1' },
+  { type: 'input', portID: 'in_2' },
+];
+
+export const parallelForkNodeRegistry: WorkflowNodeRegistry = {
+  type: 'parallel_fork',
+  meta: { title: IR_TITLE_FALLBACK.parallel_fork, defaultPorts: parallelForkPorts },
+  formMeta: { render: () => <div className="wf-ir-node-hint">并行开始:从分支端口扇出至少两条并行分支 (右侧提示)</div> },
+};
+
+export const parallelJoinNodeRegistry: WorkflowNodeRegistry = {
+  type: 'parallel_join',
+  meta: { title: IR_TITLE_FALLBACK.parallel_join, defaultPorts: parallelJoinPorts },
+  formMeta: { render: () => <div className="wf-ir-node-hint">并行汇合:等齐同一并行开始的全部分支后执行一次</div> },
+};
+
 export const nodeRegistries: WorkflowNodeRegistry[] = [
   startNodeRegistry,
   agentNodeRegistry,
@@ -215,6 +242,8 @@ export const nodeRegistries: WorkflowNodeRegistry[] = [
   endNodeRegistry,
   taskNodeRegistry,
   approvalNodeRegistry,
+  parallelForkNodeRegistry,
+  parallelJoinNodeRegistry,
 ];
 
 /** 工作台画布使用的审批 registry：不在节点卡片里塞表单控件，由右侧审批编辑器配置。 */
@@ -297,6 +326,7 @@ const STATUS_TEXT: Record<NodeRunStatus | 'idle', string> = {
   succeeded: '已完成',
   failed: '失败',
   waiting: '等待审批',
+  cancelled: '已取消',
 };
 
 function formatOutputPreview(output: unknown): string {

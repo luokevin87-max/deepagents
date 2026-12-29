@@ -7,10 +7,72 @@ the same call. `CallLimitConfig` forces explicit positive counts and a safe
 exit behavior, per the loop-guard plan (optimization note 05, P0).
 """
 
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from langchain.agents.middleware import ModelCallLimitMiddleware, ToolCallLimitMiddleware
+from typing_extensions import TypeIs
+
+if TYPE_CHECKING:
+    from workflow_platform.ir.schema import WorkflowIR
+
+DEFAULT_LIMITS: dict[str, Any] = {
+    "run_timeout_seconds": 1800,
+    "max_node_executions": 200,
+}
+MAX_RUN_TIMEOUT_SECONDS = 86400.0
+MAX_NODE_EXECUTIONS_LIMIT = 10000
+MAX_NODE_TIMEOUT_SECONDS = 3600.0
+
+IssueAdder = Callable[..., None]
+
+
+class NodeExecutionLimitExceededError(RuntimeError):
+    """Raised when a run exceeds `limits.max_node_executions`."""
+
+
+def is_positive_finite_number(value: object) -> TypeIs[int | float]:
+    """Return True for positive finite int/float values (bools rejected)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
+
+
+def validate_node_timeout(node_id: str, title: str, raw_timeout: object, *, add_issue: IssueAdder) -> None:
+    """Validate a node `timeout_seconds` override with Chinese diagnostics."""
+    if is_positive_finite_number(raw_timeout) and float(raw_timeout) <= MAX_NODE_TIMEOUT_SECONDS:
+        return
+    add_issue(
+        "timeout_invalid",
+        f"节点「{title}」({node_id}) 的 timeout_seconds 必须是 0 到 {int(MAX_NODE_TIMEOUT_SECONDS)} 秒之间大于 0 的有限数字",
+        node_id=node_id,
+        field_path="config.timeout_seconds",
+        suggestion_zh="填写大于 0 且不超过上限的秒数,例如 30 或 0.5",
+    )
+
+
+def validate_workflow_limits(ir: WorkflowIR, *, add_issue: IssueAdder) -> None:
+    """Validate workflow-level `limits` and every explicit node `timeout_seconds`."""
+    run_timeout = ir.limits.get("run_timeout_seconds", DEFAULT_LIMITS["run_timeout_seconds"])
+    max_exec = ir.limits.get("max_node_executions", DEFAULT_LIMITS["max_node_executions"])
+    if not (is_positive_finite_number(run_timeout) and float(run_timeout) <= MAX_RUN_TIMEOUT_SECONDS):
+        add_issue(
+            "limits_invalid",
+            f"全局运行超时 limits.run_timeout_seconds 必须是大于 0 且不超过 {int(MAX_RUN_TIMEOUT_SECONDS)} 秒的数字",
+            field_path="limits.run_timeout_seconds",
+        )
+    if isinstance(max_exec, bool) or not isinstance(max_exec, int) or not 1 <= max_exec <= MAX_NODE_EXECUTIONS_LIMIT:
+        add_issue(
+            "limits_invalid",
+            f"全局节点执行上限 limits.max_node_executions 必须是 1 到 {MAX_NODE_EXECUTIONS_LIMIT} 之间的整数",
+            field_path="limits.max_node_executions",
+        )
+    for node in ir.nodes:
+        if node.config.get("timeout_seconds") is not None:
+            validate_node_timeout(node.id, node.display_name(), node.config.get("timeout_seconds"), add_issue=add_issue)
+
 
 ExitBehavior = Literal["end", "error"]
 """Exit behaviors accepted for the model-call limit; `"continue"` is rejected."""
