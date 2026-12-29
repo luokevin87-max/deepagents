@@ -6,6 +6,8 @@ import type {
   WorkflowNodeEntity,
   WorkflowPortEntity,
 } from '@flowgram.ai/free-layout-editor';
+import { parallelRejectReason } from './parallel-guards';
+import type { ParallelGuardContext, ParallelGuardLine } from './parallel-guards';
 
 /** `FreeLayoutProps.canAddLine` 的真实签名（见 free-layout-editor dist/index.d.ts）。 */
 export type CanAddLineFn = NonNullable<FreeLayoutProps['canAddLine']>;
@@ -20,7 +22,6 @@ export interface LineRejectInfo {
 }
 
 const ROUTE_NODE_TYPES = new Set(['condition', 'approval']);
-const PARALLEL_NODE_TYPES = new Set(['parallel_fork', 'parallel_join', 'parallel']);
 
 function nodeLabel(node: WorkflowNodeEntity): string {
   try {
@@ -43,8 +44,42 @@ function isRouteNode(node: WorkflowNodeEntity): boolean {
   return ROUTE_NODE_TYPES.has(String(node.flowNodeType));
 }
 
-function isParallelNode(node: WorkflowNodeEntity): boolean {
-  return PARALLEL_NODE_TYPES.has(String(node.flowNodeType));
+function buildParallelGuardContext(
+  rawLines: WorkflowLineEntity[],
+  extraNodes: WorkflowNodeEntity[],
+): ParallelGuardContext {
+  const nodes = new Map<string, WorkflowNodeEntity>();
+  for (const node of extraNodes) {
+    nodes.set(node.id, node);
+  }
+  const lines: ParallelGuardLine[] = rawLines.map((line, index) => {
+    const fromEntity = line.fromPort?.node ?? (line.from as WorkflowNodeEntity | undefined);
+    const toEntity = line.toPort?.node ?? (line.to as WorkflowNodeEntity | undefined);
+    if (fromEntity) {
+      nodes.set(fromEntity.id, fromEntity);
+    }
+    if (toEntity) {
+      nodes.set(toEntity.id, toEntity);
+    }
+    const rawPortId = line.fromPort?.portID;
+    const sourceHandle =
+      rawPortId !== undefined && rawPortId !== null && String(rawPortId) !== ''
+        ? String(rawPortId)
+        : undefined;
+    return {
+      id: line.id || `guard_line_${index}`,
+      source: fromEntity?.id ?? '',
+      target: toEntity?.id ?? '',
+      ...(sourceHandle !== undefined ? { sourceHandle } : {}),
+    };
+  });
+  const nodeTypes = new Map<string, string>();
+  const nodeLabels = new Map<string, string>();
+  for (const [id, entity] of nodes) {
+    nodeTypes.set(id, String(entity.flowNodeType));
+    nodeLabels.set(id, nodeLabel(entity));
+  }
+  return { lines, nodeTypes, nodeLabels };
 }
 
 /** 在现有线条构成的有向图上做 BFS，返回 fromId → toId 的路径（含两端）。 */
@@ -97,17 +132,32 @@ function pathLabels(
     .join(' → ');
 }
 
+function isConditionOrApprovalOccupied(
+  linesManager: WorkflowLinesManager,
+  fromNode: WorkflowNodeEntity,
+  fromPort: WorkflowPortEntity,
+): boolean {
+  return linesManager.getAllLines().some((line) => {
+    const existingFrom = line.fromPort;
+    if (existingFrom?.id === fromPort.id) {
+      return true;
+    }
+    return (
+      (line.from?.id ?? line.fromPort?.node.id) === fromNode.id &&
+      String(existingFrom?.portID ?? '') === String(fromPort.portID)
+    );
+  });
+}
+
 /**
  * 防环 + 端口/作用域守卫：返回中文拒绝原因；允许时返回 undefined。
  *
  * 规则：
- * 1. 自环（源节点 === 目标节点）拒绝；
- * 2. 端口方向非法（起点非 output / 终点非 input）拒绝；
- * 3. 开始节点（meta.isStart）不能有入边；结束节点（meta.isNodeEnd）不能有出边；
- * 4. 条件/审批等路由节点必须从命名输出端口出线，禁止绕过端口；
- * 5. 拒绝 `parallel_fork` / `parallel_join` 等非法并行连接（未开放的并行端口守卫）；
- * 6. 条件分支同一命名端口不允许重复连出多条线；
- * 7. 若目标节点沿现有出边已能到达源节点，则新增连线会成环，拒绝。
+ * 1. 自环、端口方向非法、start 入边、end 出边拒绝；
+ * 2. 条件/审批/并行开始必须从命名输出端口出线，条件与审批分支端口只能连一条线；
+ * 3. `parallel_fork` 出度分支端口不重复、不直连 end/join 绕过并行分支；`parallel_join` 不跨 fork 收边；
+ *    开放并行分支内节点不得绕过汇合直接连 `end` 或汇合后的下游节点；
+ * 4. 若目标节点沿现有出边已能到达源节点，则新增连线会成环，拒绝。
  */
 export function checkCanAddLine(
   linesManager: WorkflowLinesManager,
@@ -132,9 +182,6 @@ export function checkCanAddLine(
   if (fromNode.getNodeMeta().isNodeEnd === true) {
     return `结束节点「${nodeLabel(fromNode)}」不能有出边`;
   }
-  if (isParallelNode(fromNode) || isParallelNode(toNode)) {
-    return `非法并行连接：节点「${nodeLabel(isParallelNode(fromNode) ? fromNode : toNode)}」属于受限并行节点（parallel_fork/parallel_join），当前版本不允许直接连入或跨分支连接，请使用并行模板端口`;
-  }
   if (isRouteNode(fromNode) && !hasNamedPort(fromPort)) {
     return `条件/审批路由节点「${nodeLabel(fromNode)}」必须从命名输出端口（分支端口）出线，不能绕过端口直接连线`;
   }
@@ -146,17 +193,7 @@ export function checkCanAddLine(
     return `审批节点「${nodeLabel(fromNode)}」只能从通过 (approve) 或驳回 (reject) 两个端口出线`;
   }
   if ((fromNode.flowNodeType === 'condition' || fromNode.flowNodeType === 'approval') && hasNamedPort(fromPort)) {
-    const occupied = linesManager.getAllLines().some((line) => {
-      const existingFrom = line.fromPort;
-      if (existingFrom?.id === fromPort.id) {
-        return true;
-      }
-      return (
-        (line.from?.id ?? line.fromPort?.node.id) === fromNode.id &&
-        String(existingFrom?.portID ?? '') === String(fromPort.portID)
-      );
-    });
-    if (occupied) {
+    if (isConditionOrApprovalOccupied(linesManager, fromNode, fromPort)) {
       const kindLabel = fromNode.flowNodeType === 'approval' ? '审批节点' : '条件分支';
       return `${kindLabel}「${nodeLabel(fromNode)}」的端口「${String(fromPort.portID)}」已经连接了下游，每个端口只能连一条线，请换其他端口或先删除原连线`;
     }
@@ -169,7 +206,9 @@ export function checkCanAddLine(
     }
     return `会形成环，已拒绝：${pathLabels({ getNodeById }, path)} 之后再连「${nodeLabel(fromNode)}」→「${nodeLabel(toNode)}」将成环`;
   }
-  return undefined;
+  const portId = hasNamedPort(fromPort) ? String(fromPort.portID) : undefined;
+  const guardCtx = buildParallelGuardContext(lines, [fromNode, toNode]);
+  return parallelRejectReason(fromNode.id, toNode.id, portId, guardCtx);
 }
 
 /** 已存在连线是否属于非法/错误连线（用于 `isErrorLine` 标红，不会把自身误判为重复）。 */
@@ -193,9 +232,6 @@ export function isErrorLineEntity(
   if (toNode.getNodeMeta().isStart === true || fromNode.getNodeMeta().isNodeEnd === true) {
     return true;
   }
-  if (isParallelNode(fromNode) || isParallelNode(toNode)) {
-    return true;
-  }
   if (isRouteNode(fromNode) && !hasNamedPort(fromPort)) {
     return true;
   }
@@ -211,10 +247,15 @@ export function isErrorLineEntity(
     }
   }
   const others = linesManager.getAllLines().filter((other) => other.id !== line.id);
-  return findNodePath(others, toNode.id, fromNode.id) !== undefined;
+  if (findNodePath(others, toNode.id, fromNode.id) !== undefined) {
+    return true;
+  }
+  const portId = hasNamedPort(fromPort) ? String(fromPort.portID) : undefined;
+  const guardCtx = buildParallelGuardContext(linesManager.getAllLines(), [fromNode, toNode]);
+  return parallelRejectReason(fromNode.id, toNode.id, portId, guardCtx, line.id) !== undefined;
 }
 
-/** `FreeLayoutProps.isErrorLine` 实现：把非法端口绕过、错误方向、并行非法连线与回边标红。 */
+/** `FreeLayoutProps.isErrorLine` 实现：把非法端口绕过、错误方向、非法并行连线与回边标红。 */
 export const freeLayoutIsErrorLine: IsErrorLineFn = (_ctx, fromPort, toPort, lines) => {
   if (fromPort.portType !== 'output') {
     return true;
@@ -236,16 +277,19 @@ export const freeLayoutIsErrorLine: IsErrorLineFn = (_ctx, fromPort, toPort, lin
   }
   const fromNode = fromPort.node;
   const toNode = toPort.node;
-  return (
+  if (
     toNode.getNodeMeta().isStart === true ||
     fromNode.getNodeMeta().isNodeEnd === true ||
-    isParallelNode(fromNode) ||
-    isParallelNode(toNode) ||
     (isRouteNode(fromNode) && !hasNamedPort(fromPort))
-  );
+  ) {
+    return true;
+  }
+  const portId = hasNamedPort(fromPort) ? String(fromPort.portID) : undefined;
+  const guardCtx = buildParallelGuardContext(lines.getAllLines(), [fromNode, toNode]);
+  return parallelRejectReason(fromNode.id, toNode.id, portId, guardCtx) !== undefined;
 };
 
-/** `FreeLayoutProps.isDisabledPort` 实现：禁用首尾节点不可用端口、路由未命名出端口与受限并行端口。 */
+/** `FreeLayoutProps.isDisabledPort` 实现：禁用首尾不可用端口与路由未命名输出端口（并行命名端口开放）。 */
 export const freeLayoutIsDisabledPort: IsDisabledPortFn = (_ctx, port) => {
   const meta = port.node.getNodeMeta();
   if (port.portType === 'input' && meta.isStart === true) {
@@ -257,7 +301,7 @@ export const freeLayoutIsDisabledPort: IsDisabledPortFn = (_ctx, port) => {
   if (port.portType === 'output' && isRouteNode(port.node) && !hasNamedPort(port)) {
     return true;
   }
-  if (isParallelNode(port.node)) {
+  if (port.portType === 'output' && port.node.flowNodeType === 'parallel_fork' && !hasNamedPort(port)) {
     return true;
   }
   return false;

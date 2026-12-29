@@ -22,6 +22,7 @@ from workflow_platform.ir.dominator import (
     compute_dominators,
     dominator_upstream,
 )
+from workflow_platform.ir.parallel import parallel_extra_ref_scope, validate_parallels
 from workflow_platform.ir.schema import (
     SUPPORTED_NODE_TYPES,
     SUPPORTED_VALUE_TYPES,
@@ -42,6 +43,7 @@ from workflow_platform.ir.values import (
     is_valid_placeholder,
     template_placeholders,
 )
+from workflow_platform.limits import DEFAULT_LIMITS, validate_workflow_limits
 from workflow_platform.registry import (
     AgentRegistry,
     ApproverRoleRegistry,
@@ -51,11 +53,6 @@ from workflow_platform.registry import (
 )
 
 _MIN_REF_PARTS = 2
-
-DEFAULT_LIMITS: dict[str, Any] = {
-    "run_timeout_seconds": 1800,
-    "max_node_executions": 200,
-}
 
 
 class _IRValidator:
@@ -77,6 +74,7 @@ class _IRValidator:
         self.out_edges: dict[str, list[str]] = {n.id: [] for n in ir.nodes}
         self.in_edges: dict[str, list[str]] = {n.id: [] for n in ir.nodes}
         self.dominators: dict[str, set[str]] = {n.id: {n.id} for n in ir.nodes}
+        self.parallel_extra_scope: dict[str, set[str]] = {n.id: set() for n in ir.nodes}
         self.reachable: set[str] = set()
         self.start_nodes: list[IRNode] = [n for n in ir.nodes if n.type == "start"]
 
@@ -106,6 +104,7 @@ class _IRValidator:
     def run(self) -> ValidationReport:
         self._check_structure()
         self._check_topology()
+        self.parallel_extra_scope = parallel_extra_ref_scope(self.ir, self.dominators)
         self._check_node_configs()
         validate_approvals(
             self.ir,
@@ -116,7 +115,8 @@ class _IRValidator:
             tool_registry=self.tools,
             approver_registry=self.approvers,
         )
-        self._check_limits()
+        validate_parallels(self.ir, add_issue=self.add, label=self.label)
+        validate_workflow_limits(self.ir, add_issue=self.add)
         unique: list[ValidationIssue] = []
         seen: set[tuple[str, str | None, str | None]] = set()
         for issue in self.issues:
@@ -140,7 +140,7 @@ class _IRValidator:
             if node.type not in SUPPORTED_NODE_TYPES:
                 self.add(
                     "unsupported_node_type",
-                    f"节点「{node.display_name()}」类型「{node.type}」暂不支持,当前仅支持开始、AI 助手、业务工具、结果汇总、条件分支、人工审批、结束",
+                    f"节点「{node.display_name()}」类型「{node.type}」暂不支持,请改用开始、AI 助手、工具、汇总、条件、审批、并行或结束节点",
                     node_id=node.id,
                 )
         try:
@@ -279,9 +279,6 @@ class _IRValidator:
                 f"节点「{node.display_name()}」引用的工具版本 {version} 与已注册版本 {tool.version} 不一致",
                 node_id=node.id,
             )
-        timeout = node.config.get("timeout_seconds", tool.timeout_seconds if tool else 30)
-        if not self._positive_number(timeout):
-            self.add("timeout_invalid", f"节点「{node.display_name()}」的 timeout_seconds 必须是大于 0 的数字", node_id=node.id)
         inputs = node.config.get("inputs")
         if not isinstance(inputs, Mapping):
             self.add("inputs_invalid", f"业务操作节点「{node.display_name()}」的输入映射 inputs 格式不正确", node_id=node.id)
@@ -410,7 +407,8 @@ class _IRValidator:
         return []
 
     def _check_ref_scope(self, node: IRNode, ref_node: str, field_path: str) -> None:
-        if ref_node not in dominator_upstream(self.dominators, node.id):
+        allowed = dominator_upstream(self.dominators, node.id) | self.parallel_extra_scope.get(node.id, set())
+        if ref_node not in allowed:
             self.add(
                 "ref_not_upstream",
                 f"节点「{node.display_name()}」不能引用「{self.label(ref_node)}」:该节点不是当前节点的支配上游(其他分支可能未经过它),只有必经上游才能安全引用",
@@ -446,18 +444,6 @@ class _IRValidator:
                 )
             else:
                 self._check_ref_scope(node, ref_node, field_path)
-
-    def _check_limits(self) -> None:
-        run_timeout = self.ir.limits.get("run_timeout_seconds", DEFAULT_LIMITS["run_timeout_seconds"])
-        max_exec = self.ir.limits.get("max_node_executions", DEFAULT_LIMITS["max_node_executions"])
-        if not self._positive_number(run_timeout):
-            self.add("limits_invalid", "全局运行超时 limits.run_timeout_seconds 必须是大于 0 的数字")
-        if isinstance(max_exec, bool) or not isinstance(max_exec, int) or max_exec <= 0:
-            self.add("limits_invalid", "全局节点执行上限 limits.max_node_executions 必须是大于 0 的整数")
-
-    @staticmethod
-    def _positive_number(value: object) -> bool:
-        return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
 
 
 def validate_workflow(

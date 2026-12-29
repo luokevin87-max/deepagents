@@ -42,6 +42,7 @@ def create_app(
     checkpointer: BaseCheckpointSaver | None = None,
     agent_registry: AgentRegistry | None = None,
     tool_registry: ToolRegistry | None = None,
+    sse_heartbeat_interval: float = 15.0,
 ) -> FastAPI:
     """Create the thin FastAPI execution service.
 
@@ -54,6 +55,8 @@ def create_app(
         checkpointer: Optional pre-built checkpointer override.
         agent_registry: Optional pre-registered agent templates.
         tool_registry: Optional whitelist business tools.
+        sse_heartbeat_interval: Idle seconds before emitting a `: heartbeat` SSE
+            comment frame (default 15s; small values allowed for tests).
 
     Returns:
         Configured `FastAPI` app.
@@ -86,6 +89,7 @@ def create_app(
                 checkpointer=saver,
                 agent_registry=agents,
                 tool_registry=tools,
+                heartbeat_interval=sse_heartbeat_interval,
             )
             stack.push_async_callback(runner_manager.aclose)
             app.state.storage = active_storage

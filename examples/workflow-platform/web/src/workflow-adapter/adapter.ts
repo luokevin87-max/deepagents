@@ -1,4 +1,5 @@
 import type { WorkflowEdgeJSON, WorkflowJSON } from '@flowgram.ai/free-layout-editor';
+import { computeParallelMergedUpstream } from '../parallel-topology';
 import type {
   ConditionBranch,
   ConditionRule,
@@ -60,6 +61,9 @@ export function toCanvasJSON(ir: WorkflowIR): WorkflowJSON {
     if (edge.source_handle !== undefined) {
       item.sourcePortID = edge.source_handle;
     }
+    if (edge.target_handle !== undefined) {
+      item.targetPortID = edge.target_handle;
+    }
     return item;
   });
   return { nodes, edges };
@@ -100,6 +104,12 @@ export function fromCanvasJSON(doc: WorkflowJSON, base: WorkflowIR): WorkflowIR 
     };
     if (edge.sourcePortID !== undefined && edge.sourcePortID !== '') {
       item.source_handle = String(edge.sourcePortID);
+    }
+    if (edge.targetPortID !== undefined && edge.targetPortID !== '') {
+      const targetType = (doc.nodes ?? []).find((n) => n.id === edge.targetNodeID)?.type;
+      if (targetType === 'parallel_join') {
+        item.target_handle = String(edge.targetPortID);
+      }
     }
     return item;
   });
@@ -297,7 +307,9 @@ export function computeDominatorUpstream(ir: WorkflowIR): Map<string, Set<string
 /** Return only dominator-upstream declared fields for one node (与后端变量目录口径一致). */
 export function computeUpstreamOptions(ir: WorkflowIR, targetNodeId: string): VariableOption[] {
   const dominatorUpstream = computeDominatorUpstream(ir);
-  const allowed = dominatorUpstream.get(targetNodeId) ?? new Set<string>();
+  const strictUp = dominatorUpstream.get(targetNodeId) ?? new Set<string>();
+  const mergedBranchUp = computeParallelMergedUpstream(ir, targetNodeId, (joinId) => strictUp.has(joinId));
+  const allowed = new Set<string>([...strictUp, ...mergedBranchUp]);
 
   const options: VariableOption[] = [];
   for (const node of ir.nodes) {
@@ -413,8 +425,8 @@ export function canonicalLogicalIR(ir: WorkflowIR): string {
     })
     .sort((a, b) => a.id.localeCompare(b.id));
   copy.edges = [...copy.edges].sort((a, b) =>
-    `${a.source}|${a.target}|${a.source_handle ?? ''}`.localeCompare(
-      `${b.source}|${b.target}|${b.source_handle ?? ''}`,
+    `${a.source}|${a.target}|${a.source_handle ?? ''}|${a.target_handle ?? ''}`.localeCompare(
+      `${b.source}|${b.target}|${b.source_handle ?? ''}|${b.target_handle ?? ''}`,
     ),
   );
   return JSON.stringify(sortKeysDeep(copy));

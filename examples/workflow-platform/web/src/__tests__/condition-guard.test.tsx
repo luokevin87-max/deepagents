@@ -102,13 +102,15 @@ describe('票 13：condition 多端口节点与防环/端口守卫', () => {
     );
     expect(endOutReason).toContain('结束节点');
 
-    const parallelReason = checkCanAddLine(
-      lm,
-      getNode,
-      { ...fakePort(pfNode.id, 'output', 'b1'), node: pfNode } as WorkflowPortEntity,
-      condIn,
-    );
-    expect(parallelReason).toContain('并行');
+    const pfBranchOut = { ...fakePort(pfNode.id, 'output', 'b1'), node: pfNode } as WorkflowPortEntity;
+    const portEndIn = lm.getPortById(getPortEntityIdByNodeId('end', 'input'))!;
+    const parallelBypassReason = checkCanAddLine(lm, getNode, pfBranchOut, portEndIn);
+    expect(parallelBypassReason).toContain('并行');
+    expect(parallelBypassReason).toContain('绕过并行汇合');
+    // 合法并行分支连线放行,绕过汇合直连 end 标红
+    expect(checkCanAddLine(lm, getNode, pfBranchOut, condIn)).toBeUndefined();
+    expect(freeLayoutIsErrorLine(ctx, pfBranchOut, portEndIn, lm)).toBe(true);
+    expect(freeLayoutIsErrorLine(ctx, pfBranchOut, condIn, lm)).toBe(false);
 
     // isErrorLine 对路由节点绕过端口的连线标红，对正常连线不标红
     expect(
@@ -123,13 +125,8 @@ describe('票 13：condition 多端口节点与防环/端口守卫', () => {
     const portHighSummaryIn = lm.getPortById(getPortEntityIdByNodeId('high_summary', 'input'))!;
     expect(freeLayoutIsErrorLine(ctx, portHigh, portHighSummaryIn, lm)).toBe(false);
 
-    // isDisabledPort 对并行端口禁用、普通 agent 输入端口不禁用
-    expect(
-      freeLayoutIsDisabledPort(ctx, {
-        ...fakePort(pfNode.id, 'output', 'b1'),
-        node: pfNode,
-      } as WorkflowPortEntity),
-    ).toBe(true);
+    // isDisabledPort 对并行命名端口开放、普通 agent 输入端口不禁用
+    expect(freeLayoutIsDisabledPort(ctx, pfBranchOut)).toBe(false);
     const verifyIn = lm.getPortById(getPortEntityIdByNodeId('verify_invoice', 'input'))!;
     expect(freeLayoutIsDisabledPort(ctx, verifyIn)).toBe(false);
   });

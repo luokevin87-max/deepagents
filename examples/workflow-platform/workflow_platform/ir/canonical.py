@@ -9,6 +9,7 @@ from typing import Any
 
 from workflow_platform.ir.approval import APPROVAL_OUTPUT_SCHEMA
 from workflow_platform.ir.dominator import compute_dominators, dominator_upstream
+from workflow_platform.ir.parallel import parallel_extra_ref_scope
 from workflow_platform.ir.schema import WorkflowIR
 from workflow_platform.ir.topology import topological_order
 from workflow_platform.registry import (
@@ -76,6 +77,7 @@ def compute_ir_sha256(ir_input: WorkflowIR | Mapping[str, Any]) -> str:
             item.get("source", ""),
             item.get("target", ""),
             item.get("source_handle") or "",
+            item.get("target_handle") or "",
         ),
     )
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -106,10 +108,11 @@ def build_variable_catalog(
     order = topological_order(out_edges, in_edges, node_ids) or node_ids
     start_id = next((n.id for n in ir.nodes if n.type == "start"), "")
     dominators = compute_dominators(out_edges, in_edges, node_ids, start_id)
+    extra_scope = parallel_extra_ref_scope(ir, dominators)
     by_id = {n.id: n for n in ir.nodes}
     catalog: dict[str, list[dict[str, Any]]] = {}
     for node in ir.nodes:
-        anc = dominator_upstream(dominators, node.id)
+        anc = dominator_upstream(dominators, node.id) | extra_scope.get(node.id, set())
         options: list[dict[str, Any]] = []
         for upstream_id in [nid for nid in order if nid in anc]:
             upstream = by_id[upstream_id]

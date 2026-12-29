@@ -18,7 +18,8 @@ import { appNodeRegistries, conditionPortsForBranches, RenderDefaultNode } from 
 import { NodeStatusContext } from './node-status-context';
 import {
   DEFAULT_API_BASE,
-  consumeRunSse,
+  cancelWorkflowRun,
+  consumeRunSseWithReconnect,
   getWorkflowDraft,
   listInterruptTodos,
   resumeApprovalInterrupt,
@@ -31,6 +32,7 @@ import {
   DEFAULT_RUN_INPUT_TEXT,
   INVOICE_APPROVAL_IR,
   INVOICE_IR,
+  PARALLEL_INVOICE_IR,
 } from './templates/invoice';
 import {
   bindingGroupForType,
@@ -98,6 +100,9 @@ export function App() {
   const [inputText, setInputText] = useState<Record<string, string>>(DEFAULT_RUN_INPUT_TEXT);
   const [nodeStates, setNodeStates] = useState<Record<string, NodeRunState>>({});
   const [runStatusText, setRunStatusText] = useState<string>('未运行');
+  const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const [runTerminal, setRunTerminal] = useState<boolean>(true);
+  const [cancelPending, setCancelPending] = useState<boolean>(false);
   const [runOutput, setRunOutput] = useState<unknown>(undefined);
   const [runError, setRunError] = useState<string | null>(null);
   const [isRunning, setIsRunning] = useState<boolean>(false);
@@ -112,6 +117,14 @@ export function App() {
   const lastSeqRef = useRef<number>(0);
   const sseGenRef = useRef<number>(0);
   const sseOpenRef = useRef<boolean>(false);
+  const sseAbortRef = useRef<AbortController | null>(null);
+  const waitingApprovalRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    return () => {
+      sseAbortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -151,6 +164,7 @@ export function App() {
     }
     const data = event.data;
     if (event.type === 'interrupt') {
+      waitingApprovalRef.current = true;
       const nodeId = typeof data.node_id === 'string' ? data.node_id : '';
       const interruptId = typeof data.interrupt_id === 'string' ? data.interrupt_id : '';
       if (nodeId && interruptId) {
@@ -178,6 +192,7 @@ export function App() {
       return;
     }
     if (event.type === 'run.resumed') {
+      waitingApprovalRef.current = false;
       setNodeStates((prev) => {
         const next: Record<string, NodeRunState> = {};
         for (const [nid, st] of Object.entries(prev)) {
@@ -218,14 +233,34 @@ export function App() {
       return;
     }
     if (event.type === 'run.completed') {
+      waitingApprovalRef.current = false;
       setRunOutput(data.output);
       setRunStatusText('已完成');
       setRunError(null);
       setIsRunning(false);
+      setRunTerminal(true);
     } else if (event.type === 'run.failed') {
+      waitingApprovalRef.current = false;
       setRunError(typeof data.error === 'string' ? data.error : '工作流运行失败');
       setRunStatusText('运行失败');
       setIsRunning(false);
+      setRunTerminal(true);
+    } else if (event.type === 'run.cancelled') {
+      waitingApprovalRef.current = false;
+      setRunStatusText('已取消');
+      setRunError(null);
+      setIsRunning(false);
+      setRunTerminal(true);
+      setNodeStates((prev) => {
+        const next: Record<string, NodeRunState> = {};
+        for (const [nid, st] of Object.entries(prev)) {
+          next[nid] =
+            st.status === 'running' || st.status === 'waiting' || st.status === 'pending'
+              ? { ...st, status: 'cancelled' }
+              : st;
+        }
+        return next;
+      });
     } else if (event.type === 'run.started') {
       setRunStatusText('运行中');
     }
@@ -234,28 +269,26 @@ export function App() {
   const openRunStream = useCallback(
     async (runId: string, lastEventId?: number): Promise<void> => {
       const generation = ++sseGenRef.current;
+      sseAbortRef.current?.abort();
+      const controller = new AbortController();
+      sseAbortRef.current = controller;
       sseOpenRef.current = true;
-      let terminalSeen = false;
       try {
-        await consumeRunSse(
-          DEFAULT_API_BASE,
-          runId,
-          (event) => {
-            if (event.type === 'run.completed' || event.type === 'run.failed' || event.type === 'run.cancelled') {
-              terminalSeen = true;
-            }
-            handleEvent(event);
-          },
-          lastEventId !== undefined ? { lastEventId } : {},
-        );
-        if (!terminalSeen && generation === sseGenRef.current) {
-          // Stream ended early (e.g. proxy disconnect or test finite stream); resume action will reconnect.
+        await consumeRunSseWithReconnect(DEFAULT_API_BASE, runId, handleEvent, {
+          lastEventId,
+          signal: controller.signal,
+          maxReconnectAttempts: 6,
+          reconnectDelayMs: 400,
+          shouldReconnect: () => !waitingApprovalRef.current && generation === sseGenRef.current,
+        });
+        if (generation === sseGenRef.current && !waitingApprovalRef.current) {
           setIsRunning(false);
         }
       } catch (error) {
-        if (generation === sseGenRef.current) {
+        if (generation === sseGenRef.current && !controller.signal.aborted) {
           const message = error instanceof Error ? error.message : String(error);
           setRunError(message);
+          setIsRunning(false);
         }
       } finally {
         if (sseGenRef.current === generation) {
@@ -265,6 +298,39 @@ export function App() {
     },
     [handleEvent],
   );
+
+  const handleCancelRun = async () => {
+    if (!activeRunId || runTerminal || cancelPending) {
+      return;
+    }
+    setCancelPending(true);
+    try {
+      await cancelWorkflowRun(DEFAULT_API_BASE, activeRunId);
+      waitingApprovalRef.current = false;
+      sseGenRef.current += 1;
+      sseAbortRef.current?.abort();
+      sseOpenRef.current = false;
+      setRunTerminal(true);
+      setIsRunning(false);
+      setRunStatusText('已取消');
+      setRunError(null);
+      setNodeStates((prev) => {
+        const next: Record<string, NodeRunState> = {};
+        for (const [nid, st] of Object.entries(prev)) {
+          next[nid] =
+            st.status === 'running' || st.status === 'waiting' || st.status === 'pending'
+              ? { ...st, status: 'cancelled' }
+              : st;
+        }
+        return next;
+      });
+      setTodos((prev) => prev.filter((t) => t.run_id !== activeRunId));
+    } catch (error) {
+      setRunError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setCancelPending(false);
+    }
+  };
 
   const handleTrialRun = async () => {
     const currentIr = exportCurrentIr();
@@ -281,12 +347,16 @@ export function App() {
       seller: inputText.seller,
     };
 
+    sseAbortRef.current?.abort();
+    waitingApprovalRef.current = false;
     setIsRunning(true);
     setRunError(null);
     setRunOutput(undefined);
     setValidationIssues(null);
     setHighlightedFieldPath(null);
     setRunStatusText('启动中');
+    setActiveRunId(null);
+    setRunTerminal(false);
     // 未走到的分支不进入 pending 高亮，仅标记实际产生 node.started 的节点。
     setNodeStates({});
     try {
@@ -296,6 +366,7 @@ export function App() {
         currentIr,
         inputPayload,
       );
+      setActiveRunId(handle.run_id);
       setRunStatusText('运行中');
       lastSeqRef.current = 0;
       await openRunStream(handle.run_id);
@@ -303,6 +374,7 @@ export function App() {
       const message = error instanceof Error ? error.message : String(error);
       setRunError(message);
       setRunStatusText('运行失败');
+      setRunTerminal(true);
     } finally {
       setIsRunning(false);
     }
@@ -324,10 +396,23 @@ export function App() {
   };
 
   const applyTemplateToCanvas = (nextTemplate: WorkflowIR) => {
+    sseGenRef.current += 1;
+    sseAbortRef.current?.abort();
+    sseOpenRef.current = false;
+    waitingApprovalRef.current = false;
+    setActiveRunId(null);
+    setRunTerminal(true);
+    setIsRunning(false);
     setIr(nextTemplate);
     setInitialCanvas(toCanvasJSON(nextTemplate));
     setCanvasKey((prev) => prev + 1);
-    setSelectedNodeId('verify_invoice');
+    setSelectedNodeId(
+      nextTemplate.nodes.some((node) => node.id === 'verify_invoice')
+        ? 'verify_invoice'
+        : (nextTemplate.nodes.find((node) => node.type === 'parallel_fork')?.id ??
+            nextTemplate.nodes[0]?.id ??
+            ''),
+    );
     setNodeStates({});
     setRunOutput(undefined);
     setRunStatusText('未运行');
@@ -345,8 +430,38 @@ export function App() {
         ? INVOICE_IR
         : templateId === 'invoice_approval'
           ? INVOICE_APPROVAL_IR
-          : CONDITION_INVOICE_IR;
+          : templateId === 'invoice_parallel'
+            ? PARALLEL_INVOICE_IR
+            : CONDITION_INVOICE_IR;
     applyTemplateToCanvas(cloneJson(source));
+  };
+
+  const handleAddParallelNode = (kind: 'parallel_fork' | 'parallel_join') => {
+    const currentIr = exportCurrentIr();
+    const existingIds = new Set(currentIr.nodes.map((node) => node.id));
+    let counter = currentIr.nodes.filter((node) => node.type === kind).length + 1;
+    let nodeId = `${kind}_${counter}`;
+    while (existingIds.has(nodeId)) {
+      counter += 1;
+      nodeId = `${kind}_${counter}`;
+    }
+    const title = kind === 'parallel_fork' ? '并行开始' : '并行汇合';
+    const newNode: IRNode = {
+      id: nodeId,
+      type: kind,
+      config: { title },
+    };
+    const positions = { ...(currentIr.ui?.positions ?? {}) };
+    positions[nodeId] = { x: 620, y: 80 + counter * 60 };
+    const nextIr: WorkflowIR = {
+      ...currentIr,
+      nodes: [...currentIr.nodes, newNode],
+      ui: { ...(currentIr.ui ?? {}), positions },
+    };
+    setIr(nextIr);
+    setInitialCanvas(toCanvasJSON(nextIr));
+    setCanvasKey((prev) => prev + 1);
+    setSelectedNodeId(nodeId);
   };
 
   const handleAddApprovalNode = () => {
@@ -425,6 +540,7 @@ export function App() {
       comment,
       requestId,
     );
+    waitingApprovalRef.current = false;
     setTodos((prev) => prev.filter((t) => t.interrupt_id !== item.interrupt_id));
     setNodeStates((prev) => {
       const current = prev[item.node_id];
@@ -591,6 +707,7 @@ export function App() {
   const selectedNodeState = selectedNode ? nodeStates[selectedNode.id] : undefined;
   const bindings = selectedNode ? getNodeBindings(selectedNode) : {};
   const selectedGroup = selectedNode ? bindingGroupForType(selectedNode.type) : null;
+  const canCancelRun = activeRunId !== null && !runTerminal && !cancelPending;
 
   const statusContextValue = useMemo(
     () => ({
@@ -710,7 +827,8 @@ export function App() {
             value={
               ir.workflow_id === 'invoice_minimal' ||
               ir.workflow_id === 'invoice_condition' ||
-              ir.workflow_id === 'invoice_approval'
+              ir.workflow_id === 'invoice_approval' ||
+              ir.workflow_id === 'invoice_parallel'
                 ? ir.workflow_id
                 : 'invoice_condition'
             }
@@ -719,6 +837,7 @@ export function App() {
             <option value="invoice_condition">条件分支审核（含金额分级）</option>
             <option value="invoice_minimal">最小线性模板</option>
             <option value="invoice_approval">发票人工审批（含通过/驳回）</option>
+            <option value="invoice_parallel">并行审核（并行开始/汇合）</option>
           </select>
         </label>
         <button
@@ -728,6 +847,30 @@ export function App() {
           onClick={() => handleTemplateChange('invoice_approval')}
         >
           加载发票审批模板
+        </button>
+        <button
+          type="button"
+          className="wf-btn"
+          data-testid="wf.parallel.template-button"
+          onClick={() => handleTemplateChange('invoice_parallel')}
+        >
+          加载并行审核模板
+        </button>
+        <button
+          type="button"
+          className="wf-btn"
+          data-testid="wf.parallel.add-fork"
+          onClick={() => handleAddParallelNode('parallel_fork')}
+        >
+          添加并行开始
+        </button>
+        <button
+          type="button"
+          className="wf-btn"
+          data-testid="wf.parallel.add-join"
+          onClick={() => handleAddParallelNode('parallel_join')}
+        >
+          添加并行汇合
         </button>
         <button
           type="button"
@@ -779,6 +922,15 @@ export function App() {
           onClick={() => void handleTrialRun()}
         >
           {isRunning ? '运行中…' : '试运行'}
+        </button>
+        <button
+          type="button"
+          className="wf-btn"
+          data-testid="wf.cancel.button"
+          disabled={!canCancelRun}
+          onClick={() => void handleCancelRun()}
+        >
+          取消运行
         </button>
         <button
           type="button"
@@ -869,6 +1021,12 @@ export function App() {
                   highlightedFieldPath={highlightedFieldPath}
                   onChange={handleApprovalConfigChange}
                 />
+              ) : selectedNode.type === 'parallel_fork' || selectedNode.type === 'parallel_join' ? (
+                <div className="wf-parallel-hint" data-testid="wf.parallel.hint">
+                  {selectedNode.type === 'parallel_fork'
+                    ? '并行开始：从 branch_1、branch_2 分支端口连出至少 2 条分支，每条分支最终汇入同一个并行汇合节点。'
+                    : '并行汇合：接收同一并行开始的全部支路入边，待所有分支完成后执行一次，下游可引用各分支产出。'}
+                </div>
               ) : (
                 <>
                   <div className="wf-subsection-title">

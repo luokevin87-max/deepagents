@@ -217,5 +217,15 @@ class InMemoryStorage:
         """Revert failed resume back to `pending` with `resume_error`."""
         async with self._lock:
             record = self._interrupts.get(interrupt_id)
-            if record is not None:
+            if record is not None and record["status"] == "resuming":
                 record.update(status="pending", resume_started_at=None, resume_error=error)
+
+    async def cancel_pending_interrupts(self, run_id: str) -> list[dict[str, Any]]:
+        """Mark `pending`/`resuming` interrupts of `run_id` as `cancelled` atomically."""
+        async with self._lock:
+            cancelled: list[dict[str, Any]] = []
+            for record in self._interrupts.values():
+                if record["run_id"] == run_id and record["status"] in ("pending", "resuming"):
+                    record.update(status="cancelled", resolved_at=utc_now_iso())
+                    cancelled.append(copy.deepcopy(record))
+            return cancelled

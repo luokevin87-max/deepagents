@@ -229,7 +229,7 @@ def _check_condition_edge(
             )
             return
         by_source[edge.source].append(handle)
-    elif handle is not None and source_node.type != "approval":
+    elif handle is not None and source_node.type not in ("approval", "parallel_fork"):
         add_issue(
             "unexpected_source_handle", f"普通节点「{label(edge.source)}」的连线不能带分支端口「{handle}」", node_id=edge.source, field_path="edges"
         )
