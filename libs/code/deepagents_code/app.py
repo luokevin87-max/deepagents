@@ -15917,6 +15917,33 @@ class DeepAgentsApp(App):
             AppMessage(self._render_tool_catalog(catalog), markdown=True)
         )
 
+    def _collect_scene_memory_entry_stats(self) -> list[dict[str, object]]:
+        """Collect scene memory entry stats for `/context-doctor`, if mounted.
+
+        Returns:
+            Per-entry scene memory stats rows, or an empty list when unavailable.
+        """
+        try:
+            from deepagents_code.context_doctor import collect_scene_memory_entry_stats
+
+            if self._agent is None:
+                return []
+            scene_id: str | None = None
+            if isinstance(self._server_kwargs, dict):
+                raw_scene = self._server_kwargs.get("scene_id")
+                if isinstance(raw_scene, str) and raw_scene:
+                    scene_id = raw_scene
+            if scene_id is None:
+                session_scene = getattr(self._session_state, "scene_id", None)
+                if isinstance(session_scene, str) and session_scene:
+                    scene_id = session_scene
+            return collect_scene_memory_entry_stats(self._agent, scene_id=scene_id)
+        except Exception:
+            logger.exception(
+                "Failed to collect scene memory entry stats for /context-doctor"
+            )
+            return []
+
     async def _handle_context_doctor_command(self, command: str) -> None:
         """Audit the estimated token cost of context injected into a session."""
         from pathlib import Path
@@ -16045,6 +16072,9 @@ class DeepAgentsApp(App):
         count_tokens = await asyncio.to_thread(
             token_counter, runtime_state.model_provider
         )
+        scene_memory_entries = await asyncio.to_thread(
+            self._collect_scene_memory_entry_stats
+        )
         report = build_context_doctor_report(
             system_prompt=system_prompt,
             memory_prompt=memory_prompt,
@@ -16060,6 +16090,7 @@ class DeepAgentsApp(App):
             count_tokens=count_tokens,
             context_limit=runtime_state.model_context_limit,
             predicted_mode=predicted_mode,
+            memory_entries=scene_memory_entries,
         )
         try:
             # Leave room for the message's padding and scrollbar.

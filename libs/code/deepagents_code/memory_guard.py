@@ -78,6 +78,84 @@ _DELETE_REJECTION_MESSAGE = (
 )
 """Error returned when a delete would remove a managed memory block."""
 
+_SCENE_MACHINE_FILENAMES: tuple[str, ...] = (
+    "playbook.md",
+    "playbook.json",
+    "entries.json",
+    "index.json",
+    "notes.json",
+    "MEMORY.md",
+    "revision.json",
+)
+"""Whole-file machine-managed names directly under a scene directory."""
+
+_MACHINE_REVERTED_MESSAGE = (
+    "The file {path} is machine-managed scene memory and must not be edited "
+    "directly. Your change was reverted and the previous file content was "
+    "restored (or the newly created file was removed). Do not edit this path; "
+    "use SceneMemoryStore APIs or append to inbox instead."
+)
+"""Error returned after a whole-file machine-managed edit was reverted."""
+
+_MACHINE_RESTORE_FAILED_MESSAGE = (
+    "The file {path} is machine-managed scene memory and must not be edited "
+    "directly. Your edit changed it and the previous content could NOT be "
+    "restored. Do not rely on this edit having succeeded or on this file "
+    "being intact."
+)
+"""Error returned when a whole-file machine-managed edit could not be reverted."""
+
+_MACHINE_DELETE_MESSAGE = (
+    "Cannot delete {path}: it is a machine-managed scene memory file or a "
+    "directory containing machine-managed scene memory files, and must not "
+    "be deleted."
+)
+"""Error returned when a delete would remove whole-file machine-managed memory."""
+
+_MACHINE_INSPECT_MESSAGE = (
+    "Cannot edit {path}: it is machine-managed scene memory and its current "
+    "content could not be read safely, so the operation was blocked."
+)
+"""Error returned when a machine-managed file cannot be inspected before editing."""
+
+
+def scene_memory_machine_files(
+    memory_root: str | Path, scene_ids: Iterable[str]
+) -> list[Path]:
+    """Build local paths of machine-managed scene files for the guard.
+
+    Pass the result via `machine_files` to
+    `ManagedMemoryGuardMiddleware(guarded_paths, machine_files=...)` at
+    dcode's middleware construction points (see `agent.py`) when a local
+    scene memory root is exposed to filesystem tools. When scene memory is
+    mounted via `SceneMemoryMiddleware`, SDK-level protection is already on
+    by default (`protect_machine_files=True`).
+
+    Args:
+        memory_root: Root directory containing `scenes/<scene_id>/` folders.
+        scene_ids: Scene identifiers to protect (single path segments only).
+
+    Returns:
+        Resolved paths of all known machine-managed files for those scenes.
+
+    Raises:
+        ValueError: If a `scene_id` is empty or contains path traversal.
+    """
+    root = Path(memory_root).expanduser().resolve()
+    paths: list[Path] = []
+    for scene_id in scene_ids:
+        if (
+            not scene_id
+            or scene_id in {".", ".."}
+            or "/" in scene_id
+            or "\\" in scene_id
+        ):
+            msg = f"Invalid scene_id for machine file guard: {scene_id!r}"
+            raise ValueError(msg)
+        scene_dir = root / "scenes" / scene_id
+        paths.extend(scene_dir / name for name in _SCENE_MACHINE_FILENAMES)
+    return paths
+
 
 class _RestoreOutcome(Enum):
     """Result of attempting to restore a managed block after a tool call."""
@@ -102,30 +180,40 @@ class ManagedMemoryGuardMiddleware(AgentMiddleware):
     directory that contains one) is rejected outright before the tool runs when
     the file holds a managed block or exists but cannot be read. If the restore
     itself fails, an error is still returned so the failure is never silent.
+
+    When `machine_files` is supplied (for example via
+    `scene_memory_machine_files(memory_root, scene_ids)`), those whole files are
+    also protected end to end: any content change by `write_file`/`edit_file`
+    restores the full prior file bytes and returns an error `ToolMessage`, and
+    `delete` on an existing machine file (or a parent directory containing one)
+    is rejected before the handler runs. Non-machine files are unaffected.
     """
 
     trace_policy = TracePolicy(process_inputs=omit_payload)
     """Omit hook inputs from traces by default; set a `TracePolicy` to override."""
 
-    def __init__(self, guarded_paths: Iterable[str | Path]) -> None:
+    def __init__(
+        self,
+        guarded_paths: Iterable[str | Path],
+        *,
+        machine_files: Iterable[str | Path] = (),
+    ) -> None:
         """Initialize the guard with the memory files to protect.
 
         Args:
             guarded_paths: Paths whose managed onboarding-name block must be
                 protected from agent edits. Resolved to absolute form for
                 matching; unresolvable entries are skipped.
+            machine_files: Optional additional whole files that are entirely
+                machine-managed (for example scene `playbook.md`, `entries.json`,
+                or `MEMORY.md`). Edits that alter them are fully reverted with an
+                error `ToolMessage`; `delete` of existing files (or parent
+                directories containing them) is rejected before the tool runs.
+                Non-machine files remain untouched by this guard.
         """
         super().__init__()
         requested = list(guarded_paths)
-        resolved: set[Path] = set()
-        for raw in requested:
-            try:
-                resolved.add(Path(raw).expanduser().resolve())
-            except OSError, RuntimeError, ValueError:
-                logger.warning(
-                    "Could not resolve guarded memory path %r", raw, exc_info=True
-                )
-        self._guarded: frozenset[Path] = frozenset(resolved)
+        self._guarded: frozenset[Path] = self._resolve_set(requested)
         if requested and not self._guarded:
             # Every configured path failed to resolve, so this guard now
             # protects nothing. That nullifies an integrity control, so surface
@@ -135,6 +223,19 @@ class ManagedMemoryGuardMiddleware(AgentMiddleware):
                 "managed memory-block protection is disabled",
                 requested,
             )
+        self._machine_files: frozenset[Path] = self._resolve_set(machine_files)
+
+    @staticmethod
+    def _resolve_set(paths: Iterable[str | Path]) -> frozenset[Path]:
+        resolved: set[Path] = set()
+        for raw in paths:
+            try:
+                resolved.add(Path(raw).expanduser().resolve())
+            except OSError, RuntimeError, ValueError:
+                logger.warning(
+                    "Could not resolve guarded memory path %r", raw, exc_info=True
+                )
+        return frozenset(resolved)
 
     def _guarded_path(self, request: ToolCallRequest) -> Path | None:
         """Return the resolved guarded path targeted by the call, if any.
@@ -420,20 +521,143 @@ class ManagedMemoryGuardMiddleware(AgentMiddleware):
             request, path, restore_failed=outcome is _RestoreOutcome.FAILED
         )
 
+    def _machine_path(self, request: ToolCallRequest) -> Path | None:
+        """Return the targeted path for a `machine_files` match, if any.
+
+        Returns:
+            The resolved target path when the call touches a guarded machine
+                file (or an ancestor directory on `delete`), otherwise `None`.
+        """
+        tool_name = request.tool_call["name"]
+        if tool_name not in _GUARDED_TOOLS or not self._machine_files:
+            return None
+        args = request.tool_call.get("args") or {}
+        file_path = args.get("file_path")
+        if not isinstance(file_path, str) or not file_path:
+            return None
+        try:
+            resolved = Path(file_path).expanduser().resolve()
+        except OSError, RuntimeError, ValueError:
+            logger.warning(
+                "Could not resolve machine path %r", file_path, exc_info=True
+            )
+            return None
+        if tool_name == "delete":
+            return (
+                resolved
+                if any(g.is_relative_to(resolved) for g in self._machine_files)
+                else None
+            )
+        return resolved if resolved in self._machine_files else None
+
+    @staticmethod
+    def _machine_error(
+        request: ToolCallRequest, path: Path, template: str
+    ) -> ToolMessage:
+        return ToolMessage(
+            content=template.format(path=path),
+            name=request.tool_call["name"],
+            tool_call_id=request.tool_call["id"],
+            status="error",
+        )
+
+    def _reject_machine_delete(self, path: Path, before: str | None) -> bool:
+        if path in self._machine_files:
+            return before is not None or path.exists()
+        return any(g.is_relative_to(path) and g.exists() for g in self._machine_files)
+
+    def _restore_whole_file(self, path: Path, before: str | None) -> bool:
+        try:
+            if before is not None:
+                self._write(path, before)
+            else:
+                path.unlink(missing_ok=True)
+        except OSError, UnicodeEncodeError:
+            logger.warning(
+                "Could not restore machine-managed file %s", path, exc_info=True
+            )
+            return False
+        return self._read(path) == before and (before is not None or not path.exists())
+
+    def _machine_error_for_restore(
+        self, request: ToolCallRequest, path: Path, restored: bool
+    ) -> ToolMessage:
+        template = (
+            _MACHINE_REVERTED_MESSAGE if restored else _MACHINE_RESTORE_FAILED_MESSAGE
+        )
+        return self._machine_error(request, path, template)
+
+    def _wrap_machine_sync(
+        self,
+        request: ToolCallRequest,
+        path: Path,
+        handler: Callable[[ToolCallRequest], ToolMessage | Command[Any]],
+    ) -> ToolMessage | Command[Any]:
+        before = self._read(path)
+        if request.tool_call["name"] == "delete":
+            if self._reject_machine_delete(path, before):
+                return self._machine_error(request, path, _MACHINE_DELETE_MESSAGE)
+            return handler(request)
+        if before is None and path.exists():
+            return self._machine_error(request, path, _MACHINE_INSPECT_MESSAGE)
+        result = handler(request)
+        after = self._read(path)
+        if after == before and (before is not None or not path.exists()):
+            return result
+        return self._machine_error_for_restore(
+            request, path, self._restore_whole_file(path, before)
+        )
+
+    async def _wrap_machine_async(
+        self,
+        request: ToolCallRequest,
+        path: Path,
+        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
+    ) -> ToolMessage | Command[Any]:
+        before = await asyncio.to_thread(self._read, path)
+        if request.tool_call["name"] == "delete":
+            if await asyncio.to_thread(self._reject_machine_delete, path, before):
+                return self._machine_error(request, path, _MACHINE_DELETE_MESSAGE)
+            return await handler(request)
+        if before is None and await asyncio.to_thread(path.exists):
+            return self._machine_error(request, path, _MACHINE_INSPECT_MESSAGE)
+        result = await handler(request)
+        restored = await asyncio.to_thread(self._restore_if_changed, path, before)
+        if restored is None:
+            return result
+        return self._machine_error_for_restore(request, path, restored)
+
+    def _restore_if_changed(self, path: Path, before: str | None) -> bool | None:
+        after = self._read(path)
+        if after == before and (before is not None or not path.exists()):
+            return None
+        return self._restore_whole_file(path, before)
+
     def wrap_tool_call(
         self,
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], ToolMessage | Command[Any]],
     ) -> ToolMessage | Command[Any]:
-        """Restore the managed block when a sync edit would change it.
+        """Restore guarded regions or machine files when a sync edit changes them.
 
         Returns:
-            The tool result, or an error `ToolMessage` when the managed block
-                was altered.
+            The tool result, or an error `ToolMessage` when a guarded region or
+                machine-managed file was altered or deletion was blocked.
         """
         path = self._guarded_path(request)
-        if path is None:
-            return handler(request)
+        if path is not None:
+            return self._wrap_block_sync(request, path, handler)
+        machine_path = self._machine_path(request)
+        if machine_path is not None:
+            return self._wrap_machine_sync(request, machine_path, handler)
+        return handler(request)
+
+    def _wrap_block_sync(
+        self,
+        request: ToolCallRequest,
+        path: Path,
+        handler: Callable[[ToolCallRequest], ToolMessage | Command[Any]],
+    ) -> ToolMessage | Command[Any]:
         before = self._read(path)
         if request.tool_call["name"] == "delete":
             if self._reject_delete(path, before):
@@ -452,19 +676,30 @@ class ManagedMemoryGuardMiddleware(AgentMiddleware):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
     ) -> ToolMessage | Command[Any]:
-        """Restore the managed block when an async edit would change it.
+        """Async counterpart of `wrap_tool_call`.
 
         Returns:
-            The tool result, or an error `ToolMessage` when the managed block
-                was altered.
+            The tool result, or an error `ToolMessage` when a guarded region or
+                machine-managed file was altered or deletion was blocked.
         """
         # Most calls are not guarded tools. Check the name inline so those calls
         # skip the thread hop that path resolution needs.
         if request.tool_call["name"] not in _GUARDED_TOOLS:
             return await handler(request)
         path = await asyncio.to_thread(self._guarded_path, request)
-        if path is None:
-            return await handler(request)
+        if path is not None:
+            return await self._wrap_block_async(request, path, handler)
+        machine_path = await asyncio.to_thread(self._machine_path, request)
+        if machine_path is not None:
+            return await self._wrap_machine_async(request, machine_path, handler)
+        return await handler(request)
+
+    async def _wrap_block_async(
+        self,
+        request: ToolCallRequest,
+        path: Path,
+        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
+    ) -> ToolMessage | Command[Any]:
         before = await asyncio.to_thread(self._read, path)
         if request.tool_call["name"] == "delete":
             if await asyncio.to_thread(self._reject_delete, path, before):

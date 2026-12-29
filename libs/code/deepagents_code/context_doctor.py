@@ -3,24 +3,31 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 import textwrap
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from operator import itemgetter
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from deepagents_code.config import get_glyphs
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
+    from deepagents.middleware.scene_memory import SceneMemoryMiddleware
+
     from deepagents_code.mcp_tools import MCPServerInfo
     from deepagents_code.provider_tool_search import ToolSearchMode, ToolSearchSummary
     from deepagents_code.request_size import PromptSection, RequestSize
     from deepagents_code.skills.load import ExtendedSkillMetadata
     from deepagents_code.tool_catalog import ToolEntry
+
+logger = logging.getLogger(__name__)
+_MAX_WALK_DEPTH = 6
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +51,8 @@ class ContextDoctorReport:
     """Whether section counts come from the provider's tokenizer."""
     context_limit: int | None = None
     """The model's context window in tokens, if known."""
+    memory_entries: tuple[dict[str, object], ...] = ()
+    """Normalized scene memory per-entry stats; rendered only when non-empty."""
 
 
 def estimate_text_tokens(text: str) -> int:
@@ -329,6 +338,140 @@ def _mcp_rows(
     return rows
 
 
+def _mapping_int(entry: Mapping[str, object], key: str) -> int:
+    value = entry.get(key)
+    return (
+        value
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0
+        else 0
+    )
+
+
+def _mapping_str(entry: Mapping[str, object], key: str) -> str | None:
+    value = entry.get(key)
+    return value if isinstance(value, str) and value else None
+
+
+def _normalize_memory_entry(
+    entry: Mapping[str, object], count: Callable[[str], int]
+) -> dict[str, object]:
+    content = _mapping_str(entry, "content") or ""
+    preview = _mapping_str(entry, "preview") or content
+    char_count = _mapping_int(entry, "char_count") or len(content)
+    status = _mapping_str(entry, "status") or "active"
+    citations = _mapping_int(entry, "citation_count")
+    injected = bool(entry.get("injected", False))
+    zero_hit_raw = entry.get("zero_hit")
+    zero_hit = (
+        bool(zero_hit_raw)
+        if isinstance(zero_hit_raw, bool)
+        else (injected and citations == 0)
+    )
+    return {
+        "memory_id": _mapping_str(entry, "memory_id")
+        or _mapping_str(entry, "entry_id")
+        or "unknown",
+        "scene_id": _mapping_str(entry, "scene_id") or "unknown",
+        "preview": " ".join(preview.split())[:120],
+        "char_count": char_count,
+        "tokens": count(content) if content else chars_to_tokens(char_count),
+        "status": status,
+        "suspect": bool(entry.get("suspect", status == "suspect")),
+        "citation_count": citations,
+        "last_outcome": _mapping_str(entry, "last_outcome") or "none",
+        "last_cited_outcome": _mapping_str(entry, "last_cited_outcome") or "none",
+        "last_modified_by": _mapping_str(entry, "last_modified_by") or "unknown",
+        "injected": injected,
+        "zero_hit": zero_hit,
+    }
+
+
+def _walk_for_middleware(
+    obj: object, cls: type[object], depth: int, seen: set[int]
+) -> object | None:
+    if obj is None or id(obj) in seen or depth > _MAX_WALK_DEPTH:
+        return None
+    if isinstance(obj, cls):
+        return obj
+    seen.add(id(obj))
+    children: list[object] = []
+    if isinstance(obj, Mapping):
+        children.extend(obj.values())
+    elif isinstance(obj, (list, tuple)):
+        children.extend(obj)
+    else:
+        for attr in (
+            "nodes",
+            "middleware",
+            "bound",
+            "steps",
+            "func",
+            "afunc",
+            "__self__",
+            "runnables",
+            "kwargs",
+        ):
+            value = getattr(obj, attr, None)
+            if value is not None:
+                children.append(value)
+    for child in children:
+        found = _walk_for_middleware(child, cls, depth + 1, seen)
+        if found is not None:
+            return found
+    return None
+
+
+def collect_scene_memory_entry_stats(
+    agent: object,
+    *,
+    scene_id: str | None = None,
+    scene_ids: Sequence[str] | None = None,
+) -> list[dict[str, object]]:
+    """Collect `SceneMemoryStore.entry_stats` rows for a session's scene middleware.
+
+    Looks for a mounted `SceneMemoryMiddleware` on `agent` itself, in its
+    `middleware` sequence, or in compiled graph middleware nodes. Returns an
+    empty list when the agent does not use `SceneMemoryMiddleware` or no scene
+    data is readable.
+
+    Args:
+        agent: Session agent (compiled graph, agent wrapper, or middleware).
+        scene_id: Explicit scene ID to report; falls back to middleware
+            `default_scene_id`, `agent_id`, then `'default'`.
+        scene_ids: Optional explicit list of scene IDs to aggregate.
+
+    Returns:
+        List of per-entry stats dictionaries compatible with `entry_stats` rows.
+    """
+    from deepagents.middleware.scene_memory import SceneMemoryMiddleware
+
+    found = _walk_for_middleware(agent, SceneMemoryMiddleware, 0, set())
+    if found is None:
+        return []
+    middleware = cast("SceneMemoryMiddleware", found)
+    store = middleware.store
+    if scene_ids is not None:
+        targets = list(dict.fromkeys(scene_ids))
+    else:
+        targets = [
+            scene_id or middleware.default_scene_id or middleware.agent_id or "default"
+        ]
+    rows: list[dict[str, object]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for target in targets:
+        try:
+            stats = store.entry_stats(target)
+        except ValueError as exc:
+            logger.warning("Skipping scene memory stats for %r: %s", target, exc)
+            continue
+        for item in stats:
+            key = (item["scene_id"], item["memory_id"])
+            if key not in seen_keys:
+                seen_keys.add(key)
+                rows.append(dict(item))
+    return rows
+
+
 def build_context_doctor_report(
     *,
     system_prompt: str | None,
@@ -345,6 +488,7 @@ def build_context_doctor_report(
     count_tokens: Callable[[str], int] | None = None,
     context_limit: int | None = None,
     predicted_mode: ToolSearchMode | None = None,
+    memory_entries: Sequence[Mapping[str, object]] | None = None,
 ) -> ContextDoctorReport:
     """Build a fresh-session audit and reconcile it with live usage when available.
 
@@ -373,6 +517,10 @@ def build_context_doctor_report(
             expose MCP tools. Stands in for `tool_search` until a request
             records one, so a fresh session is not audited as though every MCP
             tool were sent in full.
+        memory_entries: Per-entry scene memory stats rows (as returned by
+            `SceneMemoryStore.entry_stats`). When non-empty, renders an
+            itemized scene memory section and zero-hit recommendations without
+            altering the component audit rows.
 
     Returns:
         The structured context audit.
@@ -456,6 +604,9 @@ def build_context_doctor_report(
         provider_tokens=provider_tokens,
         tokenized=count_tokens is not None,
         context_limit=context_limit,
+        memory_entries=tuple(
+            _normalize_memory_entry(e, count) for e in (memory_entries or ())
+        ),
     )
 
 
@@ -609,4 +760,70 @@ def render_context_doctor_report(
             for part in (textwrap.wrap(line, width, subsequent_indent="  ") or [""])
         ]
         lines = [*lines[:footer_start], *footer]
+    if report.memory_entries:
+        lines.extend(["", *_render_memory_entries_section(report, width)])
     return "\n".join(lines)
+
+
+def _memory_entry_detail(row: Mapping[str, object], approx: str) -> str:
+    injected = "yes" if row["injected"] else "no"
+    suspect = str(row["suspect"]).lower()
+    tokens = row["tokens"]
+    chars = row["char_count"]
+    return (
+        f"{row['memory_id']} ({row['scene_id']}): citations={row['citation_count']}, "
+        f"last cited={row['last_cited_outcome']}, last result={row['last_outcome']}, "
+        f"suspect={suspect} ({row['status']}), "
+        f"last modified by={row['last_modified_by']}, "
+        f"injected={injected}, cost={approx}{tokens:,} tokens ({chars:,} chars)"
+    )
+
+
+def _zero_hit_section_lines(
+    zero_hit: list[dict[str, object]], approx: str
+) -> list[str]:
+    if not zero_hit:
+        return [
+            (
+                "Zero-hit injected entries: none "
+                "(every injected entry has at least one citation)."
+            )
+        ]
+    total_tokens = sum(
+        int(r["tokens"]) for r in zero_hit if isinstance(r["tokens"], int)
+    )
+    cost_text = f"{approx}{total_tokens:,} tokens"
+    lines = [
+        f"Zero-hit injected entries ({len(zero_hit)}), costing {cost_text}",
+        "Never cited yet injected into prompts and paid for on each matching run:",
+    ]
+    lines.extend(
+        f"  - {row['memory_id']} ({row['scene_id']}): {row['preview']}"
+        for row in zero_hit
+    )
+    lines.append(
+        "Recommendation: mark proven-useless entries suspect via `mark_suspect` "
+        "(or revise with `revise_entry` after review), or remove them from active "
+        "playbook sections or the `MEMORY.md` injection index to stop paying cost."
+    )
+    return lines
+
+
+def _render_memory_entries_section(
+    report: ContextDoctorReport, width: int | None
+) -> list[str]:
+    entries = list(report.memory_entries)
+    zero_hit = [row for row in entries if row["zero_hit"]]
+    approx = "" if report.tokenized else "~"
+    raw_lines = [f"Scene memory entries ({len(entries)} tracked)", ""]
+    raw_lines.extend(f"  - {_memory_entry_detail(row, approx)}" for row in entries)
+    raw_lines.extend(["", *_zero_hit_section_lines(zero_hit, approx)])
+    if width is None:
+        return raw_lines
+    wrap_width = max(20, width)
+    wrapped: list[str] = []
+    for line in raw_lines:
+        wrapped.extend(
+            textwrap.wrap(line, wrap_width, subsequent_indent="    ") or [""]
+        )
+    return wrapped
