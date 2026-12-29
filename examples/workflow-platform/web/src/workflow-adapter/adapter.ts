@@ -399,6 +399,51 @@ export function updateApprovalConfigInIR(ir: WorkflowIR, nodeId: string, patch: 
   };
 }
 
+/** Immutable update of any node's config fields (agent/tool/approval/...). */
+export function updateNodeConfigInIR(ir: WorkflowIR, nodeId: string, patch: Record<string, unknown>): WorkflowIR {
+  return {
+    ...ir,
+    nodes: ir.nodes.map((node) =>
+      node.id === nodeId
+        ? { ...node, config: { ...node.config, ...cloneJson(patch) } }
+        : node,
+    ),
+  };
+}
+
+/** Remove one config key from a node (e.g. clearing an optional limit). */
+export function removeNodeConfigKeyInIR(ir: WorkflowIR, nodeId: string, key: string): WorkflowIR {
+  return {
+    ...ir,
+    nodes: ir.nodes.map((node) => {
+      if (node.id !== nodeId) {
+        return node;
+      }
+      const nextConfig: Record<string, unknown> = { ...node.config };
+      delete nextConfig[key];
+      return { ...node, config: nextConfig };
+    }),
+  };
+}
+
+/** 只比较 `ui.positions`（坐标仅影响画布展示，不参与逻辑 hash）。 */
+export function samePositions(a: WorkflowIR, b: WorkflowIR): boolean {
+  const pa = a.ui?.positions ?? {};
+  const pb = b.ui?.positions ?? {};
+  const keys = new Set([...Object.keys(pa), ...Object.keys(pb)]);
+  for (const key of keys) {
+    if ((pa[key]?.x ?? null) !== (pb[key]?.x ?? null) || (pa[key]?.y ?? null) !== (pb[key]?.y ?? null)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** 快照是否等价：逻辑 IR 一致且节点坐标一致（用于撤销/重做去重与历史记录）。 */
+export function sameIrSnapshot(a: WorkflowIR, b: WorkflowIR): boolean {
+  return canonicalLogicalIR(a) === canonicalLogicalIR(b) && samePositions(a, b);
+}
+
 function sortKeysDeep(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map(sortKeysDeep);

@@ -1,6 +1,21 @@
+import { InlineIssues } from './inline-issues';
 import { OUTPUT_PORT_LABELS } from './nodes';
-import type { ConditionBranch, ConditionRule, IFlowValue, IRNode, VariableOption } from './types/workflow-ir';
+import type {
+  ConditionBranch,
+  ConditionRule,
+  IFlowValue,
+  IRNode,
+  ValidationIssue,
+  VariableOption,
+} from './types/workflow-ir';
 import { getConditionBranches, parseConstantInput } from './workflow-adapter/adapter';
+import {
+  fieldPathsOverlap,
+  filterConditionOptions,
+  issuesForField,
+  issuesForNode,
+  normalizeFieldPath,
+} from './validation-helpers';
 
 export const CONDITION_OP_OPTIONS: Array<{ value: string; label: string }> = [
   { value: 'gte', label: '大于等于 (gte)' },
@@ -22,11 +37,9 @@ function isUnary(op: string): boolean {
   return UNARY_OPS.has(op);
 }
 
+/** 字段路径是否与高亮路径重叠（支持 `branches[0].conditions[0].left` 这类数组下标写法）。 */
 export function fieldPathMatches(highlighted: string | null | undefined, path: string): boolean {
-  if (!highlighted) {
-    return false;
-  }
-  return highlighted === path || highlighted.startsWith(`${path}.`) || path.startsWith(`${highlighted}.`);
+  return fieldPathsOverlap(highlighted, path);
 }
 
 function defaultLeft(upstreamOptions: VariableOption[]): IFlowValue {
@@ -64,21 +77,39 @@ export interface ConditionEditorProps {
   node: IRNode;
   upstreamOptions: VariableOption[];
   highlightedFieldPath?: string | null;
+  issues?: ValidationIssue[] | null;
+  disabled?: boolean;
+  onLocateIssue?: (issue: ValidationIssue) => void;
   onChange: (branches: ConditionBranch[]) => void;
 }
 
-/** 条件分支右侧编辑面板：handle、支配上游变量、运算符、常量阈值与增删分支。 */
-export function ConditionEditor({ node, upstreamOptions, highlightedFieldPath, onChange }: ConditionEditorProps) {
+/** 条件分支右侧编辑面板：handle、支配上游标量变量、运算符、常量阈值、内联错误与增删分支。 */
+export function ConditionEditor({
+  node,
+  upstreamOptions,
+  highlightedFieldPath,
+  issues,
+  disabled = false,
+  onLocateIssue,
+  onChange,
+}: ConditionEditorProps) {
   const branches = getConditionBranches(node);
   const usedHandles = new Set(branches.map((b) => b.handle));
+  // 条件比较只支持标量字段：对象/数组类型不进入变量选择器（B3 类型过滤）
+  const scalarOptions = filterConditionOptions(upstreamOptions);
+  const nodeIssues = issuesForNode(issues, node.id);
+  const topIssues = nodeIssues.filter((issue) => normalizeFieldPath(issue.field_path) === 'branches');
 
   const updateBranch = (index: number, nextBranch: ConditionBranch) => {
+    if (disabled) {
+      return;
+    }
     onChange(branches.map((b, i) => (i === index ? nextBranch : b)));
   };
 
   const updateRule = (branchIndex: number, ruleIndex: number, nextRule: ConditionRule) => {
     const branch = branches[branchIndex];
-    if (!branch) {
+    if (!branch || disabled) {
       return;
     }
     updateBranch(branchIndex, {
@@ -89,29 +120,42 @@ export function ConditionEditor({ node, upstreamOptions, highlightedFieldPath, o
 
   const handleHandleChange = (index: number, nextHandle: string) => {
     const branch = branches[index];
-    if (branch) {
+    if (branch && !disabled) {
       updateBranch(index, { ...branch, handle: nextHandle });
     }
   };
 
   const handleAddBranch = () => {
+    if (disabled) {
+      return;
+    }
     const nextHandle = BASE_BRANCH_HANDLES.find((h) => !usedHandles.has(h)) ?? `branch_${branches.length + 1}`;
     const branch: ConditionBranch = {
       handle: nextHandle,
       combinator: 'and',
       conditions: [
-        { left: defaultLeft(upstreamOptions), op: 'gte', right: { type: 'constant', content: 50000 } },
+        { left: defaultLeft(scalarOptions), op: 'gte', right: { type: 'constant', content: 50000 } },
       ],
     };
     onChange([...branches, branch]);
   };
 
+  const branchLevelIssues = (index: number): ValidationIssue[] => {
+    const prefix = `branches[${index}]`;
+    return nodeIssues.filter((issue) => {
+      const path = normalizeFieldPath(issue.field_path);
+      return path === prefix || path === `${prefix}.handle` || path === `${prefix}.combinator` || path === `${prefix}.conditions`;
+    });
+  };
+
   return (
     <div className="wf-condition-editor" data-testid={`wf.condition.editor.${node.id}`}>
       <div className="wf-subsection-title">条件分支规则</div>
+      <InlineIssues issues={topIssues} testIdPrefix={`wf.condition.error.${node.id}`} onLocateIssue={onLocateIssue} />
       {branches.map((branch, bIndex) => {
         const branchPath = `config.branches[${bIndex}]`;
         const branchHighlighted = fieldPathMatches(highlightedFieldPath, branchPath);
+        const branchIssues = branchLevelIssues(bIndex);
         const handleChoices = Array.from(
           new Set([
             ...BASE_BRANCH_HANDLES,
@@ -121,10 +165,11 @@ export function ConditionEditor({ node, upstreamOptions, highlightedFieldPath, o
         return (
           <div
             key={`${branch.handle}-${bIndex}`}
-            className={`wf-condition-branch${branchHighlighted ? ' wf-field-highlight' : ''}`}
+            className={`wf-condition-branch${branchHighlighted ? ' wf-field-highlight' : ''}${branchIssues.length > 0 ? ' wf-field-invalid' : ''}`}
             data-testid={`wf.condition.branch.${node.id}.${bIndex}`}
             data-field-path={branchPath}
             data-highlighted={branchHighlighted ? 'true' : 'false'}
+            data-has-error={branchIssues.length > 0 ? 'true' : 'false'}
           >
             <div className="wf-condition-branch-head">
               <span className="wf-condition-branch-title">分支 {bIndex + 1}</span>
@@ -132,6 +177,7 @@ export function ConditionEditor({ node, upstreamOptions, highlightedFieldPath, o
                 aria-label={`分支${bIndex}端口handle`}
                 data-testid={`wf.condition.handle.${node.id}.${bIndex}`}
                 value={branch.handle}
+                disabled={disabled}
                 onChange={(e) => handleHandleChange(bIndex, e.target.value)}
               >
                 {branch.handle === 'default' ? <option value="default">default</option> : null}
@@ -145,7 +191,7 @@ export function ConditionEditor({ node, upstreamOptions, highlightedFieldPath, o
                 type="button"
                 className="wf-btn wf-btn-small"
                 data-testid={`wf.condition.remove-branch.${node.id}.${bIndex}`}
-                disabled={branches.length <= 1}
+                disabled={disabled || branches.length <= 1}
                 onClick={() => onChange(branches.filter((_b, i) => i !== bIndex))}
               >
                 删除分支
@@ -157,6 +203,7 @@ export function ConditionEditor({ node, upstreamOptions, highlightedFieldPath, o
                 aria-label={`分支${bIndex}条件组合方式`}
                 data-testid={`wf.condition.combinator.${node.id}.${bIndex}`}
                 value={branch.combinator ?? 'and'}
+                disabled={disabled}
                 onChange={(e) =>
                   updateBranch(bIndex, { ...branch, combinator: e.target.value === 'or' ? 'or' : 'and' })
                 }
@@ -165,22 +212,30 @@ export function ConditionEditor({ node, upstreamOptions, highlightedFieldPath, o
                 <option value="or">任一满足 (or)</option>
               </select>
             </label>
+            <InlineIssues
+              issues={branchIssues}
+              testIdPrefix={`wf.condition.branch-error.${node.id}.${bIndex}`}
+              onLocateIssue={onLocateIssue}
+            />
             {branch.conditions.map((rule, rIndex) => {
               const rowPath = `${branchPath}.conditions[${rIndex}]`;
               const rowHighlighted = fieldPathMatches(highlightedFieldPath, rowPath);
+              const rowIssues = issuesForField(issues, node.id, rowPath);
               const currentRef = refSelectValue(rule.left);
               return (
                 <div
                   key={rowPath}
-                  className={`wf-condition-row${rowHighlighted ? ' wf-field-highlight' : ''}`}
+                  className={`wf-condition-row${rowHighlighted ? ' wf-field-highlight' : ''}${rowIssues.length > 0 ? ' wf-field-invalid' : ''}`}
                   data-testid={`wf.condition.row.${node.id}.${bIndex}.${rIndex}`}
                   data-field-path={rowPath}
                   data-highlighted={rowHighlighted ? 'true' : 'false'}
+                  data-has-error={rowIssues.length > 0 ? 'true' : 'false'}
                 >
                   <select
                     aria-label={`条件左值变量`}
                     data-testid={`wf.condition.left.${node.id}.${bIndex}.${rIndex}`}
                     value={currentRef}
+                    disabled={disabled}
                     onChange={(e) => {
                       const next: IFlowValue = e.target.value
                         ? { type: 'ref', content: JSON.parse(e.target.value) as string[] }
@@ -188,12 +243,11 @@ export function ConditionEditor({ node, upstreamOptions, highlightedFieldPath, o
                       updateRule(bIndex, rIndex, { ...rule, left: next });
                     }}
                   >
-                    {!upstreamOptions.length ? <option value="">暂无可选支配上游变量</option> : null}
-                    {currentRef &&
-                    !upstreamOptions.some((o) => JSON.stringify([o.node_id, o.field]) === currentRef) ? (
-                      <option value={currentRef}>{currentRef}（非支配上游，需修改）</option>
+                    {!scalarOptions.length ? <option value="">暂无可选支配上游变量</option> : null}
+                    {currentRef && !scalarOptions.some((o) => JSON.stringify([o.node_id, o.field]) === currentRef) ? (
+                      <option value={currentRef}>{currentRef}（非支配上游或类型不支持比较）</option>
                     ) : null}
-                    {upstreamOptions.map((option) => (
+                    {scalarOptions.map((option) => (
                       <option
                         key={`${option.node_id}.${option.field}`}
                         value={JSON.stringify([option.node_id, option.field])}
@@ -207,6 +261,7 @@ export function ConditionEditor({ node, upstreamOptions, highlightedFieldPath, o
                       aria-label={`条件运算符`}
                       data-testid={`wf.condition.op.${node.id}.${bIndex}.${rIndex}`}
                       value={rule.op}
+                      disabled={disabled}
                       onChange={(e) => {
                         const op = e.target.value;
                         const next: ConditionRule = isUnary(op)
@@ -226,6 +281,7 @@ export function ConditionEditor({ node, upstreamOptions, highlightedFieldPath, o
                         aria-label={`条件阈值`}
                         data-testid={`wf.condition.right.${node.id}.${bIndex}.${rIndex}`}
                         value={constantDisplay(rule.right)}
+                        disabled={disabled}
                         onChange={(e) =>
                           updateRule(bIndex, rIndex, {
                             ...rule,
@@ -239,6 +295,7 @@ export function ConditionEditor({ node, upstreamOptions, highlightedFieldPath, o
                         type="button"
                         className="wf-btn wf-btn-small"
                         data-testid={`wf.condition.remove-row.${node.id}.${bIndex}.${rIndex}`}
+                        disabled={disabled}
                         onClick={() =>
                           updateBranch(bIndex, {
                             ...branch,
@@ -250,6 +307,11 @@ export function ConditionEditor({ node, upstreamOptions, highlightedFieldPath, o
                       </button>
                     ) : null}
                   </div>
+                  <InlineIssues
+                    issues={rowIssues}
+                    testIdPrefix={`wf.condition.error.${node.id}.${bIndex}.${rIndex}`}
+                    onLocateIssue={onLocateIssue}
+                  />
                 </div>
               );
             })}
@@ -257,12 +319,13 @@ export function ConditionEditor({ node, upstreamOptions, highlightedFieldPath, o
               type="button"
               className="wf-btn wf-btn-small"
               data-testid={`wf.condition.add-row.${node.id}.${bIndex}`}
+              disabled={disabled}
               onClick={() =>
                 updateBranch(bIndex, {
                   ...branch,
                   conditions: [
                     ...branch.conditions,
-                    { left: defaultLeft(upstreamOptions), op: 'eq', right: { type: 'constant', content: '' } },
+                    { left: defaultLeft(scalarOptions), op: 'eq', right: { type: 'constant', content: '' } },
                   ],
                 })
               }
@@ -276,6 +339,7 @@ export function ConditionEditor({ node, upstreamOptions, highlightedFieldPath, o
         type="button"
         className="wf-btn wf-btn-small"
         data-testid={`wf.condition.add-branch.${node.id}`}
+        disabled={disabled}
         onClick={handleAddBranch}
       >
         添加分支

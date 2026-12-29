@@ -43,7 +43,7 @@ from workflow_platform.ir.values import (
     is_valid_placeholder,
     template_placeholders,
 )
-from workflow_platform.limits import DEFAULT_LIMITS, validate_workflow_limits
+from workflow_platform.limits import DEFAULT_LIMITS, validate_agent_node_config, validate_workflow_limits
 from workflow_platform.registry import (
     AgentRegistry,
     ApproverRoleRegistry,
@@ -260,6 +260,7 @@ class _IRValidator:
         if tpl is not None:
             self._check_required_inputs(node, inputs, tpl.input_schema.get("required", []), tpl.input_schema)
         self._check_bindings(node, inputs, "inputs")
+        validate_agent_node_config(node.id, node.display_name(), node.config, add_issue=self.add)
 
     def _check_tool_node(self, node: IRNode) -> None:
         tool_id = str(node.config.get("tool_id") or "")

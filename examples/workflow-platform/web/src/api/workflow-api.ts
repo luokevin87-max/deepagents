@@ -1,3 +1,5 @@
+import { normalizeRegistryCatalog } from '../registry-catalog';
+import type { RegistryCatalog } from '../registry-catalog';
 import type {
   ApprovalDecision,
   ApprovalInterrupt,
@@ -461,6 +463,19 @@ export async function startModuleRun(
     await throwApiError(response);
   }
   return (await response.json()) as RunHandle;
+}
+
+/** Load pre-registered agent templates, tools, and approver roles (`GET /api/v1/registries`). */
+export async function fetchRegistryCatalog(
+  baseUrl: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<RegistryCatalog> {
+  const response = await fetchImpl(`${rootUrl(baseUrl)}/api/v1/registries`);
+  if (!response.ok) {
+    throw new ApiRequestError(response.status, `加载注册目录失败 (HTTP ${response.status})`, null);
+  }
+  const payload = (await response.json().catch(() => ({}))) as unknown;
+  return normalizeRegistryCatalog(payload);
 }
 
 /** Load workflow draft IR via `GET /api/v1/workflows/{id}/draft`. */

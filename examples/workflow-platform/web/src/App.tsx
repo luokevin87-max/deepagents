@@ -4,10 +4,10 @@ import {
   FreeLayoutEditor,
   isFormModelV2,
 } from '@flowgram.ai/free-layout-editor';
-import type { FreeLayoutPluginContext, WorkflowJSON } from '@flowgram.ai/free-layout-editor';
+import type { FreeLayoutPluginContext, WorkflowContentChangeEvent, WorkflowJSON } from '@flowgram.ai/free-layout-editor';
 import { ApprovalEditor } from './approval-editor';
 import { ApprovalTodoPanel } from './approval-todo-panel';
-import { ConditionEditor, fieldPathMatches } from './condition-editor';
+import { ConditionEditor } from './condition-editor';
 import {
   createCycleGuardCanAddLine,
   freeLayoutIsDisabledPort,
@@ -17,9 +17,29 @@ import type { LineRejectInfo } from './cycle-guard';
 import { appNodeRegistries, conditionPortsForBranches, RenderDefaultNode } from './nodes';
 import { NodeStatusContext } from './node-status-context';
 import {
+  AgentInspector,
+  MappingInspector,
+  ParallelInspector,
+  StartInspector,
+  ToolInspector,
+} from './node-forms';
+import {
+  ADDABLE_NODE_TYPES,
+  buildNodeJSON,
+  duplicateNodeJSON,
+  isForbiddenNodeType,
+  nextNodeId,
+  nextNodePosition,
+} from './node-library';
+import { defaultRegistryCatalog, roleOptionsFromCatalog } from './registry-catalog';
+import type { JsonSchema, RegistryCatalog } from './registry-catalog';
+import { isEditableTarget, undoRedoShortcut } from './undo-redo';
+import { forbiddenExpressionIssues, issueIndexIn } from './validation-helpers';
+import {
   DEFAULT_API_BASE,
   cancelWorkflowRun,
   consumeRunSseWithReconnect,
+  fetchRegistryCatalog,
   getWorkflowDraft,
   getWorkflowVersion,
   listInterruptTodos,
@@ -54,12 +74,13 @@ import {
   computeUpstreamOptions,
   fromCanvasJSON,
   getConditionBranches,
-  getNodeBindings,
-  parseConstantInput,
+  removeNodeConfigKeyInIR,
+  sameIrSnapshot,
   toCanvasJSON,
   updateApprovalConfigInIR,
   updateBindingInIR,
   updateConditionBranchesInIR,
+  updateNodeConfigInIR,
 } from './workflow-adapter/adapter';
 import type {
   ApprovalDecision,
@@ -91,16 +112,6 @@ function mergeInterruptTodos(prev: ApprovalInterrupt[], incoming: ApprovalInterr
   }
   return Array.from(byId.values());
 }
-const MAPPING_LABELS: Record<string, string> = {
-  invoice_no: '发票号码',
-  amount: '发票金额',
-  seller: '销售方名称',
-  verified: '查验结果',
-  risk_level: '风险等级',
-  summary: '汇总说明',
-  branch: '命中分支',
-};
-
 function nodeTitleInIr(node: WorkflowIR['nodes'][number]): string {
   const raw = node.config.title;
   return typeof raw === 'string' && raw ? raw : node.id;
@@ -145,16 +156,46 @@ export function App() {
   const [validationModalOpen, setValidationModalOpen] = useState<boolean>(false);
   const [validationValid, setValidationValid] = useState<boolean>(false);
   const [runModeText, setRunModeText] = useState<string>('');
+  const [catalog, setCatalog] = useState<RegistryCatalog>(() => defaultRegistryCatalog());
+  const [highlightedIssueKey, setHighlightedIssueKey] = useState<string | null>(null);
+  const [historyTick, setHistoryTick] = useState<number>(0);
+  const [libraryType, setLibraryType] = useState<string>('agent');
   const previewReturnRef = useRef<{ ir: WorkflowIR; canvas: WorkflowJSON; selectedNodeId: string } | null>(null);
   const lastSeqRef = useRef<number>(0);
   const sseGenRef = useRef<number>(0);
   const sseOpenRef = useRef<boolean>(false);
   const sseAbortRef = useRef<AbortController | null>(null);
   const waitingApprovalRef = useRef<boolean>(false);
+  const lastSnapshotRef = useRef<WorkflowIR>(cloneJson(INITIAL_TEMPLATE));
+  const undoStackRef = useRef<WorkflowIR[]>([]);
+  const redoStackRef = useRef<WorkflowIR[]>([]);
+  const restoringRef = useRef<boolean>(true);
+  const suppressCanvasSyncRef = useRef<boolean>(false);
+  const readonly = previewVersion !== null || isRunning;
 
   useEffect(() => {
     return () => {
       sseAbortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    restoringRef.current = false;
+  }, [canvasKey]);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchRegistryCatalog(DEFAULT_API_BASE)
+      .then((next) => {
+        if (!cancelled) {
+          setCatalog(next);
+        }
+      })
+      .catch(() => {
+        // 后端不可用或测试 mock 未提供 /registries 时使用内置默认目录
+      });
+    return () => {
+      cancelled = true;
     };
   }, []);
 
@@ -202,6 +243,115 @@ export function App() {
     const doc = ctx ? ctx.document.toJSON() : toCanvasJSON(ir);
     return fromCanvasJSON(doc, ir);
   }, [ir]);
+
+  const withCanvasSyncSuppressed = useCallback((action: () => void) => {
+    suppressCanvasSyncRef.current = true;
+    try {
+      action();
+    } finally {
+      window.setTimeout(() => {
+        suppressCanvasSyncRef.current = false;
+      }, 0);
+    }
+  }, []);
+
+  const resetHistoryFor = useCallback((snapshot: WorkflowIR) => {
+    lastSnapshotRef.current = snapshot;
+    undoStackRef.current = [];
+    redoStackRef.current = [];
+    restoringRef.current = true;
+    setHistoryTick((tick) => tick + 1);
+  }, []);
+
+  const applyIrMutation = useCallback((mutate: (prev: WorkflowIR) => WorkflowIR) => {
+    const previous = lastSnapshotRef.current;
+    const next = mutate(previous);
+    if (sameIrSnapshot(previous, next)) {
+      return;
+    }
+    undoStackRef.current.push(previous);
+    if (undoStackRef.current.length > 50) {
+      undoStackRef.current.shift();
+    }
+    redoStackRef.current = [];
+    lastSnapshotRef.current = next;
+    setIr(next);
+    setHistoryTick((tick) => tick + 1);
+  }, []);
+
+  const restoreSnapshot = useCallback((snapshot: WorkflowIR) => {
+    restoringRef.current = true;
+    lastSnapshotRef.current = snapshot;
+    setIr(snapshot);
+    setInitialCanvas(toCanvasJSON(snapshot));
+    setCanvasKey((prev) => prev + 1);
+    setSelectedNodeId((prev) => (snapshot.nodes.some((node) => node.id === prev) ? prev : (snapshot.nodes[0]?.id ?? '')));
+    setHighlightedFieldPath(null);
+    setHistoryTick((tick) => tick + 1);
+  }, []);
+
+  const performUndo = useCallback(() => {
+    if (undoStackRef.current.length === 0) {
+      return;
+    }
+    const previous = undoStackRef.current.pop() as WorkflowIR;
+    redoStackRef.current.push(lastSnapshotRef.current);
+    restoreSnapshot(previous);
+  }, [restoreSnapshot]);
+
+  const performRedo = useCallback(() => {
+    if (redoStackRef.current.length === 0) {
+      return;
+    }
+    const next = redoStackRef.current.pop() as WorkflowIR;
+    undoStackRef.current.push(lastSnapshotRef.current);
+    restoreSnapshot(next);
+  }, [restoreSnapshot]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || isEditableTarget(event.target)) {
+        return;
+      }
+      const kind = undoRedoShortcut(event);
+      if (!kind || readonly) {
+        return;
+      }
+      event.preventDefault();
+      if (kind === 'undo') {
+        performUndo();
+      } else {
+        performRedo();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [performRedo, performUndo, readonly]);
+
+  const handleCanvasContentChange = useCallback((ctx: FreeLayoutPluginContext, event: WorkflowContentChangeEvent) => {
+    if (restoringRef.current || suppressCanvasSyncRef.current) {
+      return;
+    }
+    const type = String(event?.type ?? '');
+    if (type === 'NODE_DATA_CHANGE' || type === 'META_CHANGE') {
+      setHistoryTick((tick) => tick + 1);
+      return;
+    }
+    const doc = ctx.document.toJSON();
+    const next = fromCanvasJSON(doc, lastSnapshotRef.current);
+    if (sameIrSnapshot(next, lastSnapshotRef.current)) {
+      return;
+    }
+    undoStackRef.current.push(lastSnapshotRef.current);
+    if (undoStackRef.current.length > 50) {
+      undoStackRef.current.shift();
+    }
+    redoStackRef.current = [];
+    lastSnapshotRef.current = next;
+    setIr(next);
+    setSelectedNodeId((prev) => (next.nodes.some((node) => node.id === prev) ? prev : (next.nodes[0]?.id ?? '')));
+    setHistoryTick((tick) => tick + 1);
+  }, []);
 
   const handleEvent = useCallback((event: RunEventEnvelope) => {
     if (typeof event.seq === 'number' && event.seq > lastSeqRef.current) {
@@ -424,7 +574,9 @@ export function App() {
 
   const handleValidate = async () => {
     const currentIr = exportCurrentIr();
+    lastSnapshotRef.current = currentIr;
     setIr(currentIr);
+    setHighlightedIssueKey(null);
     setValidationSummary('校验中…');
     try {
       const report = await validateWorkflowIr(DEFAULT_API_BASE, currentIr.workflow_id, currentIr);
@@ -447,6 +599,7 @@ export function App() {
     setActiveRunId(null);
     setRunTerminal(true);
     setIsRunning(false);
+    resetHistoryFor(nextTemplate);
     setIr(nextTemplate);
     setInitialCanvas(toCanvasJSON(nextTemplate));
     setCanvasKey((prev) => prev + 1);
@@ -464,6 +617,7 @@ export function App() {
     setValidationIssues(null);
     setValidationSummary('');
     setHighlightedFieldPath(null);
+    setHighlightedIssueKey(null);
     setServerCatalog(undefined);
     setRejectInfo(null);
     previewReturnRef.current = null;
@@ -485,81 +639,96 @@ export function App() {
     applyTemplateToCanvas(cloneJson(source));
   };
 
-  const handleAddParallelNode = (kind: 'parallel_fork' | 'parallel_join') => {
-    if (previewVersion) {
+  const handleAddNode = (type: string) => {
+    if (readonly || isForbiddenNodeType(type)) {
       return;
     }
-    const currentIr = exportCurrentIr();
-    const existingIds = new Set(currentIr.nodes.map((node) => node.id));
-    let counter = currentIr.nodes.filter((node) => node.type === kind).length + 1;
-    let nodeId = `${kind}_${counter}`;
-    while (existingIds.has(nodeId)) {
-      counter += 1;
-      nodeId = `${kind}_${counter}`;
-    }
-    const title = kind === 'parallel_fork' ? '并行开始' : '并行汇合';
+    const ctx = ctxRef.current;
+    const currentIr = lastSnapshotRef.current;
+    const nodeId = nextNodeId(currentIr.nodes, type);
+    const position = nextNodePosition(currentIr, selectedNode?.id ?? null, currentIr.nodes.length);
+    const nodeJson = buildNodeJSON(type, nodeId, position, catalog);
+    const rawData = { ...(nodeJson.data as Record<string, unknown>) };
+    const outputSchema = rawData.output_schema;
+    delete rawData.output_schema;
     const newNode: IRNode = {
       id: nodeId,
-      type: kind,
-      config: { title },
+      type,
+      config: rawData,
+      ...(outputSchema !== undefined ? { output_schema: cloneJson(outputSchema) as Record<string, unknown> } : {}),
     };
-    const positions = { ...(currentIr.ui?.positions ?? {}) };
-    positions[nodeId] = { x: 620, y: 80 + counter * 60 };
-    const nextIr: WorkflowIR = {
-      ...currentIr,
-      nodes: [...currentIr.nodes, newNode],
-      ui: { ...(currentIr.ui ?? {}), positions },
-    };
-    setIr(nextIr);
-    setInitialCanvas(toCanvasJSON(nextIr));
-    setCanvasKey((prev) => prev + 1);
+    applyIrMutation((prev) => ({
+      ...prev,
+      nodes: [...prev.nodes, newNode],
+      ui: { ...(prev.ui ?? {}), positions: { ...(prev.ui?.positions ?? {}), [nodeId]: position } },
+    }));
+    if (ctx) {
+      ctx.document.createWorkflowNodeByType(type, position, { id: nodeId, data: nodeJson.data }, ctx.document.root.id);
+    }
     setSelectedNodeId(nodeId);
+    setHighlightedFieldPath(null);
+    setHighlightedIssueKey(null);
   };
 
-  const handleAddApprovalNode = () => {
-    if (previewVersion) {
+  const handleDuplicateNode = () => {
+    if (readonly || !selectedNode) {
       return;
     }
-    const currentIr = exportCurrentIr();
-    const existingIds = new Set(currentIr.nodes.map((node) => node.id));
-    let counter = currentIr.nodes.filter((node) => node.type === 'approval').length + 1;
-    let nodeId = `approval_${counter}`;
-    while (existingIds.has(nodeId)) {
-      counter += 1;
-      nodeId = `approval_${counter}`;
+    const ctx = ctxRef.current;
+    const currentIr = lastSnapshotRef.current;
+    const nodeId = nextNodeId(currentIr.nodes, selectedNode.type);
+    const position = nextNodePosition(currentIr, selectedNode.id, currentIr.nodes.length);
+    const nodeJson = duplicateNodeJSON(selectedNode, nodeId, position);
+    const newNode: IRNode = { ...cloneJson(selectedNode), id: nodeId };
+    applyIrMutation((prev) => ({
+      ...prev,
+      nodes: [...prev.nodes, newNode],
+      ui: { ...(prev.ui ?? {}), positions: { ...(prev.ui?.positions ?? {}), [nodeId]: position } },
+    }));
+    if (ctx) {
+      ctx.document.createWorkflowNodeByType(
+        selectedNode.type,
+        position,
+        { id: nodeId, data: nodeJson.data },
+        ctx.document.root.id,
+      );
+      const entity = ctx.document.getNode(nodeId);
+      if (entity && selectedNode.type === 'condition') {
+        entity.ports.updateAllPorts(conditionPortsForBranches(getConditionBranches(selectedNode)));
+      }
     }
-    const preferred = ['invoice_no', 'amount'];
-    const newNode: IRNode = {
-      id: nodeId,
-      type: 'approval',
-      config: {
-        title: '人工审批',
-        approver_role: 'finance_lead',
-        payload_fields: Array.from(new Set(preferred)).slice(0, 4),
-      },
-      output_schema: {
-        type: 'object',
-        properties: { decision: { type: 'string' }, comment: { type: 'string' } },
-      },
-    };
-    const positions = { ...(currentIr.ui?.positions ?? {}) };
-    positions[nodeId] = { x: 620, y: 60 + counter * 40 };
-    const nextIr: WorkflowIR = {
-      ...currentIr,
-      nodes: [...currentIr.nodes, newNode],
-      ui: { ...(currentIr.ui ?? {}), positions },
-    };
-    setIr(nextIr);
-    setInitialCanvas(toCanvasJSON(nextIr));
-    setCanvasKey((prev) => prev + 1);
     setSelectedNodeId(nodeId);
+    setHighlightedFieldPath(null);
+    setHighlightedIssueKey(null);
+  };
+
+  const handleDeleteNode = () => {
+    if (readonly || !selectedNode || selectedNode.type === 'start') {
+      return;
+    }
+    const nodeId = selectedNode.id;
+    const ctx = ctxRef.current;
+    const entity = ctx?.document.getNode(nodeId);
+    const remaining = lastSnapshotRef.current.nodes.filter((node) => node.id !== nodeId);
+    applyIrMutation((prev) => ({
+      ...prev,
+      nodes: prev.nodes.filter((node) => node.id !== nodeId),
+      edges: prev.edges.filter((edge) => edge.source !== nodeId && edge.target !== nodeId),
+    }));
+    if (ctx && entity && ctx.document.canRemove(entity)) {
+      entity.dispose();
+    }
+    setSelectedNodeId(remaining[0]?.id ?? '');
+    setHighlightedFieldPath(null);
+    setHighlightedIssueKey(null);
   };
 
   const handleSaveDraft = async () => {
-    if (previewVersion) {
+    if (readonly) {
       return;
     }
     const currentIr = exportCurrentIr();
+    lastSnapshotRef.current = currentIr;
     setIr(currentIr);
     setDraftStatus('草稿保存中…');
     try {
@@ -595,6 +764,7 @@ export function App() {
   const handleReturnToDraft = () => {
     const backup = previewReturnRef.current;
     if (backup) {
+      resetHistoryFor(backup.ir);
       setIr(backup.ir);
       setInitialCanvas(backup.canvas);
       setCanvasKey((prev) => prev + 1);
@@ -629,6 +799,7 @@ export function App() {
         }
         setPreviewVersion(detail);
         setSelectedVersion(value);
+        resetHistoryFor(detail.ir_snapshot);
         setIr(detail.ir_snapshot);
         setInitialCanvas(toCanvasJSON(detail.ir_snapshot));
         setCanvasKey((prev) => prev + 1);
@@ -644,10 +815,11 @@ export function App() {
   };
 
   const handleOpenPublish = () => {
-    if (previewVersion) {
+    if (readonly) {
       return;
     }
     const currentIr = exportCurrentIr();
+    lastSnapshotRef.current = currentIr;
     setIr(currentIr);
     setPublishSha(computeLogicalSha256(currentIr));
     setPublishError(null);
@@ -712,41 +884,76 @@ export function App() {
   };
 
   const handleApprovalConfigChange = (configKey: string, value: unknown) => {
-    if (previewVersion || !selectedNode || selectedNode.type !== 'approval') {
+    if (readonly || !selectedNode || selectedNode.type !== 'approval') {
       return;
     }
     const nodeId = selectedNode.id;
-    setIr((prev) => updateApprovalConfigInIR(prev, nodeId, { [configKey]: value }));
+    applyIrMutation((prev) => updateApprovalConfigInIR(prev, nodeId, { [configKey]: value }));
     const ctx = ctxRef.current;
     const entity = ctx?.document.getNode(nodeId);
     if (entity) {
       const formModel = entity.getData(FlowNodeFormData).formModel;
       if (isFormModelV2(formModel)) {
-        formModel.setValueIn(configKey, value);
+        withCanvasSyncSuppressed(() => formModel.setValueIn(configKey, value));
+      }
+    }
+  };
+
+  const handleNodeConfigPatch = (patch: Record<string, unknown>) => {
+    if (readonly || !selectedNode) {
+      return;
+    }
+    const nodeId = selectedNode.id;
+    const updates = Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined));
+    const removals = Object.entries(patch)
+      .filter(([, value]) => value === undefined)
+      .map(([key]) => key);
+    applyIrMutation((prev) => {
+      let next = prev;
+      if (Object.keys(updates).length > 0) {
+        next = updateNodeConfigInIR(next, nodeId, updates);
+      }
+      for (const key of removals) {
+        next = removeNodeConfigKeyInIR(next, nodeId, key);
+      }
+      return next;
+    });
+    const entity = ctxRef.current?.document.getNode(nodeId);
+    if (entity) {
+      const formModel = entity.getData(FlowNodeFormData).formModel;
+      if (isFormModelV2(formModel)) {
+        withCanvasSyncSuppressed(() => {
+          for (const [key, value] of Object.entries(patch)) {
+            formModel.setValueIn(key, value);
+          }
+        });
       }
     }
   };
 
   const handleMappingChange = (key: string, nextValue: IFlowValue) => {
-    if (previewVersion || !selectedNode) {
+    if (readonly || !selectedNode) {
       return;
     }
     const nodeId = selectedNode.id;
     const group = bindingGroupForType(selectedNode.type);
-    setIr((prev) => updateBindingInIR(prev, nodeId, key, nextValue));
+    if (!group) {
+      return;
+    }
+    applyIrMutation((prev) => updateBindingInIR(prev, nodeId, key, nextValue));
     const ctx = ctxRef.current;
     const entity = ctx?.document.getNode(nodeId);
-    if (!entity || !group) {
+    if (!entity) {
       return;
     }
     const formModel = entity.getData(FlowNodeFormData).formModel;
     if (isFormModelV2(formModel)) {
-      formModel.setValueIn(`${group}.${key}`, nextValue);
+      withCanvasSyncSuppressed(() => formModel.setValueIn(`${group}.${key}`, nextValue));
     }
   };
 
   const handleBranchesChange = (nextBranches: ConditionBranch[]) => {
-    if (previewVersion || !selectedNode || selectedNode.type !== 'condition') {
+    if (readonly || !selectedNode || selectedNode.type !== 'condition') {
       return;
     }
     const nodeId = selectedNode.id;
@@ -764,7 +971,7 @@ export function App() {
       }
     }
 
-    setIr((prev) => {
+    applyIrMutation((prev) => {
       const withBranches = updateConditionBranchesInIR(prev, nodeId, nextBranches);
       return {
         ...withBranches,
@@ -791,41 +998,43 @@ export function App() {
     if (!entity) {
       return;
     }
-    const formModel = entity.getData(FlowNodeFormData).formModel;
-    if (isFormModelV2(formModel)) {
-      formModel.setValueIn('branches', nextBranches);
-    }
-
-    if (ctx) {
-      for (const line of ctx.document.linesManager.getAllLines()) {
-        if (line.disposed || line.from?.id !== nodeId) {
-          continue;
-        }
-        const portId = String(line.fromPort?.portID ?? '');
-        if (removedHandles.has(portId) && !renamedByIndex.has(portId)) {
-          line.dispose();
-        }
+    withCanvasSyncSuppressed(() => {
+      const formModel = entity.getData(FlowNodeFormData).formModel;
+      if (isFormModelV2(formModel)) {
+        formModel.setValueIn('branches', nextBranches);
       }
-    }
 
-    entity.ports.updateAllPorts(conditionPortsForBranches(nextBranches));
-
-    if (ctx) {
-      for (const line of ctx.document.linesManager.getAllLines()) {
-        if (line.disposed || line.from?.id !== nodeId || !line.fromPort) {
-          continue;
-        }
-        const portId = String(line.fromPort.portID ?? '');
-        const nextHandle = renamedByIndex.get(portId);
-        if (nextHandle) {
-          try {
-            line.info = { ...line.info, fromPort: nextHandle };
-          } catch {
-            // keep edge editable on canvas even if SDK port rebinding rejects
+      if (ctx) {
+        for (const line of ctx.document.linesManager.getAllLines()) {
+          if (line.disposed || line.from?.id !== nodeId) {
+            continue;
+          }
+          const portId = String(line.fromPort?.portID ?? '');
+          if (removedHandles.has(portId) && !renamedByIndex.has(portId)) {
+            line.dispose();
           }
         }
       }
-    }
+
+      entity.ports.updateAllPorts(conditionPortsForBranches(nextBranches));
+
+      if (ctx) {
+        for (const line of ctx.document.linesManager.getAllLines()) {
+          if (line.disposed || line.from?.id !== nodeId || !line.fromPort) {
+            continue;
+          }
+          const portId = String(line.fromPort.portID ?? '');
+          const nextHandle = renamedByIndex.get(portId);
+          if (nextHandle) {
+            try {
+              line.info = { ...line.info, fromPort: nextHandle };
+            } catch {
+              // keep edge editable on canvas even if SDK port rebinding rejects
+            }
+          }
+        }
+      }
+    });
   };
 
   const handleIssueLocate = (issue: ValidationIssue) => {
@@ -833,6 +1042,8 @@ export function App() {
       setSelectedNodeId(issue.node_id);
     }
     setHighlightedFieldPath(issue.field_path ?? null);
+    const index = issueIndexIn(validationIssues, issue);
+    setHighlightedIssueKey(index >= 0 ? String(index) : null);
     const ctx = ctxRef.current;
     if (!ctx || !issue.node_id) {
       return;
@@ -855,6 +1066,26 @@ export function App() {
     }
   };
 
+  /** 属性面板内联错误 → 反向高亮"检查流程"报告条目（双向定位）。 */
+  const handleLocateIssueFromField = (issue: ValidationIssue) => {
+    if (issue.node_id) {
+      setSelectedNodeId(issue.node_id);
+    }
+    setHighlightedFieldPath(issue.field_path ?? null);
+    const index = issueIndexIn(validationIssues, issue);
+    setHighlightedIssueKey(index >= 0 ? String(index) : null);
+    if (index >= 0) {
+      const item = globalThis.document?.querySelector?.(`[data-testid="wf.validation.issue.${index}"]`);
+      if (item && typeof item.scrollIntoView === 'function') {
+        try {
+          item.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        } catch {
+          // ignore unsupported scrollIntoView options in test DOM
+        }
+      }
+    }
+  };
+
   const upstreamOptions = useMemo(() => {
     if (!selectedNode) {
       return [];
@@ -862,10 +1093,24 @@ export function App() {
     return serverCatalog?.[selectedNode.id] ?? computeUpstreamOptions(ir, selectedNode.id);
   }, [ir, selectedNode, serverCatalog]);
 
+  const inspectorIssues = useMemo(() => {
+    const base = validationIssues ?? [];
+    if (!selectedNode) {
+      return base;
+    }
+    const extra = forbiddenExpressionIssues(ir).filter(
+      (item) =>
+        item.node_id === selectedNode.id &&
+        !base.some((existing) => existing.node_id === item.node_id && existing.field_path === item.field_path),
+    );
+    return [...base, ...extra];
+  }, [ir, selectedNode, validationIssues]);
+
   const selectedNodeState = selectedNode ? nodeStates[selectedNode.id] : undefined;
-  const bindings = selectedNode ? getNodeBindings(selectedNode) : {};
-  const selectedGroup = selectedNode ? bindingGroupForType(selectedNode.type) : null;
   const canCancelRun = activeRunId !== null && !runTerminal && !cancelPending;
+  const canUndo = useMemo(() => undoStackRef.current.length > 0, [historyTick]);
+  const canRedo = useMemo(() => redoStackRef.current.length > 0, [historyTick]);
+  const canDeleteSelected = !!selectedNode && selectedNode.type !== 'start';
 
   const statusContextValue = useMemo(
     () => ({
@@ -875,113 +1120,6 @@ export function App() {
     }),
     [nodeStates, selectedNode],
   );
-
-  const renderBindingRow = (key: string, flowValue: IFlowValue) => {
-    const refText = Array.isArray(flowValue.content) ? JSON.stringify(flowValue.content) : '';
-    const constantText =
-      typeof flowValue.content === 'object' && flowValue.content !== null
-        ? JSON.stringify(flowValue.content)
-        : String(flowValue.content ?? '');
-    const fieldPath = `${selectedGroup ?? 'config'}.${key}`;
-    const highlighted =
-      fieldPathMatches(highlightedFieldPath, fieldPath) ||
-      fieldPathMatches(highlightedFieldPath, `config.${fieldPath}`);
-    return (
-      <div
-        className={`wf-mapping-row${highlighted ? ' wf-field-highlight' : ''}`}
-        key={key}
-        data-testid={`wf.mapping.row.${selectedNode?.id}.${key}`}
-        data-field-path={fieldPath}
-        data-highlighted={highlighted ? 'true' : 'false'}
-      >
-        <div className="wf-mapping-label">{MAPPING_LABELS[key] ?? key}</div>
-        <select
-          aria-label={`${key}绑定方式`}
-          data-testid={`wf.mapping.mode.${selectedNode?.id}.${key}`}
-          value={flowValue.type}
-          disabled={previewVersion !== null}
-          onChange={(event) => {
-            if (previewVersion) {
-              return;
-            }
-            const mode = event.target.value;
-            if (mode === 'ref') {
-              const first = upstreamOptions[0];
-              handleMappingChange(
-                key,
-                first
-                  ? { type: 'ref', content: [first.node_id, first.field] }
-                  : { type: 'ref', content: [] },
-              );
-            } else if (mode === 'constant') {
-              handleMappingChange(key, { type: 'constant', content: '' });
-            } else {
-              handleMappingChange(key, { type: 'template', content: '' });
-            }
-          }}
-        >
-          <option value="ref">引用上游变量</option>
-          <option value="constant">常量</option>
-          <option value="template">文本模板</option>
-        </select>
-        {flowValue.type === 'ref' ? (
-          <select
-            aria-label={`${key}引用变量`}
-            data-testid={`wf.mapping.value.${selectedNode?.id}.${key}`}
-            value={refText}
-            disabled={previewVersion !== null}
-            onChange={(event) => {
-              if (previewVersion || !event.target.value) {
-                return;
-              }
-              handleMappingChange(key, {
-                type: 'ref',
-                content: JSON.parse(event.target.value) as string[],
-              });
-            }}
-          >
-            {refText &&
-            !upstreamOptions.some(
-              (o) => JSON.stringify([o.node_id, o.field]) === refText,
-            ) ? (
-              <option value={refText}>{refText}（非支配上游）</option>
-            ) : null}
-            {upstreamOptions.map((option) => (
-              <option
-                key={`${option.node_id}.${option.field}`}
-                value={JSON.stringify([option.node_id, option.field])}
-              >
-                {option.label}
-              </option>
-            ))}
-          </select>
-        ) : flowValue.type === 'constant' ? (
-          <input
-            aria-label={`${key}常量值`}
-            data-testid={`wf.mapping.value.${selectedNode?.id}.${key}`}
-            value={constantText}
-            disabled={previewVersion !== null}
-            onChange={(event) =>
-              handleMappingChange(key, {
-                type: 'constant',
-                content: parseConstantInput(event.target.value),
-              })
-            }
-          />
-        ) : (
-          <input
-            aria-label={`${key}模板文本`}
-            data-testid={`wf.mapping.value.${selectedNode?.id}.${key}`}
-            value={String(flowValue.content ?? '')}
-            disabled={previewVersion !== null}
-            onChange={(event) =>
-              handleMappingChange(key, { type: 'template', content: event.target.value })
-            }
-          />
-        )}
-      </div>
-    );
-  };
 
   return (
     <div className="wf-app">
@@ -1027,8 +1165,54 @@ export function App() {
         <button
           type="button"
           className="wf-btn"
+          data-testid="wf.undo.button"
+          disabled={readonly || !canUndo}
+          title="撤销 (Ctrl/Cmd+Z)"
+          onClick={performUndo}
+        >
+          撤销
+        </button>
+        <button
+          type="button"
+          className="wf-btn"
+          data-testid="wf.redo.button"
+          disabled={readonly || !canRedo}
+          title="重做 (Shift+Ctrl/Cmd+Z)"
+          onClick={performRedo}
+        >
+          重做
+        </button>
+        <label className="wf-input-item">
+          节点库
+          <select
+            aria-label="选择要添加的节点类型"
+            data-testid="wf.node.library.select"
+            value={libraryType}
+            disabled={readonly}
+            onChange={(e) => setLibraryType(e.target.value)}
+          >
+            {ADDABLE_NODE_TYPES.map((item) => (
+              <option key={item.type} value={item.type}>
+                {item.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button
+          type="button"
+          className="wf-btn"
+          data-testid="wf.node.library.add"
+          disabled={readonly}
+          onClick={() => handleAddNode(libraryType)}
+        >
+          添加节点
+        </button>
+        <button
+          type="button"
+          className="wf-btn"
           data-testid="wf.parallel.add-fork"
-          onClick={() => handleAddParallelNode('parallel_fork')}
+          disabled={readonly}
+          onClick={() => handleAddNode('parallel_fork')}
         >
           添加并行开始
         </button>
@@ -1036,7 +1220,8 @@ export function App() {
           type="button"
           className="wf-btn"
           data-testid="wf.parallel.add-join"
-          onClick={() => handleAddParallelNode('parallel_join')}
+          disabled={readonly}
+          onClick={() => handleAddNode('parallel_join')}
         >
           添加并行汇合
         </button>
@@ -1044,7 +1229,8 @@ export function App() {
           type="button"
           className="wf-btn"
           data-testid="wf.approval.add-node"
-          onClick={handleAddApprovalNode}
+          disabled={readonly}
+          onClick={() => handleAddNode('approval')}
         >
           添加审批节点
         </button>
@@ -1052,7 +1238,7 @@ export function App() {
           type="button"
           className="wf-btn"
           data-testid="wf.draft.save"
-          disabled={previewVersion !== null}
+          disabled={readonly}
           onClick={() => void handleSaveDraft()}
         >
           保存草稿
@@ -1155,7 +1341,7 @@ export function App() {
             type="button"
             className="wf-btn wf-btn-publish"
             data-testid="wf.publish.button"
-            disabled={previewVersion !== null}
+            disabled={readonly}
             onClick={handleOpenPublish}
           >
             发布上线
@@ -1201,6 +1387,11 @@ export function App() {
           发布成功：不可变版本 {versionLabelOf(publishResult)}，ir_sha256: {publishResult.ir_sha256}
         </div>
       ) : null}
+      {isRunning ? (
+        <div className="wf-readonly-banner" data-testid="wf.readonly.banner">
+          试运行进行中：画布已切换为只读，运行结束后可继续编辑
+        </div>
+      ) : null}
 
       <div className="wf-body">
         <div className="wf-main-column">
@@ -1212,9 +1403,11 @@ export function App() {
                 nodeRegistries={appNodeRegistries}
                 materials={{ renderDefaultNode: RenderDefaultNode }}
                 nodeEngine={{ enable: true }}
+                readonly={readonly}
                 canAddLine={canAddLine}
                 isErrorLine={freeLayoutIsErrorLine}
                 isDisabledPort={freeLayoutIsDisabledPort}
+                onContentChange={handleCanvasContentChange}
                 initialData={initialCanvas}
               />
             </NodeStatusContext.Provider>
@@ -1246,6 +1439,7 @@ export function App() {
               onChange={(event) => {
                 setSelectedNodeId(event.target.value);
                 setHighlightedFieldPath(null);
+                setHighlightedIssueKey(null);
               }}
             >
               {ir.nodes.map((node) => (
@@ -1255,6 +1449,26 @@ export function App() {
               ))}
             </select>
           </label>
+          <div className="wf-node-actions">
+            <button
+              type="button"
+              className="wf-btn wf-btn-small"
+              data-testid="wf.node.duplicate"
+              disabled={readonly || !selectedNode}
+              onClick={handleDuplicateNode}
+            >
+              复制节点
+            </button>
+            <button
+              type="button"
+              className="wf-btn wf-btn-small"
+              data-testid="wf.node.delete"
+              disabled={readonly || !canDeleteSelected}
+              onClick={handleDeleteNode}
+            >
+              删除节点
+            </button>
+          </div>
 
           {selectedNode ? (
             <>
@@ -1263,6 +1477,9 @@ export function App() {
                   node={selectedNode}
                   upstreamOptions={upstreamOptions}
                   highlightedFieldPath={highlightedFieldPath}
+                  issues={inspectorIssues}
+                  disabled={readonly}
+                  onLocateIssue={handleLocateIssueFromField}
                   onChange={handleBranchesChange}
                 />
               ) : selectedNode.type === 'approval' ? (
@@ -1270,27 +1487,59 @@ export function App() {
                   node={selectedNode}
                   upstreamOptions={upstreamOptions}
                   highlightedFieldPath={highlightedFieldPath}
+                  issues={inspectorIssues}
+                  disabled={readonly}
+                  roleOptions={roleOptionsFromCatalog(catalog)}
+                  onLocateIssue={handleLocateIssueFromField}
                   onChange={handleApprovalConfigChange}
                 />
               ) : selectedNode.type === 'parallel_fork' || selectedNode.type === 'parallel_join' ? (
-                <div className="wf-parallel-hint" data-testid="wf.parallel.hint">
-                  {selectedNode.type === 'parallel_fork'
-                    ? '并行开始：从 branch_1、branch_2 分支端口连出至少 2 条分支，每条分支最终汇入同一个并行汇合节点。'
-                    : '并行汇合：接收同一并行开始的全部支路入边，待所有分支完成后执行一次，下游可引用各分支产出。'}
-                </div>
+                <ParallelInspector kind={selectedNode.type} />
+              ) : selectedNode.type === 'start' ? (
+                <StartInspector schema={ir.input_schema as JsonSchema} />
+              ) : selectedNode.type === 'agent' ? (
+                <AgentInspector
+                  node={selectedNode}
+                  catalog={catalog}
+                  upstreamOptions={upstreamOptions}
+                  highlightedFieldPath={highlightedFieldPath}
+                  issues={inspectorIssues}
+                  disabled={readonly}
+                  onConfigChange={handleNodeConfigPatch}
+                  onMappingChange={handleMappingChange}
+                  onLocateIssue={handleLocateIssueFromField}
+                />
+              ) : selectedNode.type === 'tool' ? (
+                <ToolInspector
+                  node={selectedNode}
+                  catalog={catalog}
+                  upstreamOptions={upstreamOptions}
+                  highlightedFieldPath={highlightedFieldPath}
+                  issues={inspectorIssues}
+                  disabled={readonly}
+                  onConfigChange={handleNodeConfigPatch}
+                  onMappingChange={handleMappingChange}
+                  onLocateIssue={handleLocateIssueFromField}
+                />
               ) : (
-                <>
-                  <div className="wf-subsection-title">
-                    {selectedGroup
-                      ? '输入数据映射'
-                      : '开始节点（参数来自上方输入表单）'}
-                  </div>
-                  {Object.entries(bindings).map(([key, value]) => renderBindingRow(key, value))}
-                </>
+                <MappingInspector
+                  node={selectedNode}
+                  group={selectedNode.type === 'end' ? 'outputs' : 'values'}
+                  upstreamOptions={upstreamOptions}
+                  highlightedFieldPath={highlightedFieldPath}
+                  issues={inspectorIssues}
+                  disabled={readonly}
+                  onMappingChange={handleMappingChange}
+                  onLocateIssue={handleLocateIssueFromField}
+                />
               )}
-              {selectedGroup || selectedNode.type === 'condition' ? (
+              {selectedNode.type === 'agent' ||
+              selectedNode.type === 'tool' ||
+              selectedNode.type === 'assign' ||
+              selectedNode.type === 'end' ||
+              selectedNode.type === 'condition' ? (
                 <div className="wf-scope-tip" data-testid="wf.scope.tip">
-                  变量选择器仅列支配上游（所有路径必经的上游）字段，互斥分支内字段不可直接引用。
+                  变量选择器仅列支配上游（所有路径必经的上游）字段，并按目标字段类型过滤；互斥分支内字段不可直接引用。
                 </div>
               ) : null}
               <div className="wf-subsection-title">节点运行详情</div>
@@ -1310,25 +1559,29 @@ export function App() {
             {validationSummary}
           </div>
           <div className="wf-validation-list" data-testid="wf.validation.panel">
-            {(validationIssues ?? []).map((issue, index) => (
-              <button
-                key={`${issue.code}-${index}`}
-                type="button"
-                className="wf-validation-item"
-                data-testid={`wf.validation.issue.${index}`}
-                data-node-id={issue.node_id ?? ''}
-                data-field-path={issue.field_path ?? ''}
-                onClick={() => handleIssueLocate(issue)}
-              >
-                <div className="wf-validation-msg">{issue.message_zh}</div>
-                {issue.field_path ? (
-                  <div className="wf-validation-field">字段位置：{issue.field_path}</div>
-                ) : null}
-                {issue.suggestion_zh ? (
-                  <div className="wf-validation-suggestion">{issue.suggestion_zh}</div>
-                ) : null}
-              </button>
-            ))}
+            {(validationIssues ?? []).map((issue, index) => {
+              const active = highlightedIssueKey === String(index);
+              return (
+                <button
+                  key={`${issue.code}-${index}`}
+                  type="button"
+                  className={`wf-validation-item${active ? ' wf-validation-item--active' : ''}`}
+                  data-testid={`wf.validation.issue.${index}`}
+                  data-node-id={issue.node_id ?? ''}
+                  data-field-path={issue.field_path ?? ''}
+                  data-highlighted={active ? 'true' : 'false'}
+                  onClick={() => handleIssueLocate(issue)}
+                >
+                  <div className="wf-validation-msg">{issue.message_zh}</div>
+                  {issue.field_path ? (
+                    <div className="wf-validation-field">字段位置：{issue.field_path}</div>
+                  ) : null}
+                  {issue.suggestion_zh ? (
+                    <div className="wf-validation-suggestion">{issue.suggestion_zh}</div>
+                  ) : null}
+                </button>
+              );
+            })}
           </div>
         </aside>
       </div>
