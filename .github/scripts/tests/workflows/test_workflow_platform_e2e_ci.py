@@ -107,7 +107,7 @@ def test_e2e_job_runs_t22_pg_tests_against_t22_database() -> None:
     pg_steps = [
         s
         for s in job["steps"]
-        if "WORKFLOW_PLATFORM_TEST_PG_DSN=postgresql://postgres:postgres@127.0.0.1:5432/workflow_t22" in str(s.get("run", ""))
+        if "test_audit_postgres_live.py" in str(s.get("run", "")) and "workflow_t22" in str(s.get("run", ""))
     ]
     assert len(pg_steps) == 1
     cmd = str(pg_steps[0]["run"])
@@ -116,6 +116,34 @@ def test_e2e_job_runs_t22_pg_tests_against_t22_database() -> None:
         assert filename in cmd
     assert "test_cross_track_pg_live.py" not in cmd
     assert "test_cross_track_e2e.py" not in cmd
+
+
+def test_e2e_job_includes_agent_platform_pg_and_e2e_steps_before_clean_check() -> None:
+    job = _load_workflow()["jobs"][JOB]
+    steps = job["steps"]
+    names = [str(s.get("name")) for s in steps]
+    clean_idx = names.index("🧹 Verify Clean Working Directory")
+    assert clean_idx == len(steps) - 1
+
+    pg_steps = [s for s in steps if s.get("name") == "Run Agent Platform PG Live Tests"]
+    assert len(pg_steps) == 1
+    pg_run = str(pg_steps[0]["run"])
+    assert "WORKFLOW_PLATFORM_TEST_PG_DSN=postgresql://postgres:postgres@127.0.0.1:5432/workflow_t22" in pg_run
+    assert "pytest -q -p no:xdist tests/integration_tests/" in pg_run
+    assert "--disable-socket" not in pg_run
+    for key in ("agent_platform_smoke_live", "agent_runtime_pg_live", "agent_registry_pg_live"):
+        assert key in pg_run
+
+    e2e_steps = [s for s in steps if s.get("name") == "Run Agent Platform E2E"]
+    assert len(e2e_steps) == 1
+    e2e_run = str(e2e_steps[0]["run"])
+    assert "WORKFLOW_PLATFORM_REQUIRE_E2E=1" in e2e_run
+    assert "pytest -q -p no:xdist tests/integration_tests/" in e2e_run
+    assert "--disable-socket" not in e2e_run
+    assert "agent_platform_e2e" in e2e_run and "agent_e2e_smoke" in e2e_run
+
+    assert names.index("Run Agent Platform PG Live Tests") < clean_idx
+    assert names.index("Run Agent Platform E2E") < clean_idx
 
 
 def test_playwright_is_in_platform_test_group_and_lock() -> None:
