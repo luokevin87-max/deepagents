@@ -203,7 +203,7 @@ def _node_config_from_ir(ir: dict[str, Any], node_id: str) -> dict[str, Any]:
 
 
 def _edit_and_publish_fixed_chain(page: Page, api_base: str, web_base: str, edit_text: str, marker: str) -> int:
-    page.goto(f"{web_base}/", wait_until="domcontentloaded")
+    page.goto(f"{web_base}/?demo=1", wait_until="domcontentloaded")
     expect(page.get_by_test_id("wf.designer.view")).to_be_visible(timeout=20000)
     page.get_by_test_id("wf.approval.template-button").click()
     expect(page.get_by_test_id("wf.input.invoice_no")).to_be_visible(timeout=10000)

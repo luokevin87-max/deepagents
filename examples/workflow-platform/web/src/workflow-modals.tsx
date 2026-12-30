@@ -119,7 +119,7 @@ export function PublishConfirmModal({
               data-testid="wf.publish.note-input"
               value={changeNote}
               rows={3}
-              placeholder="例如：调整大额发票审批分支"
+              placeholder="例如：调整大额事项审批分支"
               onChange={(event) => onChangeNote(event.target.value)}
             />
           </label>

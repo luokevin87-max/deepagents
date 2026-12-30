@@ -48,7 +48,7 @@ describe('票 15：App 并行模板渲染、分支实时状态、SSE 自动重�
       throw new Error(`unexpected fetch: ${String(input)}`);
     });
     vi.stubGlobal('fetch', mockFetch);
-    render(<App />);
+    render(<App initialDemoPresets />);
 
     fireEvent.click(screen.getByTestId('wf.parallel.template-button'));
     expect(screen.getByTestId('wf.template.select')).toHaveValue('invoice_parallel');
@@ -117,7 +117,7 @@ describe('票 15：App 并行模板渲染、分支实时状态、SSE 自动重�
       throw new Error(`unexpected fetch: ${method} ${url}`);
     });
     vi.stubGlobal('fetch', mockFetch);
-    render(<App />);
+    render(<App initialDemoPresets />);
 
     fireEvent.change(screen.getByTestId('wf.template.select'), { target: { value: 'invoice_parallel' } });
     fireEvent.click(screen.getByTestId('wf.run.button'));
@@ -196,7 +196,7 @@ describe('票 15：App 并行模板渲染、分支实时状态、SSE 自动重�
       throw new Error(`unexpected fetch: ${method} ${url}`);
     });
     vi.stubGlobal('fetch', mockFetch);
-    render(<App />);
+    render(<App initialDemoPresets />);
     fireEvent.change(screen.getByTestId('wf.template.select'), { target: { value: 'invoice_parallel' } });
     await act(async () => {
       fireEvent.click(screen.getByTestId('wf.run.button'));
@@ -271,7 +271,7 @@ describe('票 15：App 并行模板渲染、分支实时状态、SSE 自动重�
       throw new Error(`unexpected fetch: ${method} ${url}`);
     });
     vi.stubGlobal('fetch', mockFetch);
-    render(<App />);
+    render(<App initialDemoPresets />);
     fireEvent.change(screen.getByTestId('wf.template.select'), { target: { value: 'invoice_parallel' } });
 
     const cancelBtn = screen.getByTestId('wf.cancel.button') as HTMLButtonElement;

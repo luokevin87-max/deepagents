@@ -8,7 +8,7 @@ import type { ApprovalDecision, ApprovalInterrupt } from './types/workflow-ir';
 
 const PAYLOAD_LABELS: Record<string, string> = {
   invoice_no: '发票号码',
-  amount: '发票金额',
+  amount: '金额',
   seller: '销售方',
   verified: '查验结果',
 };
@@ -17,7 +17,8 @@ const PAYLOAD_LABELS: Record<string, string> = {
 export function formatApprovalPayloadSummary(payload: Record<string, unknown>): string {
   return Object.entries(payload)
     .map(([key, value]) => {
-      const label = PAYLOAD_LABELS[key] ? `${PAYLOAD_LABELS[key]}(${key})` : key;
+      const labelText = key === 'amount' && 'invoice_no' in payload ? '发票金额' : PAYLOAD_LABELS[key];
+      const label = labelText ? `${labelText}(${key})` : key;
       const text = typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value);
       return `${label}: ${text}`;
     })

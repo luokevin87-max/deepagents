@@ -112,8 +112,8 @@ const FALLBACK_CATALOG: RegistryCatalog = {
   ],
 };
 
-function cloneCatalog(source: RegistryCatalog): RegistryCatalog {
-  return JSON.parse(JSON.stringify(source)) as RegistryCatalog;
+function cloneCatalog<T>(source: T): T {
+  return JSON.parse(JSON.stringify(source)) as T;
 }
 
 /** 离线/接口不可用时的默认目录（与后端内置注册表一致）。 */
@@ -271,4 +271,113 @@ export function roleOptionsFromCatalog(catalog: RegistryCatalog): Array<{ value:
 export function roleLabelOf(catalog: RegistryCatalog, role: string): string {
   const found = catalog.approver_roles.find((item) => item.approver_role === role);
   return found ? found.label : role;
+}
+
+const NON_INVOICE_FALLBACK_AGENTS: AgentCatalogItem[] = [
+  {
+    agent_ref: 'contract_clause_extractor',
+    title: '合同条款要素提取员',
+    input_schema: {
+      type: 'object',
+      properties: {
+        contract_no: { type: 'string', title: '合同编号' },
+        amount: { type: 'number', title: '合同金额' },
+        seller: { type: 'string', title: '相对方' },
+      },
+      required: ['contract_no', 'amount'],
+    },
+    output_schema: {
+      type: 'object',
+      properties: {
+        contract_no: { type: 'string' },
+        amount: { type: 'number' },
+        seller: { type: 'string' },
+        clause_summary: { type: 'string' },
+      },
+    },
+    timeout_seconds: 120,
+  },
+  {
+    agent_ref: 'expense_extractor',
+    title: '报销单要素提取员',
+    input_schema: {
+      type: 'object',
+      properties: {
+        expense_no: { type: 'string', title: '报销单号' },
+        amount: { type: 'number', title: '报销金额' },
+        applicant: { type: 'string', title: '申请人' },
+      },
+      required: ['expense_no', 'amount'],
+    },
+    output_schema: {
+      type: 'object',
+      properties: {
+        expense_no: { type: 'string' },
+        amount: { type: 'number' },
+        applicant: { type: 'string' },
+        category: { type: 'string' },
+      },
+    },
+    timeout_seconds: 120,
+  },
+];
+
+const NON_INVOICE_FALLBACK_TOOLS: ToolCatalogItem[] = [
+  {
+    tool_id: 'contract_risk_check',
+    version: '1.0.0',
+    title: '合同条款风险筛查',
+    input_schema: {
+      type: 'object',
+      properties: {
+        contract_no: { type: 'string', title: '合同编号' },
+        amount: { type: 'number', title: '合同金额' },
+      },
+      required: ['contract_no', 'amount'],
+    },
+    output_schema: {
+      type: 'object',
+      properties: {
+        contract_no: { type: 'string' },
+        compliant: { type: 'boolean' },
+        risk_level: { type: 'string' },
+      },
+    },
+    side_effect: 'read',
+    timeout_seconds: 30,
+  },
+  {
+    tool_id: 'expense_policy_check',
+    version: '1.0.0',
+    title: '报销制度合规校验',
+    input_schema: {
+      type: 'object',
+      properties: {
+        expense_no: { type: 'string', title: '报销单号' },
+        amount: { type: 'number', title: '报销金额' },
+      },
+      required: ['expense_no', 'amount'],
+    },
+    output_schema: {
+      type: 'object',
+      properties: {
+        expense_no: { type: 'string' },
+        verified: { type: 'boolean' },
+        policy_result: { type: 'string' },
+      },
+    },
+    side_effect: 'read',
+    timeout_seconds: 30,
+  },
+];
+
+/** 面向业务工作台时隐藏内置发票演示助手/工具，其余注册项原样保留。 */
+export function filterNonInvoicePresets(catalog: RegistryCatalog): RegistryCatalog {
+  const agents = catalog.agents.filter((item) => !item.agent_ref.startsWith('invoice_'));
+  const tools = catalog.tools.filter((item) => !item.tool_id.startsWith('invoice_'));
+  return {
+    agents: agents.length > 0 ? agents : cloneCatalog(NON_INVOICE_FALLBACK_AGENTS),
+    tools: tools.length > 0 ? tools : cloneCatalog(NON_INVOICE_FALLBACK_TOOLS),
+    approver_roles: catalog.approver_roles,
+  };
 }

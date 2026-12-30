@@ -64,7 +64,7 @@ describe('票 13：App 条件分支编辑、支配作用域选择器、试运行
     });
     vi.stubGlobal('fetch', mockFetch);
 
-    render(<App />);
+    render(<App initialDemoPresets />);
     expect(screen.getByTestId('wf.template.select')).toHaveValue('invoice_condition');
     expect(screen.getByTestId('wf.node.title.amount_check')).toHaveTextContent('金额分级');
 
@@ -155,7 +155,7 @@ describe('票 13：App 条件分支编辑、支配作用域选择器、试运行
     });
     vi.stubGlobal('fetch', mockFetch);
 
-    render(<App />);
+    render(<App initialDemoPresets />);
     // 默认金额即 1280，走小额 default 分支
     fireEvent.click(screen.getByTestId('wf.run.button'));
     await waitFor(() => expect(screen.getByTestId('wf.run.status')).toHaveTextContent('已完成'));
