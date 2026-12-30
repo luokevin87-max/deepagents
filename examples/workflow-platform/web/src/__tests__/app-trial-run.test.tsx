@@ -121,7 +121,7 @@ describe('工作台首屏加载、输入映射编辑与试运行蓝→绿', () =
     });
     vi.stubGlobal('fetch', mockFetch);
 
-    render(<App />);
+    render(<App initialDemoPresets />);
 
     // 1) First screen renders business Chinese node titles.
     expect(screen.getByTestId('wf.node.title.extract_invoice')).toHaveTextContent('发票要素提取');

@@ -178,7 +178,7 @@ describe('票 16：顶栏草稿乐观锁、检查报告弹窗、发布不可变�
 
   it('B6：保存带 expected_revision，409 弹出冲突提示与加载最新草稿，不静默覆盖', async () => {
     const { state, requests } = setupServerMock(2);
-    render(<App />);
+    render(<App initialDemoPresets />);
 
     // Load server draft revision 2 so local tab knows expected_revision.
     fireEvent.click(screen.getByTestId('wf.draft.load'));
@@ -205,7 +205,7 @@ describe('票 16：顶栏草稿乐观锁、检查报告弹窗、发布不可变�
   it('无编辑权限保存返回 403 中文提示', async () => {
     const { state } = setupServerMock(1);
     state.denySave = true;
-    render(<App />);
+    render(<App initialDemoPresets />);
     fireEvent.click(screen.getByTestId('wf.draft.save'));
     await waitFor(() => expect(screen.getByTestId('wf.draft.status')).toHaveTextContent('无编辑权限'));
   });
@@ -213,7 +213,7 @@ describe('票 16：顶栏草稿乐观锁、检查报告弹窗、发布不可变�
   it('检查流程弹窗展示 valid 与中文问题，点击条目联动选中右侧节点', async () => {
     const { state } = setupServerMock(1);
     state.invalidDraft = true;
-    render(<App />);
+    render(<App initialDemoPresets />);
     fireEvent.click(screen.getByTestId('wf.validate.button'));
     await waitFor(() => expect(screen.getByTestId('wf.validate.modal')).toBeInTheDocument());
     expect(screen.getByTestId('wf.validate.modal.summary')).toHaveAttribute('data-valid', 'false');
@@ -227,7 +227,7 @@ describe('票 16：顶栏草稿乐观锁、检查报告弹窗、发布不可变�
 
   it('发布上线与试运行样式/位置区分，确认弹窗含 revision/sha/note，成功后更新版本下拉框并支持只读预览', async () => {
     setupServerMock(1);
-    render(<App />);
+    render(<App initialDemoPresets />);
 
     // R8: trial run is blue primary; publish is separate green button in its own group.
     const trialBtn = screen.getByTestId('wf.run.button');
@@ -281,7 +281,7 @@ describe('票 16：顶栏草稿乐观锁、检查报告弹窗、发布不可变�
 
   it('发布遇到 403 与 409 分别给出中文提示且不关闭弹窗', async () => {
     const { state } = setupServerMock(1);
-    render(<App />);
+    render(<App initialDemoPresets />);
 
     fireEvent.click(screen.getByTestId('wf.draft.load'));
     await waitFor(() => expect(screen.getByTestId('wf.draft.revision')).toHaveTextContent('revision 1'));
@@ -301,7 +301,7 @@ describe('票 16：顶栏草稿乐观锁、检查报告弹窗、发布不可变�
 
   it('试运行使用发起时深拷贝快照并标识草稿试运行', async () => {
     const { requests } = setupServerMock(1);
-    render(<App />);
+    render(<App initialDemoPresets />);
 
     fireEvent.change(screen.getByTestId('wf.mapping.mode.verify_invoice.amount'), { target: { value: 'constant' } });
     fireEvent.change(screen.getByTestId('wf.mapping.value.verify_invoice.amount'), { target: { value: '321' } });

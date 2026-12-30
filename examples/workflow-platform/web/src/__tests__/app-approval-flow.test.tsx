@@ -103,7 +103,7 @@ describe('票 14：工作台审批试运行、等待徽标、审批待办面板�
 
   it('加载审批模板 → interrupt 等待审批徽标与待办摘要 → 失败重试复用 request_id → 通过后恢复事件继续高亮', async () => {
     const { requests } = setupApprovalFetchMock({ failFirstResume: true });
-    render(<App />);
+    render(<App initialDemoPresets />);
 
     fireEvent.click(screen.getByTestId('wf.approval.template-button'));
     expect(screen.getByTestId('wf.node.card.finance_approval')).toBeInTheDocument();
@@ -159,7 +159,7 @@ describe('票 14：工作台审批试运行、等待徽标、审批待办面板�
 
   it('点击驳回按钮发送 reject 决策与 request_id', async () => {
     const { requests } = setupApprovalFetchMock();
-    render(<App />);
+    render(<App initialDemoPresets />);
     fireEvent.change(screen.getByTestId('wf.template.select'), { target: { value: 'invoice_approval' } });
     await act(async () => {
       fireEvent.click(screen.getByTestId('wf.run.button'));
@@ -199,7 +199,7 @@ describe('票 14：工作台审批试运行、等待徽标、审批待办面板�
     });
     vi.stubGlobal('fetch', mockFetch);
 
-    render(<App />);
+    render(<App initialDemoPresets />);
     fireEvent.click(screen.getByTestId('wf.approval.add-node'));
     // 添加审批节点按钮在画布上插入新 approval 节点
     expect(screen.getByTestId('wf.inspector.node-select')).toHaveValue('approval_1');

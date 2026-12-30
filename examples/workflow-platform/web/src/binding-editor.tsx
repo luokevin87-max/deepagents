@@ -14,7 +14,7 @@ import {
 
 export const MAPPING_LABELS: Record<string, string> = {
   invoice_no: '发票号码',
-  amount: '发票金额',
+  amount: '金额',
   seller: '销售方名称',
   verified: '查验结果',
   risk_level: '风险等级',

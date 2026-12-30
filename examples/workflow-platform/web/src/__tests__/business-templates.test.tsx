@@ -15,7 +15,7 @@ describe('生产硬化中文业务模板目录与画布加载', () => {
     });
     vi.stubGlobal('fetch', mockFetch);
 
-    render(<App />);
+    render(<App initialDemoPresets />);
     const select = screen.getByTestId('wf.template.select') as HTMLSelectElement;
     const values = Array.from(select.querySelectorAll('option')).map((o) => o.value);
     expect(values).toEqual(

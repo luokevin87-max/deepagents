@@ -100,7 +100,7 @@ describe('票 17：节点中文配置表单、模板选择与变量选择器类�
     });
     vi.stubGlobal('fetch', mockFetch);
 
-    render(<App />);
+    render(<App initialDemoPresets />);
     await waitFor(() => expect(mockFetch).toHaveBeenCalledWith(expect.stringContaining('/api/v1/registries')));
 
     // AI 助手节点：模板下拉 + 补充要求 + 限额 + 按模板 schema 渲染输入字段
@@ -224,7 +224,7 @@ describe('票 17：节点中文配置表单、模板选择与变量选择器类�
     });
     vi.stubGlobal('fetch', mockFetch);
 
-    render(<App />);
+    render(<App initialDemoPresets />);
     fireEvent.change(screen.getByTestId('wf.inspector.node-select'), { target: { value: 'amount_check' } });
     fireEvent.click(screen.getByTestId('wf.validate.button'));
     await waitFor(() => expect(screen.getByTestId('wf.validation.summary')).toHaveTextContent('校验通过'));
@@ -299,7 +299,7 @@ describe('票 17：属性面板内联标红与检查报告双向定位（B4）',
     });
     vi.stubGlobal('fetch', mockFetch);
 
-    render(<App />);
+    render(<App initialDemoPresets />);
     fireEvent.click(screen.getByTestId('wf.validate.button'));
     await waitFor(() => expect(screen.getByTestId('wf.validation.panel')).toHaveTextContent('必填参数'));
 
@@ -357,7 +357,7 @@ describe('票 17：撤销/重做、节点复制删除与只读运行态（B7）'
     });
     vi.stubGlobal('fetch', mockFetch);
 
-    render(<App />);
+    render(<App initialDemoPresets />);
 
     // 节点库不提供 expression/code 节点
     const librarySelect = screen.getByTestId('wf.node.library.select') as HTMLSelectElement;
@@ -455,7 +455,7 @@ describe('票 17：撤销/重做、节点复制删除与只读运行态（B7）'
     });
     vi.stubGlobal('fetch', mockFetch);
 
-    render(<App />);
+    render(<App initialDemoPresets />);
     fireEvent.change(screen.getByTestId('wf.inspector.node-select'), { target: { value: 'verify_invoice' } });
     fireEvent.click(screen.getByTestId('wf.run.button'));
 

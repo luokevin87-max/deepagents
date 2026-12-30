@@ -602,6 +602,7 @@ export function RenderDefaultNode({ node }: { node: WorkflowNodeEntity }) {
         className={`wf-node-card wf-node-card--${status}`}
         data-testid={`wf.node.card.${node.id}`}
         data-status={status}
+        data-node-type={String(node.flowNodeType)}
       >
         <div className="wf-node-header-row">
           <div

@@ -62,7 +62,7 @@ describe('票 18 E：独立审批中心视图', () => {
     });
     vi.stubGlobal('fetch', mockFetch);
 
-    render(<App />);
+    render(<App initialDemoPresets />);
     const designerTab = screen.getByTestId('wf.view-tab.designer');
     const acTab = screen.getByTestId('wf.view-tab.approval-center');
     expect(designerTab.getAttribute('aria-selected')).toBe('true');
@@ -244,7 +244,7 @@ function setupRbacFetchMock(options: { forbidSave?: boolean; forbidRun?: boolean
 describe('票 18 E：RBAC 只读控制与统一身份头', () => {
   it('finance_lead 无 edit 只读、所有后端请求（含 SSE、保存/运行、validate）携带身份头', async () => {
     const calls = setupRbacFetchMock();
-    render(<App />);
+    render(<App initialDemoPresets />);
 
     fireEvent.change(screen.getByTestId('wf.identity.preset'), { target: { value: 'finance_lead' } });
 
@@ -280,7 +280,7 @@ describe('票 18 E：RBAC 只读控制与统一身份头', () => {
 
   it('viewer 全禁用试运行/编辑/发布，editor 可编辑试运行但禁发布，403 中文错误可见，自定义身份生效', async () => {
     const calls = setupRbacFetchMock({ forbidSave: true });
-    render(<App />);
+    render(<App initialDemoPresets />);
 
     fireEvent.change(screen.getByTestId('wf.identity.preset'), { target: { value: 'viewer' } });
     await waitFor(() => {
@@ -320,7 +320,7 @@ describe('票 18 E：RBAC 只读控制与统一身份头', () => {
 
   it('无 run/edit 权限角色试运行被禁用；后端 403 在试运行错误区显示中文', async () => {
     setupRbacFetchMock({ forbidRun: true });
-    render(<App />);
+    render(<App initialDemoPresets />);
 
     fireEvent.change(screen.getByTestId('wf.identity.preset'), { target: { value: 'viewer' } });
     await waitFor(() => {

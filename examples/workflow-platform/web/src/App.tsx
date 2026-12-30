@@ -37,7 +37,7 @@ import {
 import { SubgraphInspector } from './subgraph-editor';
 import { IDENTITY_PRESETS, buildIdentitySelection, createAuthFetch } from './identity';
 import { ALL_PERMISSION_NAMES } from './identity';
-import { defaultRegistryCatalog, roleOptionsFromCatalog } from './registry-catalog';
+import { defaultRegistryCatalog, filterNonInvoicePresets, roleOptionsFromCatalog } from './registry-catalog';
 import {
   FALLBACK_BUSINESS_TEMPLATES,
   isBusinessTemplateKey,
@@ -83,6 +83,7 @@ import {
   INVOICE_IR,
   PARALLEL_INVOICE_IR,
 } from './templates/invoice';
+import { GENERIC_APPROVAL_IR } from './templates/generic';
 import {
   bindingGroupForType,
   cloneJson,
@@ -111,10 +112,58 @@ import type {
   WorkflowIR,
   WorkflowVersion,
 } from './types/workflow-ir';
+import '@flowgram.ai/free-layout-editor/index.css';
 import './styles.css';
 
 const INITIAL_TEMPLATE: WorkflowIR = cloneJson(CONDITION_INVOICE_IR);
-const INITIAL_CANVAS: WorkflowJSON = toCanvasJSON(INITIAL_TEMPLATE);
+const GENERIC_TEMPLATE_KEY = GENERIC_APPROVAL_IR.workflow_id;
+const GENERIC_GUIDE_TEXT =
+  '通用起步模板：填写「事项标题」与「涉及金额」后点试运行。金额 ≥ 10000 时进入「负责人审批」（部门经理 dept_manager），低于 1 万自动通过；可在画布上增删或替换任意节点。';
+const LEGACY_DEMO_OPTION_LIST: Array<{ value: string; label: string }> = [
+  { value: 'invoice_condition', label: '条件分支审核（含金额分级）' },
+  { value: 'invoice_minimal', label: '最小线性模板' },
+  { value: 'invoice_approval', label: '发票人工审批（含通过/驳回）' },
+  { value: 'invoice_parallel', label: '并行审核（并行开始/汇合）' },
+];
+
+const PALETTE_SHORT_LABEL: Record<string, string> = {
+  subgraph: '子流程引用',
+};
+
+const PALETTE_SHORT_DESC: Record<string, string> = {
+  agent: '大模型处理任务',
+  tool: '调用业务接口',
+  assign: '拼装输出字段',
+  condition: '按条件分流',
+  approval: '等人审批放行',
+  parallel_fork: '扇出并行分支',
+  parallel_join: '等待分支汇合',
+  subgraph: '引用已发布流程',
+  end: '输出最终结果',
+};
+
+const PALETTE_ICONS: Record<string, string> = {
+  agent: 'M12 3v3M8 6h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2ZM9 12h.01M15 12h.01M9 16h6',
+  tool: 'M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.4-.6-.6-2.4 2.5-2.5Z',
+  assign: 'M4 7h6M4 12h6M4 17h6M14 7h6M14 12h6M14 17h4',
+  condition: 'M6 3v12M6 7h7l4 4-4 4H6',
+  approval: 'M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6l7-3ZM9 12l2 2 4-4',
+  parallel_fork: 'M4 12h4m0 0c4 0 4-7 8-7h4m-12 7c4 0 4 7 8 7h4m-6-10 3-3-3-3m3 13 3 3-3 3',
+  parallel_join: 'M20 12h-4m0 0c-4 0-4-7-8-7H4m12 7c-4 0-4 7-8 7H4m6-13L7 5l3-3M7 16l-3 3 3 3',
+  subgraph: 'M4 5h6v6H4zM14 13h6v6h-6zM10 8h4a3 3 0 0 1 3 3v2M7 11v5a3 3 0 0 0 3 3h4',
+  end: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM9 9h6v6H9z',
+};
+
+function resolveInitialDemoPresets(prop?: boolean): boolean {
+  if (typeof prop === 'boolean') {
+    return prop;
+  }
+  try {
+    return new URLSearchParams(window.location.search).get('demo') === '1';
+  } catch {
+    return false;
+  }
+}
 
 function mergeInterruptTodos(prev: ApprovalInterrupt[], incoming: ApprovalInterrupt[]): ApprovalInterrupt[] {
   const byId = new Map<string, ApprovalInterrupt>();
@@ -145,6 +194,7 @@ const TRIAL_FIELD_DEFAULT_TEXT: Record<string, string> = {
   contract_no: 'HT-2026-001',
   expense_no: 'BX-2026-001',
   applicant: '张三',
+  request_title: '团队办公用品采购申请',
 };
 
 function trialInputFields(schema: Record<string, unknown> | undefined): TrialInputField[] {
@@ -169,13 +219,24 @@ function defaultTrialFieldText(field: TrialInputField): string {
   return field.type === 'number' || field.type === 'integer' ? '0' : '';
 }
 
-/** 工作台首屏：条件分支自由布局 + 支配上游变量选择 + 中文校验定位 + 试运行蓝→绿与路径高亮。 */
-export function App() {
+export interface AppProps {
+  /** 开启内置演示样例（包含历史发票演示模板/助手/工具），默认关闭。 */
+  initialDemoPresets?: boolean;
+}
+
+/** 工作台首屏：通用起步流程 + 左侧可视化节点库 + 右侧属性配置 + 试运行与发布。 */
+export function App({ initialDemoPresets }: AppProps = {}) {
   const ctxRef = useRef<FreeLayoutPluginContext | null>(null);
-  const [ir, setIr] = useState<WorkflowIR>(() => cloneJson(INITIAL_TEMPLATE));
-  const [selectedNodeId, setSelectedNodeId] = useState<string>('verify_invoice');
+  const initialDemoRef = useRef<boolean>(resolveInitialDemoPresets(initialDemoPresets));
+  const initialTemplateRef = useRef<WorkflowIR>(cloneJson(initialDemoRef.current ? INITIAL_TEMPLATE : GENERIC_APPROVAL_IR));
+  const [showDemoPresets, setShowDemoPresets] = useState<boolean>(initialDemoRef.current);
+  const [ir, setIr] = useState<WorkflowIR>(() => cloneJson(initialTemplateRef.current));
+  const [selectedNodeId, setSelectedNodeId] = useState<string>(() => (initialDemoRef.current ? 'verify_invoice' : 'amount_check'));
   const [rejectInfo, setRejectInfo] = useState<LineRejectInfo | null>(null);
-  const [inputText, setInputText] = useState<Record<string, string>>(() => ({ ...DEFAULT_RUN_INPUT_TEXT }));
+  const [inputText, setInputText] = useState<Record<string, string>>(() => ({
+    ...DEFAULT_RUN_INPUT_TEXT,
+    request_title: '团队办公用品采购申请',
+  }));
   const trialFields = trialInputFields(ir.input_schema);
   useEffect(() => {
     setInputText((prev) => {
@@ -202,7 +263,7 @@ export function App() {
   const [validationSummary, setValidationSummary] = useState<string>('');
   const [highlightedFieldPath, setHighlightedFieldPath] = useState<string | null>(null);
   const [serverCatalog, setServerCatalog] = useState<Record<string, VariableOption[]> | undefined>(undefined);
-  const [initialCanvas, setInitialCanvas] = useState<WorkflowJSON>(INITIAL_CANVAS);
+  const [initialCanvas, setInitialCanvas] = useState<WorkflowJSON>(() => toCanvasJSON(initialTemplateRef.current));
   const [canvasKey, setCanvasKey] = useState<number>(0);
   const [todos, setTodos] = useState<ApprovalInterrupt[]>([]);
   const [draftStatus, setDraftStatus] = useState<string>('');
@@ -222,7 +283,11 @@ export function App() {
   const [validationModalOpen, setValidationModalOpen] = useState<boolean>(false);
   const [validationValid, setValidationValid] = useState<boolean>(false);
   const [runModeText, setRunModeText] = useState<string>('');
-  const [catalog, setCatalog] = useState<RegistryCatalog>(() => defaultRegistryCatalog());
+  const [fullCatalog, setFullCatalog] = useState<RegistryCatalog>(() => defaultRegistryCatalog());
+  const catalog = useMemo<RegistryCatalog>(
+    () => (showDemoPresets ? fullCatalog : filterNonInvoicePresets(fullCatalog)),
+    [fullCatalog, showDemoPresets],
+  );
   const [highlightedIssueKey, setHighlightedIssueKey] = useState<string | null>(null);
   const [historyTick, setHistoryTick] = useState<number>(0);
   const [libraryType, setLibraryType] = useState<string>('agent');
@@ -237,7 +302,7 @@ export function App() {
   const sseOpenRef = useRef<boolean>(false);
   const sseAbortRef = useRef<AbortController | null>(null);
   const waitingApprovalRef = useRef<boolean>(false);
-  const lastSnapshotRef = useRef<WorkflowIR>(cloneJson(INITIAL_TEMPLATE));
+  const lastSnapshotRef = useRef<WorkflowIR>(cloneJson(initialTemplateRef.current));
   const undoStackRef = useRef<WorkflowIR[]>([]);
   const redoStackRef = useRef<WorkflowIR[]>([]);
   const restoringRef = useRef<boolean>(true);
@@ -314,6 +379,30 @@ export function App() {
     };
   }, []);
 
+  const prevActiveViewRef = useRef<string>(activeView);
+  useEffect(() => {
+    if (prevActiveViewRef.current === activeView) {
+      return;
+    }
+    prevActiveViewRef.current = activeView;
+    if (activeView !== 'designer') {
+      return;
+    }
+    let cancelled = false;
+    listInterruptTodos(DEFAULT_API_BASE, 'pending', authFetch)
+      .then((items) => {
+        if (!cancelled && Array.isArray(items)) {
+          setTodos(items);
+        }
+      })
+      .catch(() => {
+        // Keep current list when refresh fails.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeView, authFetch]);
+
   useEffect(() => {
     restoringRef.current = false;
   }, [canvasKey]);
@@ -323,7 +412,7 @@ export function App() {
     fetchRegistryCatalog(DEFAULT_API_BASE, authFetch)
       .then((next) => {
         if (!cancelled) {
-          setCatalog(next);
+          setFullCatalog(next);
         }
       })
       .catch(() => {
@@ -831,6 +920,10 @@ export function App() {
   };
 
   const handleTemplateChange = (templateId: string) => {
+    if (templateId === GENERIC_TEMPLATE_KEY) {
+      applyTemplateToCanvas(cloneJson(GENERIC_APPROVAL_IR));
+      return;
+    }
     if (isBusinessTemplateKey(templateId)) {
       const business = businessTemplates.find(
         (item) => item.key === templateId || item.workflow_id === templateId,
@@ -1412,6 +1505,28 @@ export function App() {
     [nodeStates, selectedNode],
   );
 
+  useEffect(() => {
+    if (activeView !== 'designer') {
+      return undefined;
+    }
+    const timer = window.setTimeout(() => {
+      const host = document.querySelector<HTMLElement>('.wf-canvas');
+      if (!host || host.clientWidth < 200 || host.clientHeight < 200) {
+        return;
+      }
+      void ctxRef.current?.tools.fitView().catch(() => undefined);
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [canvasKey, activeView]);
+
+  const templateOptionList = [
+    { value: GENERIC_TEMPLATE_KEY, label: '通用事项审批' },
+    ...(showDemoPresets ? LEGACY_DEMO_OPTION_LIST : []),
+    ...businessTemplates
+      .filter((item) => isBusinessTemplateKey(item.key))
+      .map((item) => ({ value: item.key, label: item.title })),
+  ];
+
   return (
     <div className="wf-app">
       <div className="wf-topbar">
@@ -1447,7 +1562,17 @@ export function App() {
             动态工作流
           </button>
         </div>
-        <div className="wf-identity-bar">
+        <div className="wf-topbar-right">
+          <label className="wf-demo-switch" title="开启后显示全部内置演示模板、助手与工具">
+            <input
+              type="checkbox"
+              data-testid="wf.demo-presets.toggle"
+              checked={showDemoPresets}
+              onChange={(event) => setShowDemoPresets(event.target.checked)}
+            />
+            <span>内置演示样例</span>
+          </label>
+          <div className="wf-identity-bar">
           <label className="wf-input-item">
             当前身份
             <select
@@ -1483,10 +1608,14 @@ export function App() {
               />
             </>
           ) : null}
-          <span className="wf-identity-current" data-testid="wf.identity.current">
-            {meInfo?.user_id ?? identity.userId} · 角色:{' '}
-            {(meInfo?.roles ?? identity.roles).join(', ') || '本地默认'} · 权限: {permissions.join(', ') || '无'}
+          <span
+            className="wf-identity-current"
+            data-testid="wf.identity.current"
+            title={`权限明细: ${permissions.join(', ') || '无'}`}
+          >
+            {meInfo?.user_id ?? identity.userId} · 角色 {(meInfo?.roles ?? identity.roles).join(', ') || '本地默认'} · 权限 {permissions.length} 项
           </span>
+          </div>
         </div>
       </div>
       {activeView === 'approval-center' ? (
@@ -1504,301 +1633,189 @@ export function App() {
       ) : (
       <div className="wf-designer-view" data-testid="wf.designer.view">
       <div className="wf-toolbar">
-        <span className="wf-toolbar-title">工作流工作台 · {ir.title}</span>
-        <label className="wf-input-item">
-          模板
-          <select
-            aria-label="选择工作流模板"
-            data-testid="wf.template.select"
-            value={
-              ir.workflow_id === 'invoice_minimal' ||
-              ir.workflow_id === 'invoice_condition' ||
-              ir.workflow_id === 'invoice_approval' ||
-              ir.workflow_id === 'invoice_parallel' ||
-              businessTemplates.some(
-                (item) => item.key === ir.workflow_id || item.workflow_id === ir.workflow_id,
-              )
-                ? ir.workflow_id
-                : 'invoice_condition'
-            }
-            onChange={(e) => handleTemplateChange(e.target.value)}
-          >
-            <option value="invoice_condition">条件分支审核（含金额分级）</option>
-            <option value="invoice_minimal">最小线性模板</option>
-            <option value="invoice_approval">发票人工审批（含通过/驳回）</option>
-            <option value="invoice_parallel">并行审核（并行开始/汇合）</option>
-            {businessTemplates
-              .filter((item) => isBusinessTemplateKey(item.key))
-              .map((item) => (
-                <option key={item.key} value={item.key}>
-                  {item.title}
-                </option>
-              ))}
-          </select>
-        </label>
-        {(() => {
-          const guideItem = businessTemplates.find(
-            (item) => item.key === ir.workflow_id || item.workflow_id === ir.workflow_id,
-          );
-          const guideText = guideItem?.operation_guide_zh || guideItem?.description_zh;
-          return guideText ? (
-            <div className="wf-template-guide" data-testid="wf.template.guide" style={{ maxWidth: 560, fontSize: 12, lineHeight: 1.5 }}>
-              {guideText}
-            </div>
-          ) : null;
-        })()}
-        <button
-          type="button"
-          className="wf-btn"
-          data-testid="wf.approval.template-button"
-          onClick={() => handleTemplateChange('invoice_approval')}
-        >
-          加载发票审批模板
-        </button>
-        <button
-          type="button"
-          className="wf-btn"
-          data-testid="wf.parallel.template-button"
-          onClick={() => handleTemplateChange('invoice_parallel')}
-        >
-          加载并行审核模板
-        </button>
-        <button
-          type="button"
-          className="wf-btn"
-          data-testid="wf.undo.button"
-          disabled={readonly || !canUndo}
-          title="撤销 (Ctrl/Cmd+Z)"
-          onClick={performUndo}
-        >
-          撤销
-        </button>
-        <button
-          type="button"
-          className="wf-btn"
-          data-testid="wf.redo.button"
-          disabled={readonly || !canRedo}
-          title="重做 (Shift+Ctrl/Cmd+Z)"
-          onClick={performRedo}
-        >
-          重做
-        </button>
-        <label className="wf-input-item">
-          节点库
-          <select
-            aria-label="选择要添加的节点类型"
-            data-testid="wf.node.library.select"
-            value={libraryType}
-            disabled={readonly}
-            onChange={(e) => setLibraryType(e.target.value)}
-          >
-            {ADDABLE_NODE_TYPES.map((item) => (
-              <option key={item.type} value={item.type}>
-                {item.label}
-              </option>
-            ))}
-          </select>
-        </label>
-        <button
-          type="button"
-          className="wf-btn"
-          data-testid="wf.node.library.add"
-          disabled={readonly}
-          onClick={() => handleAddNode(libraryType)}
-        >
-          添加节点
-        </button>
-        <button
-          type="button"
-          className="wf-btn"
-          data-testid="wf.parallel.add-fork"
-          disabled={readonly}
-          onClick={() => handleAddNode('parallel_fork')}
-        >
-          添加并行开始
-        </button>
-        <button
-          type="button"
-          className="wf-btn"
-          data-testid="wf.parallel.add-join"
-          disabled={readonly}
-          onClick={() => handleAddNode('parallel_join')}
-        >
-          添加并行汇合
-        </button>
-        <button
-          type="button"
-          className="wf-btn"
-          data-testid="wf.approval.add-node"
-          disabled={readonly}
-          onClick={() => handleAddNode('approval')}
-        >
-          添加审批节点
-        </button>
-        <label className="wf-input-item">
-          已发布子流程
-          <select
-            aria-label="选择要插入的已发布子流程"
-            data-testid="wf.subgraph.module-select"
-            value={subgraphModuleChoice}
-            disabled={readonly}
-            onChange={(event) => setSubgraphModuleChoice(event.target.value)}
-          >
-            <option value="">请选择已发布子流程</option>
-            {publishedModules.map((item) => (
-              <option key={item.workflow_id} value={item.workflow_id}>
-                {item.title} ({item.workflow_id}) · 最新 {item.version_label || `v${item.version}`}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="wf-input-item">
-          固定版本
-          <select
-            aria-label="选择插入子流程的固定版本"
-            data-testid="wf.subgraph.insert-version"
-            value={subgraphInsertPin}
-            disabled={readonly || !subgraphModuleChoice}
-            onChange={(event) => setSubgraphInsertPin(event.target.value)}
-          >
-            {!insertVersions.some((item) => !item.deprecated && String(item.version) === subgraphInsertPin) && subgraphInsertPin ? (
-              <option value={subgraphInsertPin}>v{subgraphInsertPin}</option>
+        <div className="wf-toolbar-row wf-toolbar-main-row">
+          <div className="wf-toolbar-group">
+            <span className="wf-toolbar-title">{ir.title}</span>
+            <label className="wf-input-item">
+              模板
+              <select
+                aria-label="选择工作流模板"
+                data-testid="wf.template.select"
+                value={ir.workflow_id}
+                onChange={(e) => handleTemplateChange(e.target.value)}
+              >
+                {!templateOptionList.some((option) => option.value === ir.workflow_id) ? (
+                  <option value={ir.workflow_id}>{ir.title}</option>
+                ) : null}
+                {templateOptionList.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {showDemoPresets ? (
+              <>
+                <button
+                  type="button"
+                  className="wf-btn"
+                  data-testid="wf.approval.template-button"
+                  onClick={() => handleTemplateChange('invoice_approval')}
+                >
+                  加载发票审批模板
+                </button>
+                <button
+                  type="button"
+                  className="wf-btn"
+                  data-testid="wf.parallel.template-button"
+                  onClick={() => handleTemplateChange('invoice_parallel')}
+                >
+                  加载并行审核模板
+                </button>
+              </>
             ) : null}
-            {insertVersions
-              .filter((item) => !item.deprecated)
-              .map((item) => (
-                <option key={item.version} value={item.version}>
-                  v{item.version}
-                </option>
-              ))}
-          </select>
-        </label>
-        <button
-          type="button"
-          className="wf-btn"
-          data-testid="wf.subgraph.insert-button"
-          disabled={readonly || !subgraphModuleChoice}
-          onClick={() => void handleInsertSubgraphFromModule()}
-        >
-          从已发布子流程插入
-        </button>
-        <button
-          type="button"
-          className="wf-btn"
-          data-testid="wf.draft.save"
-          disabled={readonly}
-          onClick={() => void handleSaveDraft()}
-        >
-          保存草稿
-        </button>
-        <span className="wf-draft-revision" data-testid="wf.draft.revision">
-          {draftRevision !== null ? `revision ${draftRevision}` : 'revision 未加载'}
-        </span>
-        <button
-          type="button"
-          className="wf-btn"
-          data-testid="wf.draft.load"
-          onClick={() => void handleLoadDraft()}
-        >
-          加载草稿
-        </button>
-        {trialFields.map((field) => (
-          <label key={field.name} className="wf-input-item">
-            {field.title}
-            {field.required ? ' *' : ''}
-            <input
-              aria-label={`试运行${field.title}`}
-              type={field.type === 'number' || field.type === 'integer' ? 'number' : 'text'}
-              inputMode={field.type === 'number' || field.type === 'integer' ? 'decimal' : undefined}
-              data-testid={`wf.input.${field.name}`}
-              value={inputText[field.name] ?? ''}
-              onChange={(e) => setInputText((prev) => ({ ...prev, [field.name]: e.target.value }))}
-            />
-          </label>
-        ))}
-        <button
-          type="button"
-          className="wf-btn wf-btn-primary"
-          data-testid="wf.run.button"
-          disabled={isRunning || !canTrialRun}
-          title={!canTrialRun ? '当前角色无 run 或 edit 权限，不可试运行' : undefined}
-          onClick={() => void handleTrialRun()}
-        >
-          {isRunning ? '运行中…' : '试运行'}
-        </button>
-        <button
-          type="button"
-          className="wf-btn"
-          data-testid="wf.cancel.button"
-          disabled={!canCancelRun}
-          onClick={() => void handleCancelRun()}
-        >
-          取消运行
-        </button>
-        <button
-          type="button"
-          className="wf-btn"
-          data-testid="wf.validate.button"
-          onClick={() => void handleValidate()}
-        >
-          检查流程
-        </button>
-        <span className="wf-run-status" data-testid="wf.run.status">
-          {runStatusText}
-        </span>
-        {runModeText ? (
-          <span className="wf-run-mode-badge" data-testid="wf.run.mode-badge">
-            {runModeText}
-          </span>
-        ) : null}
-        <span className="wf-reject-reason" data-testid="wf.reject-reason">
-          {rejectInfo?.reason ?? ''}
-        </span>
-        <span className="wf-draft-status" data-testid="wf.draft.status">
-          {draftStatus}
-        </span>
-        <div className="wf-toolbar-publish-group">
-          <label className="wf-input-item">
-            已发布版本
-            <select
-              aria-label="选择已发布版本"
-              data-testid="wf.version.select"
-              value={selectedVersion}
-              onChange={(event) => handleVersionChange(event.target.value)}
+          </div>
+          <div className="wf-toolbar-group">
+            <button
+              type="button"
+              className="wf-btn"
+              data-testid="wf.draft.save"
+              disabled={readonly}
+              onClick={() => void handleSaveDraft()}
             >
-              <option value="">当前草稿 (revision {draftRevision ?? '-'})</option>
-              {mapVersionOptions(versions).map((option) => (
-                <option key={option.value} value={option.value}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <button
-            type="button"
-            className="wf-btn wf-btn-small"
-            data-testid="wf.version.refresh"
-            onClick={() => void refreshVersions(ir.workflow_id)}
-          >
-            刷新
-          </button>
-          <button
-            type="button"
-            className="wf-btn wf-btn-publish"
-            data-testid="wf.publish.button"
-            disabled={readonly || !canPublish}
-            title={!canPublish ? '当前角色无 publish 权限，不可发布上线' : undefined}
-            onClick={handleOpenPublish}
-          >
-            发布上线
-          </button>
-          {versionStatus ? (
-            <span className="wf-version-status" data-testid="wf.version.status">
-              {versionStatus}
+              保存草稿
+            </button>
+            <button
+              type="button"
+              className="wf-btn"
+              data-testid="wf.draft.load"
+              onClick={() => void handleLoadDraft()}
+            >
+              加载草稿
+            </button>
+            <span className="wf-draft-revision" data-testid="wf.draft.revision">
+              {draftRevision !== null ? `revision ${draftRevision}` : 'revision 未加载'}
             </span>
-          ) : null}
+            <span className="wf-draft-status" data-testid="wf.draft.status">
+              {draftStatus}
+            </span>
+          </div>
+          <div className="wf-toolbar-publish-group">
+            <label className="wf-input-item">
+              已发布版本
+              <select
+                aria-label="选择已发布版本"
+                data-testid="wf.version.select"
+                value={selectedVersion}
+                onChange={(event) => handleVersionChange(event.target.value)}
+              >
+                <option value="">当前草稿 (revision {draftRevision ?? '-'})</option>
+                {mapVersionOptions(versions).map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              className="wf-btn wf-btn-small"
+              data-testid="wf.version.refresh"
+              onClick={() => void refreshVersions(ir.workflow_id)}
+            >
+              刷新
+            </button>
+            <button
+              type="button"
+              className="wf-btn wf-btn-publish"
+              data-testid="wf.publish.button"
+              disabled={readonly || !canPublish}
+              title={!canPublish ? '当前角色无 publish 权限，不可发布上线' : undefined}
+              onClick={handleOpenPublish}
+            >
+              发布上线
+            </button>
+            {versionStatus ? (
+              <span className="wf-version-status" data-testid="wf.version.status">
+                {versionStatus}
+              </span>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="wf-toolbar-row">
+          <div className="wf-toolbar-group wf-trial-group">
+            <span className="wf-trial-tag">试运行输入</span>
+            {trialFields.map((field) => (
+              <label key={field.name} className="wf-input-item">
+                {field.title}
+                {field.required ? ' *' : ''}
+                <input
+                  aria-label={`试运行${field.title}`}
+                  type={field.type === 'number' || field.type === 'integer' ? 'number' : 'text'}
+                  inputMode={field.type === 'number' || field.type === 'integer' ? 'decimal' : undefined}
+                  data-testid={`wf.input.${field.name}`}
+                  value={inputText[field.name] ?? ''}
+                  onChange={(e) => setInputText((prev) => ({ ...prev, [field.name]: e.target.value }))}
+                />
+              </label>
+            ))}
+            <button
+              type="button"
+              className="wf-btn wf-btn-primary"
+              data-testid="wf.run.button"
+              disabled={isRunning || !canTrialRun}
+              title={!canTrialRun ? '当前角色无 run 或 edit 权限，不可试运行' : undefined}
+              onClick={() => void handleTrialRun()}
+            >
+              {isRunning ? '运行中…' : '试运行'}
+            </button>
+            <button
+              type="button"
+              className="wf-btn"
+              data-testid="wf.cancel.button"
+              disabled={!canCancelRun}
+              onClick={() => void handleCancelRun()}
+            >
+              取消运行
+            </button>
+            <button
+              type="button"
+              className="wf-btn"
+              data-testid="wf.validate.button"
+              onClick={() => void handleValidate()}
+            >
+              检查流程
+            </button>
+            <span className="wf-run-status" data-testid="wf.run.status">
+              {runStatusText}
+            </span>
+            {runModeText ? (
+              <span className="wf-run-mode-badge" data-testid="wf.run.mode-badge">
+                {runModeText}
+              </span>
+            ) : null}
+            <span className="wf-reject-reason" data-testid="wf.reject-reason">
+              {rejectInfo?.reason ?? ''}
+            </span>
+          </div>
         </div>
       </div>
+
+      {(() => {
+        const guideItem = businessTemplates.find(
+          (item) => item.key === ir.workflow_id || item.workflow_id === ir.workflow_id,
+        );
+        const guideText =
+          guideItem?.operation_guide_zh ||
+          guideItem?.description_zh ||
+          (ir.workflow_id === GENERIC_TEMPLATE_KEY ? GENERIC_GUIDE_TEXT : undefined);
+        return guideText ? (
+          <div className="wf-template-guide" data-testid="wf.template.guide" title={guideText}>
+            <span className="wf-template-guide-text">{guideText}</span>
+          </div>
+        ) : null;
+      })()}
 
       {draftConflict ? (
         <div className="wf-conflict-banner" role="alert" data-testid="wf.draft.conflict">
@@ -1850,8 +1867,144 @@ export function App() {
       ) : null}
 
       <div className="wf-body">
+        <aside className="wf-palette" aria-label="节点库面板" data-testid="wf.palette">
+          <div className="wf-panel-title">节点库</div>
+          <p className="wf-palette-desc">点击卡片添加节点到画布</p>
+          <div className="wf-palette-quick">
+            <select
+              aria-label="选择要添加的节点类型"
+              data-testid="wf.node.library.select"
+              value={libraryType}
+              disabled={readonly}
+              onChange={(e) => setLibraryType(e.target.value)}
+            >
+              {ADDABLE_NODE_TYPES.map((item) => (
+                <option key={item.type} value={item.type}>
+                  {item.label}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="wf-btn wf-btn-small"
+              data-testid="wf.node.library.add"
+              disabled={readonly}
+              onClick={() => handleAddNode(libraryType)}
+            >
+              添加节点
+            </button>
+          </div>
+          <div className="wf-palette-grid">
+            {ADDABLE_NODE_TYPES.map((item) => {
+              const testId =
+                item.type === 'parallel_fork'
+                  ? 'wf.parallel.add-fork'
+                  : item.type === 'parallel_join'
+                    ? 'wf.parallel.add-join'
+                    : item.type === 'approval'
+                      ? 'wf.approval.add-node'
+                      : `wf.palette.add.${item.type}`;
+              return (
+                <button
+                  key={item.type}
+                  type="button"
+                  className={`wf-palette-card wf-palette-card--${item.type}`}
+                  data-testid={testId}
+                  data-node-type={item.type}
+                  title={item.description}
+                  disabled={readonly}
+                  onClick={() => handleAddNode(item.type)}
+                >
+                  <span className="wf-palette-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                      <path d={PALETTE_ICONS[item.type] ?? PALETTE_ICONS.assign} />
+                    </svg>
+                  </span>
+                  <span className="wf-palette-card-title">
+                    {PALETTE_SHORT_LABEL[item.type] ?? item.label}
+                  </span>
+                  <span className="wf-palette-card-sub">{PALETTE_SHORT_DESC[item.type] ?? ''}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="wf-palette-subflow">
+            <div className="wf-subsection-title">引用已发布子流程</div>
+            <label className="wf-field">
+              <span>已发布子流程</span>
+              <select
+                aria-label="选择要插入的已发布子流程"
+                data-testid="wf.subgraph.module-select"
+                value={subgraphModuleChoice}
+                disabled={readonly}
+                onChange={(event) => setSubgraphModuleChoice(event.target.value)}
+              >
+                <option value="">请选择已发布子流程</option>
+                {publishedModules.map((item) => (
+                  <option key={item.workflow_id} value={item.workflow_id}>
+                    {item.title} ({item.workflow_id}) · 最新 {item.version_label || `v${item.version}`}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="wf-field">
+              <span>固定版本</span>
+              <select
+                aria-label="选择插入子流程的固定版本"
+                data-testid="wf.subgraph.insert-version"
+                value={subgraphInsertPin}
+                disabled={readonly || !subgraphModuleChoice}
+                onChange={(event) => setSubgraphInsertPin(event.target.value)}
+              >
+                {!insertVersions.some((item) => !item.deprecated && String(item.version) === subgraphInsertPin) && subgraphInsertPin ? (
+                  <option value={subgraphInsertPin}>v{subgraphInsertPin}</option>
+                ) : null}
+                {insertVersions
+                  .filter((item) => !item.deprecated)
+                  .map((item) => (
+                    <option key={item.version} value={item.version}>
+                      v{item.version}
+                    </option>
+                  ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              className="wf-btn wf-palette-insert-btn"
+              data-testid="wf.subgraph.insert-button"
+              disabled={readonly || !subgraphModuleChoice}
+              onClick={() => void handleInsertSubgraphFromModule()}
+            >
+              从已发布子流程插入
+            </button>
+          </div>
+        </aside>
+
         <div className="wf-main-column">
           <div className="wf-canvas">
+            <div className="wf-canvas-top-tools">
+              <button
+                type="button"
+                className="wf-btn wf-btn-small"
+                data-testid="wf.undo.button"
+                disabled={readonly || !canUndo}
+                title="撤销 (Ctrl/Cmd+Z)"
+                onClick={performUndo}
+              >
+                撤销
+              </button>
+              <button
+                type="button"
+                className="wf-btn wf-btn-small"
+                data-testid="wf.redo.button"
+                disabled={readonly || !canRedo}
+                title="重做 (Shift+Ctrl/Cmd+Z)"
+                onClick={performRedo}
+              >
+                重做
+              </button>
+            </div>
             <NodeStatusContext.Provider value={statusContextValue}>
               <FreeLayoutEditor
                 key={canvasKey}
@@ -1867,6 +2020,19 @@ export function App() {
                 initialData={initialCanvas}
               />
             </NodeStatusContext.Provider>
+            <div className="wf-canvas-hud">
+              <span className="wf-canvas-tip">拖拽平移 · 滚轮缩放</span>
+              <button
+                type="button"
+                className="wf-canvas-fit-btn"
+                data-testid="wf.canvas.fit-view"
+                onClick={() => {
+                  void ctxRef.current?.tools.fitView();
+                }}
+              >
+                适应视图
+              </button>
+            </div>
           </div>
 
           <ApprovalTodoPanel todos={todos} onAction={handleResumeTodo} />
