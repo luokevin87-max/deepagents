@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import uuid
+from contextlib import suppress
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -271,6 +272,25 @@ def _sse_block_latency(block: str, last_seq: int, watermark: int, sse_latencies_
     return seq
 
 
+async def _trigger_resume_after_ready(
+    client: httpx.AsyncClient,
+    run_id: str,
+    interrupt_id: str,
+    ready_event: asyncio.Event,
+    trigger_delay: float,
+) -> None:
+    """Fire resume from a separate task once SSE is subscribed so reads never block on HTTP resume."""
+    await ready_event.wait()
+    if trigger_delay > 0:
+        await asyncio.sleep(trigger_delay)
+    resp = await client.post(
+        f"/api/v1/runs/{run_id}/interrupts/{interrupt_id}/resume",
+        json={"decision": "approve", "comment": "负载 SSE 测量触发"},
+        headers={"X-User-Role": "finance_lead"},
+    )
+    resp.raise_for_status()
+
+
 async def _measure_one_sse_stream(
     client: httpx.AsyncClient,
     run_id: str,
@@ -280,33 +300,38 @@ async def _measure_one_sse_stream(
     event_types: dict[str, int],
     trigger_delay: float = 0.0,
 ) -> None:
+    """Continuously drain SSE frames while a concurrent task triggers resume.
+
+    `/resume` waits for graph execution before returning; awaiting it inside the SSE
+    read loop would leave already-pushed frames unread in the socket buffer and
+    misattribute workflow execution time to SSE push latency.
+    """
     last_seq = watermark
-    ready = False
+    ready_event = asyncio.Event()
     async with asyncio.timeout(40):
-        async with client.stream("GET", f"/api/v1/runs/{run_id}/stream", headers={"Last-Event-ID": str(watermark)}) as stream:
-            if stream.status_code != _STATUS_OK:
-                msg = f"SSE 订阅失败 status={stream.status_code}"
-                raise RuntimeError(msg)
-            block_lines: list[str] = []
-            async for line in stream.aiter_lines():
-                if line != "":
-                    block_lines.append(line)
-                    continue
-                block = "\n".join(block_lines)
-                block_lines.clear()
-                if not ready:
-                    # First complete block (heartbeat or frame) proves server entered stream_events.
-                    ready = True
-                    if trigger_delay > 0:
-                        await asyncio.sleep(trigger_delay)
-                    resp = await client.post(
-                        f"/api/v1/runs/{run_id}/interrupts/{interrupt_id}/resume",
-                        json={"decision": "approve", "comment": "负载 SSE 测量触发"},
-                        headers={"X-User-Role": "finance_lead"},
-                    )
-                    resp.raise_for_status()
-                    continue
-                last_seq = _sse_block_latency(block, last_seq, watermark, latencies_ms, event_types)
+        trigger_task = asyncio.create_task(_trigger_resume_after_ready(client, run_id, interrupt_id, ready_event, trigger_delay))
+        try:
+            async with client.stream("GET", f"/api/v1/runs/{run_id}/stream", headers={"Last-Event-ID": str(watermark)}) as stream:
+                if stream.status_code != _STATUS_OK:
+                    msg = f"SSE 订阅失败 status={stream.status_code}"
+                    raise RuntimeError(msg)
+                block_lines: list[str] = []
+                async for line in stream.aiter_lines():
+                    if line != "":
+                        block_lines.append(line)
+                        continue
+                    block = "\n".join(block_lines)
+                    block_lines.clear()
+                    if not ready_event.is_set():
+                        ready_event.set()
+                        continue
+                    last_seq = _sse_block_latency(block, last_seq, watermark, latencies_ms, event_types)
+            await trigger_task
+        finally:
+            if not trigger_task.done():
+                trigger_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await trigger_task
 
 
 def _max_event_seqs(dsn: str, run_ids: list[str]) -> dict[str, int]:
@@ -319,21 +344,24 @@ def _max_event_seqs(dsn: str, run_ids: list[str]) -> dict[str, int]:
 
 
 async def _measure_sse_phase(client: httpx.AsyncClient, dsn: str, prefix: str, count: int, *, stagger_seconds: float = 0.12) -> dict[str, Any]:
+    """Measure real-time SSE push latency across all `count` concurrently subscribed runs."""
     pairs = await _start_approval_runs(client, f"{prefix}_sse", count)
     run_ids = [rid for rid, _ in pairs]
     watermarks = await asyncio.to_thread(_max_event_seqs, dsn, run_ids)
     latencies: list[float] = []
     event_types: dict[str, int] = {}
-    semaphore = asyncio.Semaphore(20)
-
-    async def _guarded(idx: int, rid: str, iid: str) -> None:
-        async with semaphore:
-            await _measure_one_sse_stream(client, rid, iid, watermarks.get(rid, 0), latencies, event_types, trigger_delay=idx * stagger_seconds)
-
-    await asyncio.gather(*(_guarded(idx, rid, iid) for idx, (rid, iid) in enumerate(pairs)))
+    await asyncio.gather(
+        *(
+            _measure_one_sse_stream(client, rid, iid, watermarks.get(rid, 0), latencies, event_types, trigger_delay=idx * stagger_seconds)
+            for idx, (rid, iid) in enumerate(pairs)
+        )
+    )
     summary = latency_summary(latencies, 0)
     summary["event_types"] = event_types
-    summary["replay_watermark_policy_zh"] = "订阅使用 Last-Event-ID=订阅前 max(seq), 仅统计订阅建立后 seq>watermark 的实时事件帧"
+    summary["replay_watermark_policy_zh"] = (
+        "订阅使用 Last-Event-ID=订阅前 max(seq); resume 在独立并发 task 触发不阻塞读流, "
+        "客户端持续读取流并仅统计 seq>watermark 的实时帧 (envelope.ts 到客户端收帧耗时)"
+    )
     return summary
 
 
