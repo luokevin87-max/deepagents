@@ -5,6 +5,7 @@ import { createAgentDraft, getAgent, getAgentDraft, saveAgentDraft } from '../ap
 import type { AgentDraft, AgentSpec, SpecIssue } from '../types';
 import { AgentStatusBadges, RiskBadge } from './agent-badges';
 import { AgentForm } from './agent-form';
+import { AgentDraftBindingsPanel } from './agent-bindings-editor';
 
 export interface AgentDetailPageProps {
   agentId: string;
@@ -24,8 +25,7 @@ const TABS: Array<{ key: DetailTab; label: string; testId: string }> = [
   { key: 'chat', label: '测试对话', testId: 'pa.agent.tab.chat' },
 ];
 
-const SKELETON_COPY: Record<Exclude<DetailTab, 'config' | 'chat'>, { title: string; body: string }> = {
-  bindings: { title: '工具与技能绑定', body: '绑定平台工具版本与技能包 pin 将在工具与技能模块接入后开放，当前请先在配置标签完善基础草稿。' },
+const SKELETON_COPY: Record<Exclude<DetailTab, 'config' | 'chat' | 'bindings'>, { title: string; body: string }> = {
   memory: { title: '记忆与护栏策略', body: '记忆注入预算、场景记忆开关与人工审批节点配置将在后续版本开放；护栏限额已在配置表单中生效。' },
   versions: { title: '版本记录', body: '发布后的不可变版本快照与灰度/生产生命周期记录将在发布模块接入后展示。' },
 };
@@ -65,6 +65,7 @@ export function AgentDetailPage({ agentId, authFetch, permissions, onBack, onNav
   const [issues, setIssues] = useState<SpecIssue[]>([]);
   const [conflict, setConflict] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [formResetTick, setFormResetTick] = useState(0);
   const canEdit = permissions.includes('edit');
 
   useEffect(() => {
@@ -153,6 +154,7 @@ export function AgentDetailPage({ agentId, authFetch, permissions, onBack, onNav
       }));
       setTitle(draft.spec.title || agentId);
       setConflict(null);
+      setFormResetTick((n) => n + 1);
       setFormError(null);
       setIssues([]);
       setErrorBanner(null);
@@ -228,6 +230,7 @@ export function AgentDetailPage({ agentId, authFetch, permissions, onBack, onNav
           <>
             <div className="pa-tab-pane" hidden={activeTab !== 'config'}>
               <AgentForm
+                key={`${agentId}:${formResetTick}`}
                 mode="edit"
                 initialSpec={loaded.formSpec}
                 expectedRevision={loaded.revision}
@@ -239,13 +242,25 @@ export function AgentDetailPage({ agentId, authFetch, permissions, onBack, onNav
                 }}
                 externalIssues={issues}
                 externalError={formError}
+                authFetch={authFetch}
+                bindingsVisible={activeTab === 'config'}
               />
             </div>
             <div className="pa-tab-pane" hidden={activeTab !== 'bindings'}>
-              <div className="pa-info-card">
-                <h3>{SKELETON_COPY.bindings.title}</h3>
-                <p>{SKELETON_COPY.bindings.body}</p>
-              </div>
+              {activeTab === 'bindings' ? (
+              <AgentDraftBindingsPanel
+                agentId={agentId}
+                initialSpec={loaded.formSpec}
+                revision={loaded.revision}
+                hasDraft={loaded.hasDraft}
+                readonly={!canEdit}
+                authFetch={authFetch}
+                onSaved={(spec, rev) => {
+                  setLoaded((prev) => (prev ? { ...prev, formSpec: spec, revision: rev, hasDraft: true } : prev));
+                  setNotice(`绑定已保存（revision ${rev}）`);
+                }}
+              />
+              ) : null}
             </div>
             <div className="pa-tab-pane" hidden={activeTab !== 'memory'}>
               <div className="pa-info-card">

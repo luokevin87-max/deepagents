@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import type { AgentDraft, AgentSpec, SpecIssue } from '../types';
+import type { AgentDraft, AgentSpec, SkillBinding, SpecIssue, ToolBinding } from '../types';
+import { AgentBindingsEditor } from './agent-bindings-editor';
 
 const AGENT_ID_RE = /^[a-z][a-z0-9_-]{1,63}$/;
 
@@ -14,6 +15,8 @@ export interface AgentFormProps {
   onCancel?: () => void;
   externalIssues?: SpecIssue[];
   externalError?: string | null;
+  authFetch?: typeof fetch;
+  bindingsVisible?: boolean;
 }
 
 interface FormFields {
@@ -99,11 +102,19 @@ export function AgentForm(props: AgentFormProps) {
   const { mode, initialSpec, expectedRevision, readonly = false, busy = false } = props;
   const [fields, setFields] = useState<FormFields>(() => fieldsFromSpec(initialSpec));
   const [localErrors, setLocalErrors] = useState<Record<string, string>>({});
+  const [tools, setTools] = useState<ToolBinding[]>(() => initialSpec.tools ?? []);
+  const [skills, setSkills] = useState<SkillBinding[]>(() => initialSpec.skills ?? []);
+
+  const baseFingerprint = JSON.stringify(fieldsFromSpec(initialSpec));
+  useEffect(() => {
+    setFields(JSON.parse(baseFingerprint) as FormFields);
+    setLocalErrors({});
+  }, [baseFingerprint, mode]);
 
   useEffect(() => {
-    setFields(fieldsFromSpec(initialSpec));
-    setLocalErrors({});
-  }, [initialSpec, mode]);
+    setTools(initialSpec.tools ?? []);
+    setSkills(initialSpec.skills ?? []);
+  }, [initialSpec.tools, initialSpec.skills]);
 
   const externalErrors = issuesToErrors(props.externalIssues);
   const errors: Record<string, string> = { ...externalErrors, ...localErrors };
@@ -132,6 +143,8 @@ export function AgentForm(props: AgentFormProps) {
       model_call_run_limit: Math.max(1, Number(fields.model_call_run_limit) || 10),
       tool_call_run_limit: Math.max(1, Number(fields.tool_call_run_limit) || 20),
       no_progress_threshold: Math.max(0, Number(fields.no_progress_threshold) || 0),
+      tools,
+      skills,
     };
     delete next.eval_status;
     return next;
@@ -279,6 +292,19 @@ export function AgentForm(props: AgentFormProps) {
           {LIMIT_INPUTS.map((item) => renderInput(item))}
         </div>
       </section>
+
+      {props.bindingsVisible !== false ? (
+        <section className="pa-form-section" data-testid="pa.agent.bindings-section">
+          <h3 className="pa-form-section-title">工具与技能挂载</h3>
+          <AgentBindingsEditor
+            tools={tools}
+            skills={skills}
+            onChange={(t, s) => { setTools(t); setSkills(s); }}
+            readonly={readonly}
+            authFetch={props.authFetch}
+          />
+        </section>
+      ) : null}
 
       <div className="pa-form-actions">
         <button
