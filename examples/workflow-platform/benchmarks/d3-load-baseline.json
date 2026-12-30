@@ -1,6 +1,6 @@
 {
-  "git_sha": "0c12ebba6fc11113aa3b584b7a1249215cb5db67",
-  "timestamp": "2026-12-29T09:47:14.473594+00:00",
+  "git_sha": "b8ad08057ad38ffcd970e35713dcfaa5a9c3b72b",
+  "timestamp": "2026-12-30T01:20:54.502532+00:00",
   "hardware": {
     "model": "Apple M4",
     "cpu_cores": 10,
@@ -35,95 +35,89 @@
       "running_count": 20,
       "pending_count": 20,
       "source": "postgres_direct_query",
-      "elapsed_s": 0.022
+      "elapsed_s": 0.021
     },
     {
       "running_count": 20,
       "pending_count": 20,
       "source": "postgres_direct_query",
-      "elapsed_s": 1.547
+      "elapsed_s": 1.536
     },
     {
       "running_count": 20,
       "pending_count": 20,
       "source": "postgres_direct_query",
-      "elapsed_s": 3.061
+      "elapsed_s": 3.047
     },
     {
       "running_count": 20,
       "pending_count": 20,
       "source": "postgres_direct_query",
-      "elapsed_s": 4.576
+      "elapsed_s": 4.56
     },
     {
       "running_count": 20,
       "pending_count": 20,
       "source": "postgres_direct_query",
-      "elapsed_s": 6.086
+      "elapsed_s": 6.078
     },
     {
       "running_count": 20,
       "pending_count": 20,
       "source": "postgres_direct_query",
-      "elapsed_s": 7.604
+      "elapsed_s": 7.597
     },
     {
       "running_count": 20,
       "pending_count": 20,
       "source": "postgres_direct_query",
-      "elapsed_s": 9.117
-    },
-    {
-      "running_count": 20,
-      "pending_count": 20,
-      "source": "postgres_direct_query",
-      "elapsed_s": 10.636
+      "elapsed_s": 9.111
     }
   ],
   "api": {
     "draft_save_put": {
-      "sample_count": 3247,
+      "sample_count": 2558,
       "error_count": 0,
       "error_rate": 0.0,
-      "min_ms": 7.305,
-      "mean_ms": 34.042,
-      "p50_ms": 17.532,
-      "p95_ms": 109.489,
-      "p99_ms": 280.482,
-      "max_ms": 1107.65
+      "min_ms": 6.173,
+      "mean_ms": 39.288,
+      "p50_ms": 22.006,
+      "p95_ms": 134.296,
+      "p99_ms": 333.639,
+      "max_ms": 1005.753
     },
     "pending_interrupts_get": {
-      "sample_count": 896,
+      "sample_count": 639,
       "error_count": 0,
       "error_rate": 0.0,
-      "min_ms": 6.074,
-      "mean_ms": 61.903,
-      "p50_ms": 31.193,
-      "p95_ms": 212.395,
-      "p99_ms": 507.031,
-      "max_ms": 894.962
+      "min_ms": 6.688,
+      "mean_ms": 78.669,
+      "p50_ms": 36.952,
+      "p95_ms": 299.932,
+      "p99_ms": 512.12,
+      "max_ms": 734.684
     },
     "http_status_counts": {
-      "200": 4143
+      "200": 3197
     }
   },
   "sse": {
     "sample_count": 280,
     "error_count": 0,
     "error_rate": 0.0,
-    "min_ms": 10.363,
-    "mean_ms": 36.462,
-    "p50_ms": 33.519,
-    "p95_ms": 64.254,
-    "p99_ms": 89.281,
-    "max_ms": 199.928,
+    "min_ms": 2.54,
+    "mean_ms": 7.688,
+    "p50_ms": 7.128,
+    "p95_ms": 12.679,
+    "p99_ms": 16.992,
+    "max_ms": 17.331,
     "event_types": {
       "run.resumed": 40,
       "node.completed": 120,
       "node.started": 80,
       "run.completed": 40
     },
-    "replay_watermark_policy_zh": "订阅使用 Last-Event-ID=订阅前 max(seq), 仅统计订阅建立后 seq>watermark 的实时事件帧"
+    "replay_watermark_policy_zh": "订阅使用 Last-Event-ID=订阅前 max(seq); resume 在独立并发 task 触发不阻塞读流, 客户端持续读取流并仅统计 seq>watermark 的实时帧 (envelope.ts 到客户端收帧耗时)"
   },
   "thresholds": {
     "api_p95_ms_max": 500,

@@ -81,21 +81,21 @@ Docker Compose 非 Swarm 模式下, `restart: unless-stopped` 在容器主进程
 - Postgres: `PostgreSQL 16.16 on aarch64-unknown-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit`, 服务端 `max_connections=100`, uvicorn workers=`1`, Python `3.12.13`, uvicorn `0.58.0`。
 - 报告文件: `benchmarks/d3-load-baseline.json` (git_sha 与 timestamp 见下方自动同步结果段)。
 - 连接优化: `PostgresStorage` (含 approvals mixin) 支持可选共享 `psycopg_pool.ConnectionPool` (`PostgresStorage(dsn, use_pool=True)` 开启, 构造默认 False 保持直连兼容既有 mock 单测, `close()` 关闭池且幂等), 池与 `AuditStore` 连接池均配置 `check=ConnectionPool.check_connection` (借出前检查连接存活, PG 重启后自动重连)。生产启动装配 `server/hardening_bootstrap.py` 在由 settings 创建 `PostgresStorage` 时显式使用 `use_pool=True` (与 compose 生产部署和压测服务 `scripts/load_server.py` 一致; 测试若需非池直连或自定义 storage 可显式传入 `create_app(storage=PostgresStorage(dsn, use_pool=False))`), 消除高并发下每条 SQL 新建 TCP 连接导致的 macOS 临时端口 (49152-65535, 16k) TIME_WAIT 耗尽。`AuditStore` 独立使用 min 6 / max 20 池并开启 `autocommit=True`, `close()` 后 `init/record/list_events` (含 InMemory 模式) 统一抛 `RuntimeError`。SSE 空闲心跳间隔设为 0.5s (过短的 0.05s 会让每条挂起 SSE 每 50ms 触发 `list_events`+`get_run` 轮询风暴), 实时事件通过内存队列立即推送不受心跳影响。
-- API 并发参数: 10 个并发 PUT worker (每个固定独立 `workflow_id` 并维护递增 `expected_revision`, 记录 `expected_revision` 更新自响应 revision) + 5 个并发 GET `/interrupts` worker。并发状态: 先启动 20 个审批挂起 run (确认 20 个 pending interrupt), 再启动 20 个 `load_hold_tool` (`asyncio.sleep(120)` 可控慢节点, 纯离线无 LLM) 保持 `running` 的 run。压测前 API 检查 `20` running / `20` pending; 测量中每 1.5s 直连 DB 单查询抽样 8 次全部为 20 running + 20 pending (`mid_window_state_ok=True`)。
-- SSE 测量口径: 订阅前查询 `max(seq)` 作为 `Last-Event-ID` 水位线 (排除历史回放, 仅统计订阅建立后实时帧; 收到首帧/心跳确认订阅已建立后才触发 resume)。SSE 触发节奏为 40 个额外审批 run 按 0.12s 间隔错峰恢复 (避免脱离稳态的 40 路零间隔惊群), 与 API 负载窗口重叠。延迟 = 客户端收齐以空行分隔的 SSE block 本地时刻 - envelope `data.ts` (UTC ISO8601, 在 DB 事务提交前生成, 因此包含事务提交与推送耗时)。压测后终止 uvicorn 子进程并清理本前缀 run/draft/audit 数据, 不残留后台服务。
+- API 并发参数: 10 个并发 PUT worker (每个固定独立 `workflow_id` 并维护递增 `expected_revision`, 记录 `expected_revision` 更新自响应 revision) + 5 个并发 GET `/interrupts` worker。并发状态: 先启动 20 个审批挂起 run (确认 20 个 pending interrupt), 再启动 20 个 `load_hold_tool` (`asyncio.sleep(120)` 可控慢节点, 纯离线无 LLM) 保持 `running` 的 run。压测前 API 检查 `20` running / `20` pending; 测量中每 1.5s 直连 DB 单查询周期抽样 (明细条数见 JSON `mid_window_samples`) 全部为 20 running + 20 pending (`mid_window_state_ok=True`)。
+- SSE 测量口径: 订阅前查询 `max(seq)` 作为 `Last-Event-ID` 水位线 (排除历史回放, 仅统计订阅建立后实时帧; 收到首帧/心跳确认订阅已建立后才触发 resume)。全部 40 个额外审批 run 的 SSE 连接并发订阅, 每个 run 的 resume 请求由独立并发 task 在各自首块就绪后按 0.12s 间隔错峰触发, SSE 读取协程全程持续读流不阻塞等待 `/resume` 响应 (因为 `/resume` 同步等待图执行结束才返回, 若在读取循环内 await 它会把已推送帧积压在 socket 里并误算成推送延迟), 触发节奏与 API 负载窗口重叠。延迟 = 客户端收到以空行分隔的 SSE block 本地时刻 - envelope `data.ts` (UTC ISO8601, 在 DB 事务提交前生成, 因此包含事务提交与推送耗时)。压测后终止 uvicorn 子进程并清理本前缀 run/draft/audit 数据, 不残留后台服务。
 
 <!-- D3_BASELINE_START -->
 ### 实测结果 (全部达标: pass = true)
 
 | 指标 | 样本数 | P50 (ms) | P95 (ms) | P99 (ms) | Max (ms) | 错误率 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| PUT /api/v1/workflows/{id}/draft | 3247 | 17.532 | 109.489 | 280.482 | 1107.650 | 0.00% |
-| GET /api/v1/interrupts?status=pending | 896 | 31.193 | 212.395 | 507.031 | 894.962 | 0.00% |
-| SSE 实时业务帧延迟 | 280 | 33.519 | 64.254 | 89.281 | 199.928 | 0.00% |
+| PUT /api/v1/workflows/{id}/draft | 2558 | 22.006 | 134.296 | 333.639 | 1005.753 | 0.00% |
+| GET /api/v1/interrupts?status=pending | 639 | 36.952 | 299.932 | 512.120 | 734.684 | 0.00% |
+| SSE 实时业务帧延迟 | 280 | 7.128 | 12.679 | 16.992 | 17.331 | 0.00% |
 
-- 报告文件 `benchmarks/d3-load-baseline.json` (git_sha `0c12ebba6fc11113aa3b584b7a1249215cb5db67` (短 sha `0c12ebba6fc1`), timestamp `2026-12-29T09:47:14.473594+00:00`)。
-- HTTP 状态分布 `{"200": 4143}` (PUT 与 GET 合计非 2xx 计数 0), 409 计数 0。
-- SSE 样本 `280` 帧, 事件类型分布 `{"run.resumed": 40, "node.completed": 120, "node.started": 80, "run.completed": 40}`。 SSE max 为 `199.928` ms, SSE P95 为 `64.254` ms (阈值 1000 ms)。
+- 报告文件 `benchmarks/d3-load-baseline.json` (git_sha `b8ad08057ad38ffcd970e35713dcfaa5a9c3b72b` (短 sha `b8ad08057ad3`), timestamp `2026-12-30T01:20:54.502532+00:00`)。
+- HTTP 状态分布 `{"200": 3197}` (PUT 与 GET 合计非 2xx 计数 0), 409 计数 0。
+- SSE 样本 `280` 帧, 事件类型分布 `{"run.resumed": 40, "node.completed": 120, "node.started": 80, "run.completed": 40}`。 SSE max 为 `17.331` ms, SSE P95 为 `12.679` ms (阈值 1000 ms)。
 <!-- D3_BASELINE_END -->
 
 ### 复现步骤
