@@ -6,7 +6,7 @@ import json
 from collections import Counter
 from pathlib import Path
 
-from scripts.load_baseline import (
+from workflow_platform.runbook_report import (
     D3_END_MARKER,
     D3_START_MARKER,
     RUNBOOK_PATH,

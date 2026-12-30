@@ -7,16 +7,23 @@ and a temporary output JSON unless overridden by `WORKFLOW_LOAD_DSN`.
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import os
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 import pytest
 from psycopg.conninfo import conninfo_to_dict
 
-from scripts.load_baseline import run_baseline
 
-if TYPE_CHECKING:
-    from pathlib import Path
+def _load_run_baseline() -> object:
+    """Load `run_baseline` from `scripts/load_baseline.py` by file path (cwd/sys.path independent)."""
+    script = Path(__file__).resolve().parents[2] / "scripts" / "load_baseline.py"
+    spec = importlib.util.spec_from_file_location("wf_load_baseline_script", script)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.run_baseline
+
 
 _DSN = os.environ.get("WORKFLOW_LOAD_DSN", "postgresql://postgres:postgres@127.0.0.1:55432/workflow_load_test")
 _ENABLED = os.environ.get("WORKFLOW_RUN_LOAD_BASELINE") == "1"
@@ -26,6 +33,7 @@ _ENABLED = os.environ.get("WORKFLOW_RUN_LOAD_BASELINE") == "1"
 def test_d3_load_baseline_live_thresholds(tmp_path: Path) -> None:
     """Run the real 20+20 benchmark and assert thresholds, zero errors, and no 409 conflicts."""
     assert conninfo_to_dict(_DSN).get("dbname") == "workflow_load_test"
+    run_baseline = _load_run_baseline()
     report = asyncio.run(
         run_baseline(
             dsn=_DSN,
