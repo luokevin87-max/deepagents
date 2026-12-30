@@ -479,6 +479,22 @@ export async function fetchRegistryCatalog(
   return normalizeRegistryCatalog(payload);
 }
 
+/** Load the Chinese business template catalog (`GET /api/v1/templates`). */
+export async function fetchBusinessTemplates(
+  baseUrl: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<import('../business-templates').BusinessTemplateItem[]> {
+  const response = await fetchImpl(`${rootUrl(baseUrl)}/api/v1/templates`);
+  if (!response.ok) {
+    throw new ApiRequestError(response.status, `加载模板目录失败 (HTTP ${response.status})`, null);
+  }
+  const payload = (await response.json().catch(() => ({}))) as { templates?: unknown };
+  if (!Array.isArray(payload.templates)) {
+    throw new Error('模板目录响应格式不正确');
+  }
+  return payload.templates as import('../business-templates').BusinessTemplateItem[];
+}
+
 /** Load workflow draft IR via `GET /api/v1/workflows/{id}/draft`. */
 export async function getWorkflowDraft(
   baseUrl: string,

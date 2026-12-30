@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
+import os
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from langgraph.checkpoint.memory import MemorySaver
-from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
+from workflow_platform.audit import AuditMiddleware
 from workflow_platform.cross_track.guards import validate_subagent_specs
 from workflow_platform.cross_track.memory_bridge import CrossTrackMemoryBridge
 from workflow_platform.dynamic.graph_registry import GraphRegistry
@@ -26,10 +26,12 @@ from workflow_platform.registry import (
     default_approver_registry,
     default_tool_registry,
 )
+from workflow_platform.server.audit_routes import router as audit_router
 from workflow_platform.server.dynamic_routes import router as dynamic_router
+from workflow_platform.server.hardening_bootstrap import init_audit_store, init_storage_and_saver
 from workflow_platform.server.routes import router
 from workflow_platform.server.scene_routes import router as scene_router
-from workflow_platform.storage import InMemoryStorage, PlatformStorage, PostgresStorage
+from workflow_platform.server.template_routes import router as template_router
 from workflow_platform.storage.dynamic_assets import DynamicPlatformStore
 
 if TYPE_CHECKING:
@@ -41,14 +43,32 @@ if TYPE_CHECKING:
 
     from workflow_platform.cross_track.guards import PlaybookFormat
     from workflow_platform.server.permissions import RequestContext
+    from workflow_platform.storage.base import PlatformStorage
 
 
 @dataclass(frozen=True)
 class PlatformSettings:
-    """Backend configuration for persistence and checkpointer selection."""
+    """Backend configuration for persistence, checkpointer, and single-instance lock."""
 
     checkpointer_mode: str = "memory"
     database_url: str | None = None
+    single_instance_lock: bool = False
+
+    @classmethod
+    def from_env(cls) -> PlatformSettings:
+        """Build settings from `DATABASE_URL`/`CHECKPOINTER_MODE`/`SINGLE_INSTANCE_LOCK` env vars.
+
+        Lock defaults to True when a database URL is configured and the lock env var
+        is unset. Used only by the module-level `app` (uvicorn `module:app`), never by
+        programmatic `create_app(settings=None)` calls.
+        """
+        database_url = os.environ.get("DATABASE_URL") or os.environ.get("WORKFLOW_PLATFORM_DATABASE_URL") or None
+        mode = (
+            os.environ.get("CHECKPOINTER_MODE") or os.environ.get("WORKFLOW_PLATFORM_CHECKPOINTER_MODE") or ("postgres" if database_url else "memory")
+        )
+        lock_raw = os.environ.get("SINGLE_INSTANCE_LOCK") or os.environ.get("WORKFLOW_PLATFORM_SINGLE_INSTANCE_LOCK")
+        single_lock = lock_raw.strip().lower() in {"1", "true", "yes", "on"} if lock_raw else bool(database_url)
+        return cls(checkpointer_mode=mode, database_url=database_url, single_instance_lock=single_lock)
 
 
 def _build_memory_bridge(
@@ -80,20 +100,6 @@ def _cross_track_setup(
         model_exit_behavior="error",
     )
     return bridge, active_bridge, limits
-
-
-async def _resolve_checkpointer(stack: AsyncExitStack, checkpointer: BaseCheckpointSaver | None, cfg: PlatformSettings) -> BaseCheckpointSaver:
-    """Resolve checkpointer from override, Postgres URL, or in-memory default."""
-    if checkpointer is not None:
-        return checkpointer
-    if cfg.checkpointer_mode != "postgres":
-        return MemorySaver()
-    if not cfg.database_url:
-        msg = "checkpointer_mode='postgres' 需要同时配置 database_url"
-        raise ValueError(msg)
-    pg_saver = await stack.enter_async_context(AsyncPostgresSaver.from_conn_string(cfg.database_url))
-    await pg_saver.setup()
-    return pg_saver
 
 
 def create_app(
@@ -183,12 +189,14 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         async with AsyncExitStack() as stack:
-            active_storage: PlatformStorage = storage or (PostgresStorage(cfg.database_url) if cfg.database_url else InMemoryStorage())
-            await active_storage.init()
-            await active_storage.reap_stale_interrupts(lease_seconds=resume_lease_seconds)
-            stack.push_async_callback(active_storage.close)
-
-            saver = await _resolve_checkpointer(stack, checkpointer, cfg)
+            active_storage, saver = await init_storage_and_saver(
+                stack,
+                settings=cfg,
+                storage=storage,
+                checkpointer=checkpointer,
+                resume_lease_seconds=resume_lease_seconds,
+            )
+            audit_store = await init_audit_store(stack, active_storage)
 
             runner_manager = WorkflowRunManager(
                 storage=active_storage,
@@ -237,6 +245,7 @@ def create_app(
             app.state.draft_model = draft_model
             app.state.dynamic_subagents = dyn_specs
             app.state.memory_bridge = bridge
+            app.state.audit_store = audit_store
             yield
 
     app = FastAPI(title="Workflow Platform API", version="0.1.0", lifespan=lifespan)
@@ -246,12 +255,15 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    app.add_middleware(AuditMiddleware)
     app.state.approver_registry = approvers
     app.state.context_resolver = context_resolver
     app.include_router(router)
     app.include_router(dynamic_router)
     app.include_router(scene_router)
+    app.include_router(audit_router)
+    app.include_router(template_router)
     return app
 
 
-app = create_app()
+app = create_app(PlatformSettings.from_env())

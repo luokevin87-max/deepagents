@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -24,6 +25,17 @@ def runner_accepts_playbook(runner: Callable[..., object]) -> bool:
     return param is not None and param.kind in (param.KEYWORD_ONLY, param.POSITIONAL_OR_KEYWORD)
 
 
+async def _call_runner(runner: RunnerFn, inputs: Mapping[str, Any], *, playbook_context: str | None = None) -> object:
+    """Run async runners inline and sync runners off-loop, passing playbook only if supported."""
+    extra: dict[str, str] = {}
+    if playbook_context is not None and runner_accepts_playbook(runner):
+        extra["playbook_context"] = playbook_context
+    runner_call = cast("Callable[..., object]", runner)
+    if inspect.iscoroutinefunction(runner):
+        return runner_call(dict(inputs), **extra)
+    return await asyncio.to_thread(runner_call, dict(inputs), **extra)
+
+
 @dataclass(frozen=True)
 class AgentTemplate:
     """Pre-reviewed agent template selectable by `agent` nodes via `agent_ref`."""
@@ -38,17 +50,12 @@ class AgentTemplate:
     tools: tuple[BaseTool, ...] = ()
 
     async def run(self, inputs: Mapping[str, Any], *, playbook_context: str | None = None) -> dict[str, Any]:
-        """Execute template runner, optionally passing `playbook_context` when supported.
+        """Execute template runner off-loop for sync functions, passing `playbook_context` if supported.
 
         `playbook_context` is forwarded only when `runner` explicitly declares
         that parameter; ordinary fixture runners are called with `inputs` alone.
         """
-        result: object
-        if playbook_context is not None and runner_accepts_playbook(self.runner):
-            runner_call = cast("Callable[..., object]", self.runner)
-            result = runner_call(dict(inputs), playbook_context=playbook_context)
-        else:
-            result = self.runner(dict(inputs))
+        result = await _call_runner(self.runner, inputs, playbook_context=playbook_context)
         if inspect.isawaitable(result):
             result = await result
         if not isinstance(result, Mapping):
@@ -72,8 +79,8 @@ class ToolDefinition:
     extra: dict[str, Any] = field(default_factory=dict)
 
     async def run(self, inputs: Mapping[str, Any]) -> dict[str, Any]:
-        """Execute registered tool handler and require a dict result."""
-        result = self.runner(dict(inputs))
+        """Execute registered tool handler off-loop for sync functions and require a dict result."""
+        result = await _call_runner(self.runner, inputs)
         if inspect.isawaitable(result):
             result = await result
         if not isinstance(result, Mapping):
@@ -214,6 +221,49 @@ def _run_invoice_verify(inputs: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+_CONTRACT_HIGH, _EXPENSE_HIGH = 100000.0, 10000.0
+
+
+def _obj_schema(props: dict[str, str], required: list[str]) -> dict[str, Any]:
+    return {"type": "object", "properties": {k: {"type": t} for k, t in props.items()}, "required": required}
+
+
+def _run_contract_extractor(inputs: Mapping[str, Any]) -> dict[str, Any]:
+    """Deterministic offline fixture for contract clause extraction."""
+    no = str(inputs.get("contract_no") or "HT-DEMO-001")
+    return {
+        "contract_no": no,
+        "amount": inputs.get("amount", 0),
+        "seller": str(inputs.get("seller") or "示例相对方"),
+        "clause_summary": f"合同 {no} 条款要素摘要(离线确定性提取)",
+    }
+
+
+def _run_contract_check(inputs: Mapping[str, Any]) -> dict[str, Any]:
+    """Deterministic offline fixture for contract risk screening."""
+    no, amount = str(inputs.get("contract_no") or ""), float(inputs.get("amount") or 0)
+    compliant = bool(no) and not no.startswith("RISK")
+    return {"contract_no": no, "compliant": compliant, "risk_level": "low" if compliant and amount < _CONTRACT_HIGH else "high"}
+
+
+def _run_expense_extractor(inputs: Mapping[str, Any]) -> dict[str, Any]:
+    """Deterministic offline fixture for expense reimbursement extraction."""
+    no = str(inputs.get("expense_no") or "BX-DEMO-001")
+    return {
+        "expense_no": no,
+        "amount": inputs.get("amount", 0),
+        "applicant": str(inputs.get("applicant") or "示例员工"),
+        "category": "差旅及办公费用",
+    }
+
+
+def _run_expense_check(inputs: Mapping[str, Any]) -> dict[str, Any]:
+    """Deterministic offline fixture for expense policy check."""
+    no, amount = str(inputs.get("expense_no") or ""), float(inputs.get("amount") or 0)
+    verified = bool(no) and not no.startswith("INVALID")
+    return {"expense_no": no, "verified": verified, "policy_result": "pass" if verified and amount < _EXPENSE_HIGH else "review"}
+
+
 def default_agent_registry() -> AgentRegistry:
     """Build the default pre-registered agent templates (offline-friendly)."""
     return AgentRegistry(
@@ -240,7 +290,43 @@ def default_agent_registry() -> AgentRegistry:
                     },
                 },
                 runner=_run_invoice_extractor,
-            )
+            ),
+            AgentTemplate(
+                agent_ref="contract_clause_extractor",
+                title="合同条款要素提取员",
+                input_schema=_obj_schema(
+                    {"contract_no": "string", "amount": "number", "seller": "string"},
+                    ["contract_no", "amount"],
+                ),
+                output_schema=_obj_schema(
+                    {
+                        "contract_no": "string",
+                        "amount": "number",
+                        "seller": "string",
+                        "clause_summary": "string",
+                    },
+                    [],
+                ),
+                runner=_run_contract_extractor,
+            ),
+            AgentTemplate(
+                agent_ref="expense_extractor",
+                title="报销单要素提取员",
+                input_schema=_obj_schema(
+                    {"expense_no": "string", "amount": "number", "applicant": "string"},
+                    ["expense_no", "amount"],
+                ),
+                output_schema=_obj_schema(
+                    {
+                        "expense_no": "string",
+                        "amount": "number",
+                        "applicant": "string",
+                        "category": "string",
+                    },
+                    [],
+                ),
+                runner=_run_expense_extractor,
+            ),
         ]
     )
 
@@ -301,6 +387,32 @@ def default_tool_registry() -> ToolRegistry:
                     },
                 },
                 runner=_run_invoice_verify,
-            )
+            ),
+            ToolDefinition(
+                tool_id="contract_risk_check",
+                title="合同条款风险筛查",
+                input_schema=_obj_schema(
+                    {"contract_no": "string", "amount": "number"},
+                    ["contract_no", "amount"],
+                ),
+                output_schema=_obj_schema(
+                    {"contract_no": "string", "compliant": "boolean", "risk_level": "string"},
+                    [],
+                ),
+                runner=_run_contract_check,
+            ),
+            ToolDefinition(
+                tool_id="expense_policy_check",
+                title="报销制度合规校验",
+                input_schema=_obj_schema(
+                    {"expense_no": "string", "amount": "number"},
+                    ["expense_no", "amount"],
+                ),
+                output_schema=_obj_schema(
+                    {"expense_no": "string", "verified": "boolean", "policy_result": "string"},
+                    [],
+                ),
+                runner=_run_expense_check,
+            ),
         ]
     )

@@ -42,13 +42,14 @@ if TYPE_CHECKING:
     from fastapi import Request
     from starlette.datastructures import Headers
 
-ALL_PERMISSIONS = frozenset({"edit", "publish", "run", "approve"})
+ALL_PERMISSIONS = frozenset({"edit", "publish", "run", "approve", "audit"})
 ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
     "viewer": frozenset(),
     "editor": frozenset({"edit", "run"}),
     "approver": frozenset({"run", "approve"}),
     "publisher": frozenset({"edit", "publish", "run"}),
     "admin": ALL_PERMISSIONS,
+    "auditor": frozenset({"audit"}),
 }
 BUSINESS_APPROVER_ROLES = frozenset({"finance_lead", "dept_manager", "general_manager"})
 
@@ -57,6 +58,7 @@ _PERMISSION_LABELS_ZH = {
     "publish": "发布上线",
     "run": "运行模块",
     "approve": "审批处理",
+    "audit": "审计查询",
 }
 _SPLIT_TOKENS = re.compile(r"[,\s]+")
 

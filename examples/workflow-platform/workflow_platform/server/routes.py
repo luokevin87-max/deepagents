@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from workflow_platform.executor.runner import RunInputValidationError, WorkflowRunManager
+from workflow_platform.ir.hardening_templates import builtin_business_templates, get_business_template
 from workflow_platform.ir.schema import ValidationReport, WorkflowIRValidationError
 from workflow_platform.ir.subgraph import load_subgraph_snapshots
 from workflow_platform.ir.template_data import (
@@ -153,8 +154,17 @@ async def registries(request: Request) -> dict[str, Any]:
 def _builtin_template(workflow_id: str) -> dict[str, Any] | None:
     for template in (INVOICE_TEMPLATE_IR, CONDITION_INVOICE_TEMPLATE_IR, INVOICE_APPROVAL_TEMPLATE_IR, PARALLEL_INVOICE_TEMPLATE_IR):
         if template["workflow_id"] == workflow_id:
-            return dict(template)
+            return copy.deepcopy(template)
+    business = get_business_template(workflow_id)
+    if business is not None:
+        return copy.deepcopy(business["ir"])
     return None
+
+
+@router.get("/templates")
+async def list_templates() -> dict[str, Any]:
+    """Return the Chinese business template catalog (metadata, guide, and IR)."""
+    return {"templates": builtin_business_templates()}
 
 
 @router.get("/templates/invoice")
@@ -179,6 +189,18 @@ async def approval_template() -> dict[str, Any]:
 async def parallel_template() -> dict[str, Any]:
     """Return the built-in parallel fork/join invoice review template IR."""
     return {"ir": PARALLEL_INVOICE_TEMPLATE_IR}
+
+
+@router.get("/templates/{key}")
+async def get_template_by_key(key: str) -> JSONResponse:
+    """Return one business template by key (fixed `/templates/...` routes take precedence)."""
+    business = get_business_template(key)
+    ir = _builtin_template(key)
+    if ir is None or business is None:
+        msg = f"内置业务模板「{key}」不存在"
+        raise HTTPException(status_code=404, detail=msg)
+    meta = {k: v for k, v in business.items() if k != "ir"}
+    return JSONResponse(status_code=200, content={"ir": ir, **meta})
 
 
 @router.get("/workflows")

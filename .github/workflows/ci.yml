@@ -637,6 +637,22 @@ jobs:
         shell: bash
         run: uv run --no-sync playwright install --with-deps chromium
 
+      - name: "🐘 Create Ticket 22 Postgres Database"
+        shell: bash
+        run: |
+          uv run --no-sync python - <<'PY'
+          import psycopg
+          conn = psycopg.connect("postgresql://postgres:postgres@127.0.0.1:5432/postgres", autocommit=True)
+          row = conn.execute("SELECT 1 FROM pg_database WHERE datname = 'workflow_t22'").fetchone()
+          if row is None:
+              conn.execute("CREATE DATABASE workflow_t22")
+          conn.close()
+          PY
+
+      - name: "🧪 Run Ticket 22 Postgres Hardening Live Tests"
+        shell: bash
+        run: WORKFLOW_PLATFORM_TEST_PG_DSN=postgresql://postgres:postgres@127.0.0.1:5432/workflow_t22 uv run --no-sync pytest -q -p no:xdist tests/integration_tests/test_audit_postgres_live.py tests/integration_tests/test_recovery_postgres_live.py tests/integration_tests/test_compose_runtime_live.py tests/integration_tests/test_postgres_atomic_leases_live.py
+
       - name: "🎭 Run Cross-Track E2E and Postgres Live Tests"
         shell: bash
         run: WORKFLOW_PLATFORM_REQUIRE_E2E=1 WORKFLOW_PLATFORM_TEST_PG_DSN=postgresql://postgres:postgres@127.0.0.1:5432/workflow_t21 uv run --no-sync pytest -q -p no:xdist tests/integration_tests/test_cross_track_e2e.py tests/integration_tests/test_cross_track_pg_live.py

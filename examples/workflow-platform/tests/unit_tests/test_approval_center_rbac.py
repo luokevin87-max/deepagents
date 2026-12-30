@@ -69,7 +69,7 @@ def test_a6_me_local_default_and_role_header_mapping() -> None:
     with TestClient(create_app()) as client:
         local = client.get("/api/v1/me").json()
         assert local["user_id"] == "local-user"
-        assert set(local["permissions"]) == {"edit", "publish", "run", "approve"}
+        assert set(local["permissions"]) == {"edit", "publish", "run", "approve", "audit"}
         assert "finance_lead" in local["roles"]
 
         zhang = client.get("/api/v1/me", headers={"X-User-Id": "user_finance_zhang"}).json()

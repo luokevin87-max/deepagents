@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import psycopg
 from psycopg.types.json import Jsonb
+
+if TYPE_CHECKING:
+    import threading
+    from collections.abc import Generator
+
+    from psycopg_pool import ConnectionPool
 
 from workflow_platform.storage.base import assert_interrupt_claimable, utc_now_iso
 
@@ -122,13 +129,26 @@ class PostgresInterruptMixin:
     """Mixin providing transactional `interrupts` methods to `PostgresStorage`."""
 
     _dsn: str
+    _pool: ConnectionPool | None = None
+    _pool_guard: threading.Lock
+
+    @contextmanager
+    def _connection(self) -> Generator[psycopg.Connection[tuple[Any, ...]]]:
+        """Borrow a pool connection when initialized with pooling, else direct connect."""
+        pool = self._pool
+        if pool is None:
+            with psycopg.connect(self._dsn) as conn:
+                yield conn
+        else:
+            with pool.connection() as conn:
+                yield conn
 
     async def create_interrupt(self, record: dict[str, Any]) -> dict[str, Any]:
         """Insert a new interrupt row."""
         return await asyncio.to_thread(self._create_interrupt_sync, record)
 
     def _create_interrupt_sync(self, record: dict[str, Any]) -> dict[str, Any]:
-        with psycopg.connect(self._dsn) as conn, conn.cursor() as cur:
+        with self._connection() as conn, conn.cursor() as cur:
             cur.execute(_INSERT, _record_params(record))
             conn.commit()
         created = self._get_interrupt_sync(record["interrupt_id"])
@@ -142,7 +162,7 @@ class PostgresInterruptMixin:
         return await asyncio.to_thread(self._get_interrupt_sync, interrupt_id)
 
     def _get_interrupt_sync(self, interrupt_id: str) -> dict[str, Any] | None:
-        with psycopg.connect(self._dsn) as conn, conn.cursor() as cur:
+        with self._connection() as conn, conn.cursor() as cur:
             cur.execute(_SELECT_ONE, (interrupt_id,))
             return _row_to_dict(cur.fetchone())
 
@@ -157,7 +177,7 @@ class PostgresInterruptMixin:
         return await asyncio.to_thread(self._list_interrupts_sync, status, run_id, approver_role)
 
     def _list_interrupts_sync(self, status: str | None, run_id: str | None, approver_role: str | None) -> list[dict[str, Any]]:
-        with psycopg.connect(self._dsn) as conn, conn.cursor() as cur:
+        with self._connection() as conn, conn.cursor() as cur:
             cur.execute(_SELECT_FILTERED, (status, status, run_id, run_id, approver_role, approver_role))
             return [d for r in cur.fetchall() if (d := _row_to_dict(r)) is not None]
 
@@ -188,7 +208,7 @@ class PostgresInterruptMixin:
         request_id: str | None,
         lease_seconds: float,
     ) -> tuple[dict[str, Any] | None, bool]:
-        with psycopg.connect(self._dsn) as conn, conn.transaction(), conn.cursor() as cur:
+        with self._connection() as conn, conn.transaction(), conn.cursor() as cur:
             cur.execute(_LOCK_ONE, (interrupt_id,))
             current = _row_to_dict(cur.fetchone())
             if current is None:
@@ -222,7 +242,7 @@ class PostgresInterruptMixin:
         comment: str,
         resolved_by: str | None,
     ) -> dict[str, Any] | None:
-        with psycopg.connect(self._dsn) as conn, conn.cursor() as cur:
+        with self._connection() as conn, conn.cursor() as cur:
             cur.execute(
                 "UPDATE interrupts SET status='resolved', decision=%s, comment=%s, resolved_at=%s, "
                 "resolved_by=COALESCE(resolved_by, %s) WHERE interrupt_id=%s",
@@ -236,7 +256,7 @@ class PostgresInterruptMixin:
         await asyncio.to_thread(self._release_interrupt_sync, interrupt_id, error)
 
     def _release_interrupt_sync(self, interrupt_id: str, error: str) -> None:
-        with psycopg.connect(self._dsn) as conn, conn.cursor() as cur:
+        with self._connection() as conn, conn.cursor() as cur:
             cur.execute(
                 "UPDATE interrupts SET status='pending', resume_started_at=NULL, resume_error=%s WHERE interrupt_id=%s AND status='resuming'",
                 (error, interrupt_id),
@@ -249,7 +269,7 @@ class PostgresInterruptMixin:
 
     def _reap_stale_interrupts_sync(self, lease_seconds: float) -> int:
         cutoff = datetime.now(UTC) - timedelta(seconds=lease_seconds)
-        with psycopg.connect(self._dsn) as conn, conn.cursor() as cur:
+        with self._connection() as conn, conn.cursor() as cur:
             cur.execute(
                 "UPDATE interrupts SET status='pending', resume_started_at=NULL, "
                 "resume_error=COALESCE(resume_error, %s) "
@@ -265,7 +285,7 @@ class PostgresInterruptMixin:
         return await asyncio.to_thread(self._cancel_pending_interrupts_sync, run_id)
 
     def _cancel_pending_interrupts_sync(self, run_id: str) -> list[dict[str, Any]]:
-        with psycopg.connect(self._dsn) as conn, conn.transaction(), conn.cursor() as cur:
+        with self._connection() as conn, conn.transaction(), conn.cursor() as cur:
             cur.execute(
                 f"UPDATE interrupts SET status='cancelled', resolved_at=%s "  # noqa: S608 - static columns
                 f"WHERE run_id=%s AND status IN ('pending', 'resuming') RETURNING {_INTERRUPT_COLS}",

@@ -38,6 +38,12 @@ import { SubgraphInspector } from './subgraph-editor';
 import { IDENTITY_PRESETS, buildIdentitySelection, createAuthFetch } from './identity';
 import { ALL_PERMISSION_NAMES } from './identity';
 import { defaultRegistryCatalog, roleOptionsFromCatalog } from './registry-catalog';
+import {
+  FALLBACK_BUSINESS_TEMPLATES,
+  isBusinessTemplateKey,
+  mergeBusinessTemplates,
+} from './business-templates';
+import type { BusinessTemplateItem } from './business-templates';
 import type { JsonSchema, RegistryCatalog } from './registry-catalog';
 import { isEditableTarget, undoRedoShortcut } from './undo-redo';
 import { forbiddenExpressionIssues, issueIndexIn } from './validation-helpers';
@@ -45,6 +51,7 @@ import {
   DEFAULT_API_BASE,
   cancelWorkflowRun,
   consumeRunSseWithReconnect,
+  fetchBusinessTemplates,
   fetchMe,
   fetchRegistryCatalog,
   getWorkflowDraft,
@@ -126,13 +133,63 @@ function nodeTitleInIr(node: WorkflowIR['nodes'][number]): string {
   return typeof raw === 'string' && raw ? raw : node.id;
 }
 
+interface TrialInputField {
+  name: string;
+  title: string;
+  type: string;
+  required: boolean;
+}
+
+const TRIAL_FIELD_DEFAULT_TEXT: Record<string, string> = {
+  ...DEFAULT_RUN_INPUT_TEXT,
+  contract_no: 'HT-2026-001',
+  expense_no: 'BX-2026-001',
+  applicant: '张三',
+};
+
+function trialInputFields(schema: Record<string, unknown> | undefined): TrialInputField[] {
+  const rawProps =
+    schema && schema.properties && typeof schema.properties === 'object'
+      ? (schema.properties as Record<string, Record<string, unknown>>)
+      : {};
+  const rawRequired = schema && Array.isArray(schema.required) ? (schema.required as unknown[]).map(String) : [];
+  const requiredSet = new Set(rawRequired);
+  return Object.entries(rawProps).map(([name, spec]) => ({
+    name,
+    title: spec && typeof spec.title === 'string' && spec.title ? spec.title : name,
+    type: spec && typeof spec.type === 'string' ? spec.type : 'string',
+    required: requiredSet.has(name),
+  }));
+}
+
+function defaultTrialFieldText(field: TrialInputField): string {
+  if (field.name in TRIAL_FIELD_DEFAULT_TEXT) {
+    return TRIAL_FIELD_DEFAULT_TEXT[field.name];
+  }
+  return field.type === 'number' || field.type === 'integer' ? '0' : '';
+}
+
 /** 工作台首屏：条件分支自由布局 + 支配上游变量选择 + 中文校验定位 + 试运行蓝→绿与路径高亮。 */
 export function App() {
   const ctxRef = useRef<FreeLayoutPluginContext | null>(null);
   const [ir, setIr] = useState<WorkflowIR>(() => cloneJson(INITIAL_TEMPLATE));
   const [selectedNodeId, setSelectedNodeId] = useState<string>('verify_invoice');
   const [rejectInfo, setRejectInfo] = useState<LineRejectInfo | null>(null);
-  const [inputText, setInputText] = useState<Record<string, string>>(DEFAULT_RUN_INPUT_TEXT);
+  const [inputText, setInputText] = useState<Record<string, string>>(() => ({ ...DEFAULT_RUN_INPUT_TEXT }));
+  const trialFields = trialInputFields(ir.input_schema);
+  useEffect(() => {
+    setInputText((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const field of trialInputFields(ir.input_schema)) {
+        if (!(field.name in next) || next[field.name] === undefined) {
+          next[field.name] = defaultTrialFieldText(field);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [ir.input_schema]);
   const [nodeStates, setNodeStates] = useState<Record<string, NodeRunState>>({});
   const [runStatusText, setRunStatusText] = useState<string>('未运行');
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
@@ -197,6 +254,24 @@ export function App() {
   identityHeadersRef.current = identity.headers;
   const authFetch = useMemo(() => createAuthFetch(() => identityHeadersRef.current), []);
   const [meInfo, setMeInfo] = useState<{ user_id: string; roles: string[]; permissions: string[] } | null>(null);
+  const [businessTemplates, setBusinessTemplates] = useState<BusinessTemplateItem[]>(
+    () => [...FALLBACK_BUSINESS_TEMPLATES],
+  );
+  useEffect(() => {
+    let cancelled = false;
+    fetchBusinessTemplates(DEFAULT_API_BASE, authFetch)
+      .then((items) => {
+        if (!cancelled) {
+          setBusinessTemplates(mergeBusinessTemplates(items));
+        }
+      })
+      .catch(() => {
+        // Template catalog is optional: keep builtin fallback when mock/offline fails.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authFetch]);
   const [permissions, setPermissions] = useState<string[]>(() => [...ALL_PERMISSION_NAMES]);
   const canEdit = permissions.includes('edit');
   const canPublish = permissions.includes('publish');
@@ -645,17 +720,31 @@ export function App() {
     // Pin a deep snapshot at the click moment so later canvas edits never affect this run.
     const currentIr = pinTrialSnapshot(exportCurrentIr());
     setIr(currentIr);
-    const amount = Number(inputText.amount);
-    if (!inputText.invoice_no.trim() || !Number.isFinite(amount)) {
-      setRunError('请填写有效的发票号码，且发票金额必须是数字');
-      setRunStatusText('未运行');
-      return;
+    const schema = currentIr.input_schema && Object.keys(currentIr.input_schema).length > 0 ? currentIr.input_schema : ir.input_schema;
+    const inputPayload: Record<string, unknown> = {};
+    for (const field of trialInputFields(schema)) {
+      const rawValue = inputText[field.name] ?? '';
+      const trimmed = rawValue.trim();
+      if (field.required && !trimmed) {
+        setRunError(`请填写必填项：${field.title} (${field.name})`);
+        setRunStatusText('未运行');
+        return;
+      }
+      if (field.type === 'number' || field.type === 'integer') {
+        if (!trimmed) {
+          continue;
+        }
+        const numericValue = Number(rawValue);
+        if (!Number.isFinite(numericValue)) {
+          setRunError(`${field.title} (${field.name}) 必须是有效数字`);
+          setRunStatusText('未运行');
+          return;
+        }
+        inputPayload[field.name] = numericValue;
+      } else {
+        inputPayload[field.name] = rawValue;
+      }
     }
-    const inputPayload: Record<string, unknown> = {
-      invoice_no: inputText.invoice_no,
-      amount,
-      seller: inputText.seller,
-    };
 
     sseAbortRef.current?.abort();
     waitingApprovalRef.current = false;
@@ -742,6 +831,15 @@ export function App() {
   };
 
   const handleTemplateChange = (templateId: string) => {
+    if (isBusinessTemplateKey(templateId)) {
+      const business = businessTemplates.find(
+        (item) => item.key === templateId || item.workflow_id === templateId,
+      );
+      if (business) {
+        applyTemplateToCanvas(cloneJson(business.ir));
+        return;
+      }
+    }
     const source =
       templateId === 'invoice_minimal'
         ? INVOICE_IR
@@ -1416,7 +1514,10 @@ export function App() {
               ir.workflow_id === 'invoice_minimal' ||
               ir.workflow_id === 'invoice_condition' ||
               ir.workflow_id === 'invoice_approval' ||
-              ir.workflow_id === 'invoice_parallel'
+              ir.workflow_id === 'invoice_parallel' ||
+              businessTemplates.some(
+                (item) => item.key === ir.workflow_id || item.workflow_id === ir.workflow_id,
+              )
                 ? ir.workflow_id
                 : 'invoice_condition'
             }
@@ -1426,8 +1527,26 @@ export function App() {
             <option value="invoice_minimal">最小线性模板</option>
             <option value="invoice_approval">发票人工审批（含通过/驳回）</option>
             <option value="invoice_parallel">并行审核（并行开始/汇合）</option>
+            {businessTemplates
+              .filter((item) => isBusinessTemplateKey(item.key))
+              .map((item) => (
+                <option key={item.key} value={item.key}>
+                  {item.title}
+                </option>
+              ))}
           </select>
         </label>
+        {(() => {
+          const guideItem = businessTemplates.find(
+            (item) => item.key === ir.workflow_id || item.workflow_id === ir.workflow_id,
+          );
+          const guideText = guideItem?.operation_guide_zh || guideItem?.description_zh;
+          return guideText ? (
+            <div className="wf-template-guide" data-testid="wf.template.guide" style={{ maxWidth: 560, fontSize: 12, lineHeight: 1.5 }}>
+              {guideText}
+            </div>
+          ) : null;
+        })()}
         <button
           type="button"
           className="wf-btn"
@@ -1583,24 +1702,20 @@ export function App() {
         >
           加载草稿
         </button>
-        <label className="wf-input-item">
-          发票号码
-          <input
-            aria-label="试运行发票号码"
-            data-testid="wf.input.invoice_no"
-            value={inputText.invoice_no}
-            onChange={(e) => setInputText((prev) => ({ ...prev, invoice_no: e.target.value }))}
-          />
-        </label>
-        <label className="wf-input-item">
-          金额
-          <input
-            aria-label="试运行金额"
-            data-testid="wf.input.amount"
-            value={inputText.amount}
-            onChange={(e) => setInputText((prev) => ({ ...prev, amount: e.target.value }))}
-          />
-        </label>
+        {trialFields.map((field) => (
+          <label key={field.name} className="wf-input-item">
+            {field.title}
+            {field.required ? ' *' : ''}
+            <input
+              aria-label={`试运行${field.title}`}
+              type={field.type === 'number' || field.type === 'integer' ? 'number' : 'text'}
+              inputMode={field.type === 'number' || field.type === 'integer' ? 'decimal' : undefined}
+              data-testid={`wf.input.${field.name}`}
+              value={inputText[field.name] ?? ''}
+              onChange={(e) => setInputText((prev) => ({ ...prev, [field.name]: e.target.value }))}
+            />
+          </label>
+        ))}
         <button
           type="button"
           className="wf-btn wf-btn-primary"

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 
 def utc_now_iso() -> str:
@@ -144,6 +147,10 @@ class PlatformStorage(Protocol):
 
     async def get_run(self, run_id: str) -> dict[str, Any] | None:
         """Fetch run record by run id."""
+        ...
+
+    async def list_runs(self, *, statuses: Sequence[str] | None = None) -> list[dict[str, Any]]:
+        """List run records optionally filtered by status, newest started first."""
         ...
 
     async def update_run(
