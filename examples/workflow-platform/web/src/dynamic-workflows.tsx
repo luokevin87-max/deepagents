@@ -117,6 +117,25 @@ function upsertSubagent(rows: SubagentRow[], incoming: SubagentRow): SubagentRow
   return next;
 }
 
+const LAST_DYNAMIC_RUN_STORAGE_KEY = 'wf.dynamic.lastRunId';
+const CANCELLABLE_RUN_STATUSES = new Set(['pending', 'running', 'interrupted']);
+
+function rememberLastRunId(runId: string): void {
+  try {
+    window.sessionStorage.setItem(LAST_DYNAMIC_RUN_STORAGE_KEY, runId);
+  } catch {
+    // sessionStorage may be unavailable in restricted browser contexts
+  }
+}
+
+function recallLastRunId(): string | null {
+  try {
+    return window.sessionStorage.getItem(LAST_DYNAMIC_RUN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
 function statusLabel(status: string): string {
   const map: Record<string, string> = {
     pending: '待执行',
@@ -279,6 +298,7 @@ export function DynamicWorkflowsPanel(props: DynamicWorkflowsPanelProps) {
 
   const watchRun = useCallback(
     async (runId: string) => {
+      activeRunIdRef.current = runId;
       abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
@@ -293,6 +313,38 @@ export function DynamicWorkflowsPanel(props: DynamicWorkflowsPanelProps) {
     },
     [base, handleSseEvent, refreshRun],
   );
+
+  const restoredRunIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const lastRunId = recallLastRunId();
+    if (!lastRunId || restoredRunIdRef.current === lastRunId) {
+      return;
+    }
+    restoredRunIdRef.current = lastRunId;
+    void refreshRun(lastRunId).then(() => watchRun(lastRunId));
+  }, [refreshRun, watchRun]);
+
+  const handleCancelRun = async () => {
+    if (!run) {
+      return;
+    }
+    setRunError(null);
+    try {
+      const resp = await fetch(`${base}/api/v1/runs/${encodeURIComponent(run.run_id)}/cancel`, {
+        method: 'POST',
+        headers: buildHeaders(true),
+      });
+      const body = (await resp.json()) as { status?: string; detail?: string };
+      if (!resp.ok) {
+        setRunError(extractErrorDetail(body, `取消运行失败 (HTTP ${resp.status})`));
+        return;
+      }
+      setRun((prev) => (prev ? { ...prev, status: body.status ?? 'cancelled' } : prev));
+      await refreshRun(run.run_id);
+    } catch (err) {
+      setRunError(err instanceof Error ? err.message : '取消运行请求失败');
+    }
+  };
 
   const handleDraft = async () => {
     if (!goal.trim()) {
@@ -396,6 +448,7 @@ export function DynamicWorkflowsPanel(props: DynamicWorkflowsPanelProps) {
         return;
       }
       activeRunIdRef.current = body.run_id;
+      rememberLastRunId(body.run_id);
       applyRunDetail(body);
       void watchRun(body.run_id);
     } catch (err) {
@@ -506,6 +559,16 @@ export function DynamicWorkflowsPanel(props: DynamicWorkflowsPanelProps) {
           <h3>运行进度</h3>
           <div data-testid="dyn.run.id">run_id: {run.run_id}</div>
           <div data-testid="dyn.run.status">status: {run.status} ({statusLabel(run.status)})</div>
+          <div>
+            <button
+              type="button"
+              data-testid="dyn.cancel.button"
+              disabled={!CANCELLABLE_RUN_STATUSES.has(run.status)}
+              onClick={() => void handleCancelRun()}
+            >
+              取消运行
+            </button>
+          </div>
           <div data-testid="dyn.run.root">root_run_id: {run.root_run_id ?? run.run_id}</div>
           <div data-testid="dyn.run.parent">parent_run_id: {run.parent_run_id ?? '无'}</div>
           <div data-testid="dyn.run.cost">

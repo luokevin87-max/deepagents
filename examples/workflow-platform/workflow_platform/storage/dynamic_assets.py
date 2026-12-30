@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, cast
 
@@ -68,6 +69,13 @@ CREATE TABLE IF NOT EXISTS dynamic_root_costs (
     total_tokens BIGINT NOT NULL,
     settled BOOLEAN NOT NULL DEFAULT FALSE,
     settled_at TIMESTAMPTZ
+);
+CREATE TABLE IF NOT EXISTS dynamic_task_cache (
+    thread_id TEXT NOT NULL,
+    cache_key TEXT NOT NULL,
+    phase_title TEXT,
+    result_json JSONB NOT NULL,
+    PRIMARY KEY (thread_id, cache_key)
 );
 """
 
@@ -136,6 +144,7 @@ class DynamicPlatformStore:
         self._run_meta: dict[str, dict[str, Any]] = {}
         self._interrupt_meta: dict[str, dict[str, Any]] = {}
         self._root_costs: dict[str, dict[str, Any]] = {}
+        self._task_cache: dict[str, dict[str, Any]] = {}
 
     async def init(self) -> None:
         """Create owned tables if running on Postgres."""
@@ -481,6 +490,39 @@ class DynamicPlatformStore:
                 "total_tokens": int(row[3]),
                 "settled": True,
             }
+
+    async def load_task_cache(self, thread_id: str) -> dict[str, Any]:
+        """Load persisted completed `task()` results for a thread (`cache_key -> result`)."""
+        if self._pg and self._dsn:
+            return await asyncio.to_thread(self._load_task_cache_pg, thread_id)
+        async with self._lock:
+            return copy.deepcopy(self._task_cache.get(thread_id, {}))
+
+    def _load_task_cache_pg(self, thread_id: str) -> dict[str, Any]:
+        dsn = cast("str", self._dsn)
+        with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+            cur.execute("SELECT cache_key, result_json FROM dynamic_task_cache WHERE thread_id=%s", (thread_id,))
+            return {str(row[0]): row[1] for row in cur.fetchall()}
+
+    async def save_task_cache_entry(self, thread_id: str, cache_key: str, phase_title: str | None, result: object) -> None:
+        """Persist one completed `task()` result immediately for replay and restart resume."""
+        safe_result = json.loads(json.dumps(result, ensure_ascii=False, default=str))
+        if self._pg and self._dsn:
+            dsn = self._dsn
+            await asyncio.to_thread(self._save_task_cache_pg, dsn, thread_id, cache_key, phase_title, safe_result)
+            return
+        async with self._lock:
+            self._task_cache.setdefault(thread_id, {})[cache_key] = copy.deepcopy(safe_result)
+
+    @staticmethod
+    def _save_task_cache_pg(dsn: str, thread_id: str, cache_key: str, phase_title: str | None, result: object) -> None:
+        with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO dynamic_task_cache (thread_id, cache_key, phase_title, result_json) "
+                "VALUES (%s, %s, %s, %s) "
+                "ON CONFLICT (thread_id, cache_key) DO UPDATE SET phase_title=EXCLUDED.phase_title, result_json=EXCLUDED.result_json",
+                (thread_id, cache_key, phase_title, Jsonb(result)),
+            )
 
     async def link_interrupt(self, interrupt_id: str, run_id: str, *, langgraph_interrupt_id: str | None, approval_kind: str) -> None:
         """Record optional interrupt correlation in `dynamic_interrupt_meta`."""

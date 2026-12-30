@@ -187,6 +187,7 @@ def test_changes_filters_cover_both_example_packages() -> None:
     assert filters[BACKEND] == [
         "examples/workflow-platform/**",
         "libs/deepagents/**",
+        "libs/partners/quickjs/**",
         ".github/workflows/ci.yml",
         ".github/workflows/_lint.yml",
         ".github/actions/**",

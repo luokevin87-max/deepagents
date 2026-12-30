@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from workflow_platform.dynamic.assets import AssetRegistrationError, register_dynamic_asset
 from workflow_platform.dynamic.draft import DEFAULT_MAX_ROUNDS, draft_workflow
 from workflow_platform.dynamic.runner_graph import WORKFLOW_RUNNER_GRAPH_ID
-from workflow_platform.server.permissions import require_permission
+from workflow_platform.server.permissions import require_permission, resolve_request_context
 
 if TYPE_CHECKING:
     from workflow_platform.dynamic.run_manager import DynamicRunManager
@@ -38,6 +38,7 @@ class RegisterAssetRequest(BaseModel):
     approval_required: bool | None = None
     launch_approver_role: str | None = None
     interrupt_approver_role: str | None = None
+    budget: dict[str, Any] | None = None
 
 
 class StartDynamicRunRequest(BaseModel):
@@ -47,6 +48,7 @@ class StartDynamicRunRequest(BaseModel):
     version: int | str | None = None
     parent_run_id: str | None = None
     require_launch_approval: bool | None = None
+    budget: dict[str, Any] | None = None
 
 
 def _dynamic_runner(request: Request) -> DynamicRunManager:
@@ -68,6 +70,11 @@ def _roster_descriptions(request: Request) -> list[dict[str, str]]:
         str(item.get("name")): str(item.get("description") or item.get("name")) for item in raw if isinstance(item, dict) and item.get("name")
     }
     return [{"name": name, "description": descriptions.get(name, name)} for name in _allowed_subagents(request)]
+
+
+def _hitl_subagent_names(request: Request) -> list[str]:
+    raw = getattr(request.app.state, "dynamic_subagents", None) or []
+    return [str(item["name"]) for item in raw if isinstance(item, dict) and item.get("name") and item.get("interrupt_on")]
 
 
 def _parse_version_param(version: int | str | None) -> int | None:
@@ -142,6 +149,8 @@ async def create_dynamic_workflow(request: Request, body: RegisterAssetRequest) 
             name=body.name,
             approval_required=approval_required,
             created_by=ctx.user_id,
+            budget=body.budget,
+            hitl_subagent_types=_hitl_subagent_names(request),
             **kwargs,
         )
     except PermissionError as exc:
@@ -238,9 +247,30 @@ async def start_dynamic_workflow_run(request: Request, name: str, body: StartDyn
             body.input,
             parent_run_id=body.parent_run_id,
             require_launch_approval=body.require_launch_approval,
+            budget=body.budget,
         )
     except KeyError as exc:
         return JSONResponse(status_code=404, content={"detail": str(exc)})
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"detail": str(exc)})
     return JSONResponse(status_code=200, content=detail)
+
+
+@router.get("/runs/{run_id}/root-cost")
+async def get_run_root_cost(request: Request, run_id: str) -> JSONResponse:
+    """Return settled root cost receipt (or unsettled status) for a run's root lineage."""
+    ctx = resolve_request_context(request)
+    if not (ctx.permissions & {"run", "edit", "approve"}):
+        return JSONResponse(status_code=403, content={"detail": "无权限查看运行成本"})
+    store = _dynamic_store(request)
+    meta = await store.get_run_meta(run_id)
+    if meta is None:
+        run = await request.app.state.storage.get_run(run_id)
+        if run is None:
+            return JSONResponse(status_code=404, content={"detail": f"运行记录不存在: {run_id}"})
+        return JSONResponse(status_code=200, content={"root_run_id": run_id, "settled": False})
+    root_run_id = str(meta["root_run_id"])
+    settled = await store.get_root_cost(root_run_id)
+    if settled is None:
+        return JSONResponse(status_code=200, content={"root_run_id": root_run_id, "settled": False})
+    return JSONResponse(status_code=200, content=settled)

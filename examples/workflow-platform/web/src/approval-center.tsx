@@ -47,6 +47,42 @@ function shortRunId(runId: string): string {
   return runId.length > 10 ? `${runId.slice(0, 8)}…` : runId;
 }
 
+function isHitlPayload(payload: Record<string, unknown>): boolean {
+  if (payload.approval_kind === 'workflow_launch') return false;
+  return Boolean(payload.is_hitl) || Array.isArray(payload.action_requests) || payload.approval_kind === 'interrupt';
+}
+
+export function approvalKindLabel(item: ApprovalInterrupt): { label: string; kind: string } {
+  const payload = item.payload || {};
+  if (payload.approval_kind === 'workflow_launch') {
+    return { label: '启动前计划批准', kind: 'workflow_launch' };
+  }
+  if (isHitlPayload(payload)) {
+    return { label: '运行中工具审批', kind: 'hitl' };
+  }
+  return { label: '运行中审批', kind: 'other' };
+}
+
+function shortArgText(value: unknown): string {
+  const raw = typeof value === 'string' ? value : JSON.stringify(value);
+  return raw.length > 80 ? `${raw.slice(0, 77)}...` : raw;
+}
+
+export function formatInterruptPayload(item: ApprovalInterrupt): string {
+  const payload = item.payload || {};
+  if (isHitlPayload(payload) && Array.isArray(payload.action_requests) && payload.action_requests.length > 0) {
+    const parts = payload.action_requests.map((entry, idx) => {
+      const req = (entry ?? {}) as Record<string, unknown>;
+      const name = String(req.name ?? `工具${idx + 1}`);
+      const args = (req.args ?? {}) as Record<string, unknown>;
+      const argPairs = Object.entries(args).map(([k, v]) => `${k}=${shortArgText(v)}`).join(', ');
+      return `${name}(${argPairs})`;
+    });
+    return `待审批工具 (${payload.action_requests.length} 项): ${parts.join('；')}`;
+  }
+  return formatApprovalPayloadSummary(payload);
+}
+
 /** 独立审批中心视图：状态筛选、手动刷新/可配轮询、弹窗审批与 request_id 幂等重试。 */
 export function ApprovalCenter({
   apiBase = DEFAULT_API_BASE,
@@ -199,13 +235,18 @@ export function ApprovalCenter({
       ) : null}
 
       <div className="ac-list">
-        {items.map((item) => (
+        {items.map((item) => {
+          const kindInfo = approvalKindLabel(item);
+          return (
           <div key={item.interrupt_id} className="ac-card" data-testid={`ac.item.${item.interrupt_id}`}>
             <div className="ac-card-main">
               <div className="ac-card-title">
                 <strong>{item.title}</strong>
                 <span className="ac-badge">角色: {item.approver_role}</span>
                 <span className="ac-badge ac-badge-status">状态: {item.status}</span>
+                <span className="ac-badge" data-testid={`ac.kind.${item.interrupt_id}`} data-approval-kind={kindInfo.kind}>
+                  {kindInfo.label}
+                </span>
               </div>
               <div className="ac-meta" data-testid={`ac.meta.${item.interrupt_id}`}>
                 <span title={item.run_id}>运行: {shortRunId(item.run_id)}</span>
@@ -213,7 +254,7 @@ export function ApprovalCenter({
                 {item.resolved_by ? <span>处理人: {item.resolved_by}</span> : null}
               </div>
               <div className="ac-payload" data-testid={`ac.payload.${item.interrupt_id}`}>
-                摘要：{formatApprovalPayloadSummary(item.payload || {})}
+                摘要：{formatInterruptPayload(item)}
               </div>
             </div>
             {item.status === 'pending' ? (
@@ -237,7 +278,8 @@ export function ApprovalCenter({
               </div>
             ) : null}
           </div>
-        ))}
+          );
+        })}
       </div>
 
       {modal ? (

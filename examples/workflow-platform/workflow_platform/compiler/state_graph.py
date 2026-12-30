@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from typing import TYPE_CHECKING, Annotated, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 from jsonschema import ValidationError as JsonSchemaError, validate as jsonschema_validate
 from langgraph.checkpoint.memory import MemorySaver
@@ -14,6 +15,9 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Overwrite, interrupt
 from typing_extensions import TypedDict
 
+from workflow_platform.cross_track.fixed_agent import run_model_agent
+from workflow_platform.cross_track.hooks import NodeHookContext, NodeLifecycleHooks, NodeOutcome
+from workflow_platform.cross_track.scene_ids import node_scene_id
 from workflow_platform.ir.approval import APPROVAL_HANDLES, build_payload_for_node, build_payload_mapping
 from workflow_platform.ir.condition import DEFAULT_HANDLE, choose_branch_handle
 from workflow_platform.ir.dominator import compute_dominators
@@ -24,6 +28,7 @@ from workflow_platform.ir.values import resolve_flow_value
 from workflow_platform.registry import (
     default_agent_registry,
     default_tool_registry,
+    runner_accepts_playbook,
 )
 
 if TYPE_CHECKING:
@@ -37,6 +42,7 @@ if TYPE_CHECKING:
 
 NodeEventCallback = Callable[[dict[str, Any]], Awaitable[None]]
 _DEFAULT_NODE_TIMEOUT = 60.0
+logger = logging.getLogger(__name__)
 
 
 def _merge_node_outputs(left: Mapping[str, Any] | None, right: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -74,14 +80,51 @@ def _resolve_mapping(mapping: Mapping[str, Any], state: WorkflowState, start_id:
     return {key: resolve_flow_value(spec, state, start_id) for key, spec in mapping.items() if isinstance(spec, Mapping)}
 
 
-async def _run_agent_node(node: IRNode, state: WorkflowState, start_id: str, agents: AgentRegistry) -> dict[str, Any]:
+async def _run_agent_node(
+    node: IRNode,
+    state: WorkflowState,
+    start_id: str,
+    agents: AgentRegistry,
+    playbook_context: str = "",
+) -> dict[str, Any]:
     tpl = agents.get(str(node.config.get("agent_ref") or ""))
     if tpl is None:
         msg = f"未注册的 AI 助手模板: {node.config.get('agent_ref')}"
         raise ValueError(msg)
     mapping = node.config.get("inputs")
     resolved = _resolve_mapping(mapping if isinstance(mapping, Mapping) else {}, state, start_id)
+    if tpl.model is not None:
+        limits = node.config.get("limits")
+        behavior = node.config.get("model_exit_behavior", "end")
+        model_behavior: Literal["end", "error"] = "error" if behavior == "error" else "end"
+        raw_instructions = node.config.get("instructions")
+        raw_np = node.config.get("no_progress_threshold", 3)
+        np_threshold = int(raw_np) if isinstance(raw_np, (int, float)) and not isinstance(raw_np, bool) else 3
+        inputs = {**resolved, "playbook_context": playbook_context} if playbook_context else resolved
+        return await run_model_agent(
+            title=tpl.title,
+            model=tpl.model,
+            tools=tpl.tools,
+            output_schema=getattr(node, "output_schema", None) or tpl.output_schema,
+            inputs=inputs,
+            limits=limits if isinstance(limits, Mapping) else None,
+            instructions=raw_instructions if isinstance(raw_instructions, str) else None,
+            model_exit_behavior=model_behavior,
+            no_progress_threshold=np_threshold,
+        )
+    if playbook_context and runner_accepts_playbook(tpl.runner):
+        return await tpl.run(resolved, playbook_context=playbook_context)
     return await tpl.run(resolved)
+
+
+def _agent_playbook_injected(node: IRNode, agents: AgentRegistry, playbook_context: str) -> bool:
+    """Return True only when `playbook_context` actually reaches the node execution body."""
+    if node.type != "agent" or not playbook_context.strip():
+        return False
+    tpl = agents.get(str(node.config.get("agent_ref") or ""))
+    if tpl is None:
+        return False
+    return tpl.model is not None or runner_accepts_playbook(tpl.runner)
 
 
 async def _run_tool_node(node: IRNode, state: WorkflowState, start_id: str, tools: ToolRegistry) -> dict[str, Any]:
@@ -144,11 +187,12 @@ async def _compute_node(
     tools: ToolRegistry,
     approval_mapping: Mapping[str, list[str]] | None = None,
     subgraph_context: Mapping[str, Any] | None = None,
+    playbook_context: str = "",
 ) -> dict[str, Any]:
     if node.type == "start":
         return dict(state.get("inputs") or {})
     if node.type == "agent":
-        return await _run_agent_node(node, state, start_id, agents)
+        return await _run_agent_node(node, state, start_id, agents, playbook_context)
     if node.type == "tool":
         return await _run_tool_node(node, state, start_id, tools)
     if node.type in ("condition", "parallel_fork", "parallel_join"):
@@ -174,6 +218,52 @@ def _node_timeout(node: IRNode, agents: AgentRegistry, tools: ToolRegistry) -> f
     return _DEFAULT_NODE_TIMEOUT
 
 
+async def _safe_before_hook(hooks: NodeLifecycleHooks | None, ctx: NodeHookContext) -> str:
+    """Run `before_node` hook, isolating non-bubble memory failures from node runs."""
+    if hooks is None or ctx.node_type != "agent":
+        return ""
+    try:
+        context = await hooks.before_node(ctx)
+    except GraphBubbleUp:
+        raise
+    except Exception as exc:  # noqa: BLE001 - scene memory lookup must never fail a workflow node
+        logger.warning("cross-track before_node hook failed for %s: %s", ctx.scene_id, exc)
+        return ""
+    return context if isinstance(context, str) else ""
+
+
+def _wants_node_receipt(node: IRNode) -> bool:
+    """Default node receipts to agent nodes only, plus explicit `cross_track_receipt` opt-in."""
+    return node.type in ("agent", "subgraph") or node.config.get("cross_track_receipt") is True
+
+
+async def _safe_after_hook(
+    hooks: NodeLifecycleHooks | None,
+    ctx: NodeHookContext,
+    outcome: NodeOutcome,
+    *,
+    enabled: bool = True,
+) -> dict[str, Any]:
+    """Run `after_node` hook when enabled and return extra JSON-safe event metadata."""
+    if hooks is None or not enabled:
+        return {}
+    try:
+        extra = await hooks.after_node(ctx, outcome)
+    except GraphBubbleUp:
+        raise
+    except Exception as exc:  # noqa: BLE001 - scene receipt failure must never change node outcome
+        logger.warning("cross-track after_node hook failed for %s: %s", ctx.scene_id, exc)
+        return {}
+    return dict(extra) if isinstance(extra, Mapping) else {}
+
+
+def _cleanup_hooks(hooks: NodeLifecycleHooks | None, ctx: NodeHookContext) -> None:
+    """Invoke hook cleanup hook without ever failing node control flow."""
+    if hooks is None or hooks.cleanup is None:
+        return
+    hooks.cleanup(ctx)
+
+
 def _wrap_node(
     node: IRNode,
     *,
@@ -183,6 +273,9 @@ def _wrap_node(
     on_event: NodeEventCallback | None,
     approval_mapping: Mapping[str, list[str]] | None = None,
     subgraph_context: Mapping[str, Any] | None = None,
+    node_hooks: NodeLifecycleHooks | None = None,
+    run_id: str | None = None,
+    workflow_id: str = "",
 ) -> Callable[[WorkflowState], Awaitable[dict[str, Any]]]:
     timeout = _node_timeout(node, agents, tools)
     emitted_start = False
@@ -202,47 +295,148 @@ def _wrap_node(
                     "node_type": node.type,
                 }
             )
+        hook_ctx = NodeHookContext(
+            run_id=run_id,
+            workflow_id=workflow_id,
+            node_id=node.id,
+            node_type=node.type,
+            title=node.display_name(),
+            scene_id=node_scene_id(workflow_id or "workflow", node.id),
+            inputs={},
+        )
+        playbook_context = await _safe_before_hook(node_hooks, hook_ctx)
         try:
-            raw = await asyncio.wait_for(
-                _compute_node(node, state, start_id, agents, tools, approval_mapping, subgraph_context),
-                timeout=timeout,
+            return await _execute_wrapped_node(
+                node,
+                state,
+                hook_ctx=hook_ctx,
+                playbook_context=playbook_context,
+                node_timeout_seconds=timeout,
+                start_id=start_id,
+                agents=agents,
+                tools=tools,
+                approval_mapping=approval_mapping,
+                subgraph_context=subgraph_context,
+                node_hooks=node_hooks,
+                on_event=on_event,
+                started=started,
             )
-        except GraphBubbleUp:
-            raise
-        except Exception as exc:
-            cause = TimeoutError(f"执行超时 (超过 timeout_seconds={timeout:g} 秒)") if isinstance(exc, TimeoutError) else exc
-            wrapped = exc if isinstance(exc, NodeExecutionError) else NodeExecutionError(node.id, node.display_name(), cause)
-            if on_event is not None:
-                await on_event(
-                    {
-                        "kind": "node.failed",
-                        "node_id": node.id,
-                        "title": node.display_name(),
-                        "node_type": node.type,
-                        "error": str(wrapped),
-                    }
-                )
-            raise wrapped from exc
-
-        duration_ms = int((time.monotonic() - started) * 1000)
-        output_for_event = raw.get("__end_outputs__") if node.type == "end" else raw
-        update: dict[str, Any] = {"node_outputs": {node.id: output_for_event}}
-        if node.type == "end":
-            update["result"] = output_for_event
-        if on_event is not None:
-            await on_event(
-                {
-                    "kind": "node.completed",
-                    "node_id": node.id,
-                    "title": node.display_name(),
-                    "node_type": node.type,
-                    "output": output_for_event,
-                    "duration_ms": duration_ms,
-                }
-            )
-        return update
+        finally:
+            _cleanup_hooks(node_hooks, hook_ctx)
 
     return run_node
+
+
+async def _execute_wrapped_node(
+    node: IRNode,
+    state: WorkflowState,
+    *,
+    hook_ctx: NodeHookContext,
+    playbook_context: str,
+    node_timeout_seconds: float,
+    start_id: str,
+    agents: AgentRegistry,
+    tools: ToolRegistry,
+    approval_mapping: Mapping[str, list[str]] | None,
+    subgraph_context: Mapping[str, Any] | None,
+    node_hooks: NodeLifecycleHooks | None,
+    on_event: NodeEventCallback | None,
+    started: float,
+) -> dict[str, Any]:
+    """Compute one node body, emit failure/completion hooks and events, then return state update."""
+    receipt_enabled = _wants_node_receipt(node)
+    injected = _agent_playbook_injected(node, agents, playbook_context)
+    try:
+        raw = await asyncio.wait_for(
+            _compute_node(node, state, start_id, agents, tools, approval_mapping, subgraph_context, playbook_context),
+            timeout=node_timeout_seconds,
+        )
+    except GraphBubbleUp:
+        raise
+    except Exception as exc:
+        cause = TimeoutError(f"执行超时 (超过 timeout_seconds={node_timeout_seconds:g} 秒)") if isinstance(exc, TimeoutError) else exc
+        wrapped = exc if isinstance(exc, NodeExecutionError) else NodeExecutionError(node.id, node.display_name(), cause)
+        await _report_node_failure(
+            node,
+            hook_ctx,
+            wrapped=wrapped,
+            playbook_context=playbook_context,
+            injected=injected,
+            receipt_enabled=receipt_enabled,
+            node_hooks=node_hooks,
+            on_event=on_event,
+            started=started,
+        )
+        raise wrapped from exc
+
+    duration_ms = int((time.monotonic() - started) * 1000)
+    output_for_event = raw.get("__end_outputs__") if node.type == "end" else raw
+    extra_event = await _safe_after_hook(
+        node_hooks,
+        hook_ctx,
+        NodeOutcome(
+            outcome="success",
+            output=output_for_event,
+            duration_ms=duration_ms,
+            playbook_context=playbook_context,
+            playbook_injected=injected,
+        ),
+        enabled=receipt_enabled,
+    )
+    update: dict[str, Any] = {"node_outputs": {node.id: output_for_event}}
+    if node.type == "end":
+        update["result"] = output_for_event
+    if on_event is not None:
+        await on_event(
+            {
+                "kind": "node.completed",
+                "node_id": node.id,
+                "title": node.display_name(),
+                "node_type": node.type,
+                "output": output_for_event,
+                "duration_ms": duration_ms,
+                **extra_event,
+            }
+        )
+    return update
+
+
+async def _report_node_failure(
+    node: IRNode,
+    hook_ctx: NodeHookContext,
+    *,
+    wrapped: NodeExecutionError,
+    playbook_context: str,
+    injected: bool,
+    receipt_enabled: bool,
+    node_hooks: NodeLifecycleHooks | None,
+    on_event: NodeEventCallback | None,
+    started: float,
+) -> None:
+    """Wrap failure cause, record failure hook receipt, and emit `node.failed` event."""
+    duration_ms = int((time.monotonic() - started) * 1000)
+    await _safe_after_hook(
+        node_hooks,
+        hook_ctx,
+        NodeOutcome(
+            outcome="failure",
+            error=str(wrapped),
+            duration_ms=duration_ms,
+            playbook_context=playbook_context,
+            playbook_injected=injected,
+        ),
+        enabled=receipt_enabled,
+    )
+    if on_event is not None:
+        await on_event(
+            {
+                "kind": "node.failed",
+                "node_id": node.id,
+                "title": node.display_name(),
+                "node_type": node.type,
+                "error": str(wrapped),
+            }
+        )
 
 
 def _add_condition_router(builder: StateGraph, node: IRNode, edges: list[IREdge]) -> None:
@@ -433,6 +627,8 @@ def _compile_subgraph_mount(
     snapshots: dict[str, dict[int, Mapping[str, Any]]],
     version_lookup: VersionLookup | None,
     check_deprecated: bool,
+    node_hooks: NodeLifecycleHooks | None = None,
+    run_id: str | None = None,
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
     """Compile target pin IR and return child compiled with inherited checkpointer."""
     target_wf_id = str(node.config.get("target_workflow_id") or "").strip()
@@ -464,8 +660,50 @@ def _compile_subgraph_mount(
         subgraph_versions=snapshots,
         version_lookup=version_lookup,
         check_deprecated=check_deprecated,
+        node_hooks=node_hooks,
+        run_id=run_id,
         _subgraph_context={**context, "child_input_schema": child_ir.input_schema},
     )
+
+
+def _wrap_mount_receipt_sink(
+    node: IRNode,
+    *,
+    workflow_id: str,
+    run_id: str | None,
+    node_hooks: NodeLifecycleHooks | None,
+    outer_sink: NodeEventCallback | None,
+) -> NodeEventCallback | None:
+    """Observe translated root subgraph events to write one mount-node receipt."""
+    if node_hooks is None and outer_sink is None:
+        return None
+    scene_id = node_scene_id(workflow_id, node.id)
+    hook_ctx = NodeHookContext(
+        run_id=run_id,
+        workflow_id=workflow_id,
+        node_id=node.id,
+        node_type="subgraph",
+        title=node.display_name(),
+        scene_id=scene_id,
+        inputs={},
+    )
+    finished = False
+
+    async def sink(event: dict[str, Any]) -> None:
+        nonlocal finished
+        if outer_sink is not None:
+            await outer_sink(event)
+        kind = event.get("kind")
+        if node_hooks is None or finished or kind not in ("node.completed", "node.failed"):
+            return
+        finished = True
+        if kind == "node.completed":
+            outcome = NodeOutcome(outcome="success", output=event.get("output") if isinstance(event.get("output"), Mapping) else None)
+        else:
+            outcome = NodeOutcome(outcome="failure", error=str(event.get("error") or "子流程执行失败"))
+        await _safe_after_hook(node_hooks, hook_ctx, outcome, enabled=True)
+
+    return sink
 
 
 def _subgraph_boundary_ids(ir: WorkflowIR) -> tuple[str, str]:
@@ -484,6 +722,8 @@ def compile_workflow(
     subgraph_versions: Mapping[str, Mapping[int, Mapping[str, Any]]] | None = None,
     version_lookup: VersionLookup | None = None,
     check_deprecated: bool = True,
+    node_hooks: NodeLifecycleHooks | None = None,
+    run_id: str | None = None,
     _subgraph_context: Mapping[str, Any] | None = None,
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
     """Validate and compile Workflow IR into a checkpointer-backed StateGraph.
@@ -501,6 +741,10 @@ def compile_workflow(
         subgraph_versions: Preloaded `{workflow_id: {pin_version: version_item}}`.
         version_lookup: Optional synchronous lookup for additional pin snapshots.
         check_deprecated: Reject deprecated pin versions on new compile (False on resume).
+        node_hooks: Optional cross-track node lifecycle hooks (`before_node`
+            injects scene playbook into model agent nodes; `after_node` writes
+            scene receipts and event extras). Defaults to None (disabled).
+        run_id: Optional platform run ID passed to `node_hooks` for receipt keys.
 
     Returns:
         Compiled LangGraph `StateGraph` ready for `ainvoke`/`astream`.
@@ -543,16 +787,25 @@ def compile_workflow(
             mount_context = _child_context_for_mount(
                 node, ir, _subgraph_context, str(node.config["target_workflow_id"]), int(node.config["target_version"])
             )
+            mount_sink = _wrap_mount_receipt_sink(
+                node,
+                workflow_id=ir.workflow_id,
+                run_id=run_id,
+                node_hooks=node_hooks,
+                outer_sink=on_node_event,
+            )
             child_graph = _compile_subgraph_mount(
                 node,
                 agents=agents,
                 tools=tools,
                 approver_registry=approver_registry,
-                on_node_event=on_node_event,
+                on_node_event=mount_sink,
                 context=mount_context,
                 snapshots=snapshots,
                 version_lookup=version_lookup,
                 check_deprecated=check_deprecated,
+                node_hooks=node_hooks,
+                run_id=run_id,
             )
             builder.add_node(node.id, child_graph)
             continue
@@ -565,6 +818,9 @@ def compile_workflow(
             on_event=node_event_sink,
             approval_mapping=approval_mappings.get(node.id),
             subgraph_context=_subgraph_context,
+            node_hooks=node_hooks,
+            run_id=run_id,
+            workflow_id=ir.workflow_id,
         )
         builder.add_node(node.id, runner)
     if _subgraph_context is not None:
