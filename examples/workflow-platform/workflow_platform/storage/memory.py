@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 from workflow_platform.storage.base import (
     DraftConflictError,
@@ -169,6 +172,14 @@ class InMemoryStorage:
         async with self._lock:
             record = self._runs.get(run_id)
             return copy.deepcopy(record) if record is not None else None
+
+    async def list_runs(self, *, statuses: Sequence[str] | None = None) -> list[dict[str, Any]]:
+        """List run records optionally filtered by status, newest started first."""
+        wanted = set(statuses) if statuses is not None else None
+        async with self._lock:
+            rows = [r for r in self._runs.values() if wanted is None or r.get("status") in wanted]
+        rows.sort(key=lambda r: (str(r.get("started_at") or ""), str(r["run_id"])), reverse=True)
+        return copy.deepcopy(rows)
 
     async def update_run(
         self,

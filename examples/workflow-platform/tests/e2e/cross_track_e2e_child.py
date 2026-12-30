@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from playwright.sync_api import Error as PlaywrightError, expect, sync_playwright
+from production_e2e_chains import run_production_chains
 
 from workflow_platform.cross_track.scene_ids import node_scene_id, phase_scene_id, workflow_scene_id
 
@@ -63,10 +64,18 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _api_json(api_base: str, method: str, path: str, body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+def _api_json(
+    api_base: str,
+    method: str,
+    path: str,
+    body: dict[str, Any] | None = None,
+    *,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, Any]]:
     data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
-    headers = {"Content-Type": "application/json"} if data is not None else {}
-    req = urllib.request.Request(f"{api_base}{path}", data=data, headers=headers, method=method)  # noqa: S310 - loopback only
+    req_headers = {"Content-Type": "application/json"} if data is not None else {}
+    req_headers.update(headers or {})
+    req = urllib.request.Request(f"{api_base}{path}", data=data, headers=req_headers, method=method)  # noqa: S310 - loopback only
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310 - loopback E2E server URL
             raw = resp.read().decode("utf-8")
@@ -530,6 +539,7 @@ def main() -> int:
                 page = context.new_page()
                 fixed_run_id = _run_fixed_chain(page, api_base, web_base, artifact_dir)
                 dyn_run_id, cancelled_run_id, cancel_elapsed = _run_dynamic_chain(page, api_base, artifact_dir)
+                production_summary = run_production_chains(page, api_base, web_base, artifact_dir)
                 context.close()
             finally:
                 browser.close()
@@ -540,6 +550,7 @@ def main() -> int:
             "cancelled_run_id": cancelled_run_id,
             "cancel_elapsed_seconds": round(cancel_elapsed, 3),
             "screenshots_dir": str(artifact_dir),
+            "production": production_summary,
         }
         _emit(f"E2E_SUMMARY: {json.dumps(summary)}")
         return 0

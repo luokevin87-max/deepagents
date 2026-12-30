@@ -80,7 +80,42 @@ def test_e2e_job_steps_pin_actions_install_browsers_and_require_e2e() -> None:
     assert "tests/integration_tests/test_cross_track_e2e.py" in runs
     assert "tests/integration_tests/test_cross_track_pg_live.py" in runs
     assert "postgresql://postgres:postgres@127.0.0.1:5432/workflow_t21" in runs
+    assert "workflow_t22" in runs and "CREATE DATABASE workflow_t22" in runs
+    for t22_test in (
+        "tests/integration_tests/test_audit_postgres_live.py",
+        "tests/integration_tests/test_recovery_postgres_live.py",
+        "tests/integration_tests/test_compose_runtime_live.py",
+        "tests/integration_tests/test_postgres_atomic_leases_live.py",
+    ):
+        assert t22_test in runs
     assert any("nothing to commit, working tree clean" in str(s.get("run", "")) for s in job["steps"])
+
+
+def test_e2e_job_runs_t22_pg_tests_against_t22_database() -> None:
+    job = _load_workflow()["jobs"][JOB]
+    create_steps = [s for s in job["steps"] if "CREATE DATABASE workflow_t22" in str(s.get("run", ""))]
+    assert len(create_steps) == 1
+    assert "pg_database" in create_steps[0]["run"]
+    assert "postgresql://postgres:postgres@127.0.0.1:5432/postgres" in create_steps[0]["run"]
+
+    expected_files = {
+        "tests/integration_tests/test_audit_postgres_live.py",
+        "tests/integration_tests/test_recovery_postgres_live.py",
+        "tests/integration_tests/test_compose_runtime_live.py",
+        "tests/integration_tests/test_postgres_atomic_leases_live.py",
+    }
+    pg_steps = [
+        s
+        for s in job["steps"]
+        if "WORKFLOW_PLATFORM_TEST_PG_DSN=postgresql://postgres:postgres@127.0.0.1:5432/workflow_t22" in str(s.get("run", ""))
+    ]
+    assert len(pg_steps) == 1
+    cmd = str(pg_steps[0]["run"])
+    assert "pytest -q -p no:xdist" in cmd
+    for filename in expected_files:
+        assert filename in cmd
+    assert "test_cross_track_pg_live.py" not in cmd
+    assert "test_cross_track_e2e.py" not in cmd
 
 
 def test_playwright_is_in_platform_test_group_and_lock() -> None:

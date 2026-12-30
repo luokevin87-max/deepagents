@@ -1,0 +1,40 @@
+# Single-replica / single-worker deployment example (D4).
+# Assumption: `deepagents-workflow-platform:local` is a prebuilt image containing this
+# package and its dependencies (or supply your own `build:` stanza). `--workers 1` and
+# `deploy.replicas: 1` are mandatory because the Postgres session advisory lock
+# refuses a second overlapping instance and run tasks live in one process memory.
+services:
+  workflow-platform:
+    image: deepagents-workflow-platform:local
+    restart: unless-stopped
+    deploy:
+      replicas: 1
+    command:
+      - python
+      - -m
+      - uvicorn
+      - workflow_platform.server.app:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --workers
+      - "1"
+    environment:
+      # Required non-empty DSN; compose fails fast instead of silently using memory.
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set to a postgresql:// DSN}
+      CHECKPOINTER_MODE: "postgres"
+      SINGLE_INSTANCE_LOCK: "true"
+    ports:
+      - "8000:8000"
+    healthcheck:
+      # python:3.12-slim has no curl; use stdlib urllib against /api/v1/health.
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=2).read()"
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 20s

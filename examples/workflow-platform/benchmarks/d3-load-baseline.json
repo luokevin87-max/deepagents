@@ -1,0 +1,137 @@
+{
+  "git_sha": "0c12ebba6fc11113aa3b584b7a1249215cb5db67",
+  "timestamp": "2026-12-29T09:47:14.473594+00:00",
+  "hardware": {
+    "model": "Apple M4",
+    "cpu_cores": 10,
+    "memory_bytes": 25769803776,
+    "os": "macOS 27.3",
+    "machine": "arm64",
+    "calibration_note_zh": "Day-0 00 报告无硬件规格, 本次按子计划默认阈值 API P95<=500ms / SSE P95<=1s 校准"
+  },
+  "postgres_version": "PostgreSQL 16.16 on aarch64-unknown-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit",
+  "pg_max_connections": 100,
+  "workers": 1,
+  "python_version": "3.12.13",
+  "uvicorn_version": "0.58.0",
+  "parameters": {
+    "running_count": 20,
+    "pending_count": 20,
+    "sse_runs": 40,
+    "put_concurrency": 10,
+    "get_concurrency": 5,
+    "sse_heartbeat_interval_seconds": 0.5,
+    "sse_trigger_stagger_seconds": 0.12,
+    "warmup_seconds": 2.0,
+    "window_seconds": 10.0,
+    "dsn_dbname": "workflow_load_test"
+  },
+  "pre_load_state": {
+    "running_count": 20,
+    "pending_count": 20
+  },
+  "mid_window_samples": [
+    {
+      "running_count": 20,
+      "pending_count": 20,
+      "source": "postgres_direct_query",
+      "elapsed_s": 0.022
+    },
+    {
+      "running_count": 20,
+      "pending_count": 20,
+      "source": "postgres_direct_query",
+      "elapsed_s": 1.547
+    },
+    {
+      "running_count": 20,
+      "pending_count": 20,
+      "source": "postgres_direct_query",
+      "elapsed_s": 3.061
+    },
+    {
+      "running_count": 20,
+      "pending_count": 20,
+      "source": "postgres_direct_query",
+      "elapsed_s": 4.576
+    },
+    {
+      "running_count": 20,
+      "pending_count": 20,
+      "source": "postgres_direct_query",
+      "elapsed_s": 6.086
+    },
+    {
+      "running_count": 20,
+      "pending_count": 20,
+      "source": "postgres_direct_query",
+      "elapsed_s": 7.604
+    },
+    {
+      "running_count": 20,
+      "pending_count": 20,
+      "source": "postgres_direct_query",
+      "elapsed_s": 9.117
+    },
+    {
+      "running_count": 20,
+      "pending_count": 20,
+      "source": "postgres_direct_query",
+      "elapsed_s": 10.636
+    }
+  ],
+  "api": {
+    "draft_save_put": {
+      "sample_count": 3247,
+      "error_count": 0,
+      "error_rate": 0.0,
+      "min_ms": 7.305,
+      "mean_ms": 34.042,
+      "p50_ms": 17.532,
+      "p95_ms": 109.489,
+      "p99_ms": 280.482,
+      "max_ms": 1107.65
+    },
+    "pending_interrupts_get": {
+      "sample_count": 896,
+      "error_count": 0,
+      "error_rate": 0.0,
+      "min_ms": 6.074,
+      "mean_ms": 61.903,
+      "p50_ms": 31.193,
+      "p95_ms": 212.395,
+      "p99_ms": 507.031,
+      "max_ms": 894.962
+    },
+    "http_status_counts": {
+      "200": 4143
+    }
+  },
+  "sse": {
+    "sample_count": 280,
+    "error_count": 0,
+    "error_rate": 0.0,
+    "min_ms": 10.363,
+    "mean_ms": 36.462,
+    "p50_ms": 33.519,
+    "p95_ms": 64.254,
+    "p99_ms": 89.281,
+    "max_ms": 199.928,
+    "event_types": {
+      "run.resumed": 40,
+      "node.completed": 120,
+      "node.started": 80,
+      "run.completed": 40
+    },
+    "replay_watermark_policy_zh": "订阅使用 Last-Event-ID=订阅前 max(seq), 仅统计订阅建立后 seq>watermark 的实时事件帧"
+  },
+  "thresholds": {
+    "api_p95_ms_max": 500,
+    "sse_p95_ms_max": 1000,
+    "error_rate_max": 0.0,
+    "max_409_allowed": 0
+  },
+  "mid_window_state_ok": true,
+  "pass": true,
+  "reproduce_command": "cd examples/workflow-platform && env -u PYTHONPATH .venv/bin/python scripts/load_baseline.py --dsn postgresql://postgres:postgres@127.0.0.1:55432/workflow_load_test --out benchmarks/d3-load-baseline.json"
+}

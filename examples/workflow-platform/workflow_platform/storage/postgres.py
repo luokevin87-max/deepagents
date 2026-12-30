@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import psycopg
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    import psycopg
+
 from psycopg.types.json import Jsonb
+from psycopg_pool import ConnectionPool
 
 from workflow_platform.storage.base import DraftConflictError, utc_now_iso
 from workflow_platform.storage.postgres_approvals import PostgresInterruptMixin
@@ -190,27 +196,78 @@ def _run_row(row: tuple[Any, ...]) -> dict[str, Any]:
 
 
 class PostgresStorage(PostgresInterruptMixin):
-    """Short-lived sync-`psycopg` transactions wrapped via `asyncio.to_thread`.
+    """Pooled sync-`psycopg` transactions wrapped via `asyncio.to_thread`.
 
     Row locks (`FOR UPDATE`) serialize draft revision checks and per-run `seq`
     assignment atomically; SQL statements are fixed literals with parameters.
     """
 
-    def __init__(self, database_url: str) -> None:
-        """Store Postgres connection string."""
+    def __init__(self, database_url: str, *, use_pool: bool = False) -> None:
+        """Store Postgres DSN; `use_pool=True` enables a shared pool opened by `init()`."""
         self._dsn = database_url
+        self._use_pool = use_pool
+        self._pool: ConnectionPool | None = None
+        self._pool_guard = threading.Lock()
+
+    def _ensure_pool_sync(self) -> None:
+        with self._pool_guard:
+            if self._pool is None:
+                pool = ConnectionPool(
+                    self._dsn,
+                    min_size=8,
+                    max_size=24,
+                    open=False,
+                    timeout=15.0,
+                    check=ConnectionPool.check_connection,
+                    kwargs={"autocommit": False},
+                )
+                pool.open(wait=True, timeout=15.0)
+                self._pool = pool
+
+    @property
+    def database_url(self) -> str:
+        """Return the read-only Postgres connection string."""
+        return self._dsn
+
+    async def list_runs(self, *, statuses: Sequence[str] | None = None) -> list[dict[str, Any]]:
+        """List run records optionally filtered by status, newest started first."""
+        return await asyncio.to_thread(self._list_runs_sync, tuple(statuses) if statuses is not None else None)
+
+    def _list_runs_sync(self, statuses: tuple[str, ...] | None) -> list[dict[str, Any]]:
+        base_sql = (
+            "SELECT run_id, thread_id, workflow_id, status, input_json, output_json, error, node_states, "
+            "started_at, finished_at, ir_snapshot, interrupt_id, updated_at, mode, version, draft_revision, ir_sha256, "
+            "created_by FROM runs"
+        )
+        with self._connection() as conn, conn.cursor() as cur:
+            if statuses:
+                placeholders = ", ".join(["%s"] * len(statuses))
+                cur.execute(f"{base_sql} WHERE status IN ({placeholders}) ORDER BY started_at DESC", statuses)
+            else:
+                cur.execute(f"{base_sql} ORDER BY started_at DESC")
+            return [_run_row(row) for row in cur.fetchall()]
 
     async def init(self) -> None:
         """Create tables and indexes if they do not exist."""
         await asyncio.to_thread(self._init_sync)
 
     def _init_sync(self) -> None:
-        with psycopg.connect(self._dsn) as conn, conn.cursor() as cur:
+        if self._use_pool:
+            self._ensure_pool_sync()
+        with self._connection() as conn, conn.cursor() as cur:
             cur.execute(POSTGRES_SCHEMA_SQL)
             conn.commit()
 
     async def close(self) -> None:
-        """No persistent pool to close (per-op connections)."""
+        """Close the shared connection pool; subsequent init() reopens it cleanly."""
+        await asyncio.to_thread(self._close_pool_sync)
+
+    def _close_pool_sync(self) -> None:
+        with self._pool_guard:
+            pool = self._pool
+            self._pool = None
+        if pool is not None:
+            pool.close()
 
     def _upsert_draft_sync(
         self,
@@ -221,7 +278,7 @@ class PostgresStorage(PostgresInterruptMixin):
         updated_by: str | None = None,
     ) -> dict[str, Any]:
         with (
-            psycopg.connect(self._dsn) as conn,
+            self._connection() as conn,
             conn.transaction(),
             conn.cursor() as cur,
         ):
@@ -258,7 +315,7 @@ class PostgresStorage(PostgresInterruptMixin):
         return await asyncio.to_thread(self._list_drafts_sync)
 
     def _list_drafts_sync(self) -> list[dict[str, Any]]:
-        with psycopg.connect(self._dsn) as conn, conn.cursor() as cur:
+        with self._connection() as conn, conn.cursor() as cur:
             cur.execute(_SELECT_DRAFTS_ALL_SQL)
             return [_draft_row(r) for r in cur.fetchall()]
 
@@ -267,7 +324,7 @@ class PostgresStorage(PostgresInterruptMixin):
         return await asyncio.to_thread(self._get_draft_sync, workflow_id)
 
     def _get_draft_sync(self, workflow_id: str) -> dict[str, Any] | None:
-        with psycopg.connect(self._dsn) as conn, conn.cursor() as cur:
+        with self._connection() as conn, conn.cursor() as cur:
             cur.execute(_SELECT_DRAFT_ONE_SQL, (workflow_id,))
             row = cur.fetchone()
         return _draft_row(row) if row is not None else None
@@ -312,7 +369,7 @@ class PostgresStorage(PostgresInterruptMixin):
         expected_revision: int | None,
     ) -> dict[str, Any]:
         with (
-            psycopg.connect(self._dsn) as conn,
+            self._connection() as conn,
             conn.transaction(),
             conn.cursor() as cur,
         ):
@@ -356,7 +413,7 @@ class PostgresStorage(PostgresInterruptMixin):
         return await asyncio.to_thread(self._get_version_sync, workflow_id, version)
 
     def _get_version_sync(self, workflow_id: str, version: int) -> dict[str, Any] | None:
-        with psycopg.connect(self._dsn) as conn, conn.cursor() as cur:
+        with self._connection() as conn, conn.cursor() as cur:
             cur.execute(
                 f"SELECT {_VERSION_RETURNING_COLS} FROM workflow_versions WHERE workflow_id=%s AND version=%s",  # noqa: S608 — static literal columns
                 (workflow_id, version),
@@ -371,7 +428,7 @@ class PostgresStorage(PostgresInterruptMixin):
     def _get_latest_version_sync(self, workflow_id: str, *, include_deprecated: bool) -> dict[str, Any] | None:
         base_sql = f"SELECT {_VERSION_RETURNING_COLS} FROM workflow_versions WHERE workflow_id=%s"  # noqa: S608 — static literal columns
         sql = f"{base_sql} ORDER BY version DESC LIMIT 1" if include_deprecated else f"{base_sql} AND deprecated=FALSE ORDER BY version DESC LIMIT 1"
-        with psycopg.connect(self._dsn) as conn, conn.cursor() as cur:
+        with self._connection() as conn, conn.cursor() as cur:
             cur.execute(sql, (workflow_id,))
             row = cur.fetchone()
         return _version_row(row) if row is not None else None
@@ -383,7 +440,7 @@ class PostgresStorage(PostgresInterruptMixin):
     def _list_versions_sync(self, workflow_id: str, *, include_deprecated: bool) -> list[dict[str, Any]]:
         base_sql = f"SELECT {_VERSION_RETURNING_COLS} FROM workflow_versions WHERE workflow_id=%s"  # noqa: S608 — static literal columns
         sql = f"{base_sql} ORDER BY version DESC" if include_deprecated else f"{base_sql} AND deprecated=FALSE ORDER BY version DESC"
-        with psycopg.connect(self._dsn) as conn, conn.cursor() as cur:
+        with self._connection() as conn, conn.cursor() as cur:
             cur.execute(sql, (workflow_id,))
             return [_version_row(r) for r in cur.fetchall()]
 
@@ -392,7 +449,7 @@ class PostgresStorage(PostgresInterruptMixin):
         return await asyncio.to_thread(self._deprecate_version_sync, workflow_id, version, deprecated=deprecated)
 
     def _deprecate_version_sync(self, workflow_id: str, version: int, *, deprecated: bool) -> dict[str, Any] | None:
-        with psycopg.connect(self._dsn) as conn, conn.cursor() as cur:
+        with self._connection() as conn, conn.cursor() as cur:
             cur.execute(
                 f"UPDATE workflow_versions SET deprecated=%s WHERE workflow_id=%s AND version=%s RETURNING {_VERSION_RETURNING_COLS}",  # noqa: S608 — static literal columns
                 (deprecated, workflow_id, version),
@@ -406,7 +463,7 @@ class PostgresStorage(PostgresInterruptMixin):
         await asyncio.to_thread(self._create_run_sync, record)
 
     def _create_run_sync(self, record: dict[str, Any]) -> None:
-        with psycopg.connect(self._dsn) as conn, conn.cursor() as cur:
+        with self._connection() as conn, conn.cursor() as cur:
             cur.execute(
                 _INSERT_RUN_SQL,
                 (
@@ -437,7 +494,7 @@ class PostgresStorage(PostgresInterruptMixin):
         return await asyncio.to_thread(self._get_run_sync, run_id)
 
     def _get_run_sync(self, run_id: str) -> dict[str, Any] | None:
-        with psycopg.connect(self._dsn) as conn, conn.cursor() as cur:
+        with self._connection() as conn, conn.cursor() as cur:
             cur.execute(_SELECT_RUN_SQL, (run_id,))
             row = cur.fetchone()
         return _run_row(row) if row is not None else None
@@ -476,7 +533,7 @@ class PostgresStorage(PostgresInterruptMixin):
         interrupt_id: str | None,
     ) -> None:
         with (
-            psycopg.connect(self._dsn) as conn,
+            self._connection() as conn,
             conn.transaction(),
             conn.cursor() as cur,
         ):
@@ -495,7 +552,7 @@ class PostgresStorage(PostgresInterruptMixin):
 
     def _append_event_sync(self, run_id: str, event_type: str, ts: str, data: dict[str, Any]) -> dict[str, Any]:
         with (
-            psycopg.connect(self._dsn) as conn,
+            self._connection() as conn,
             conn.transaction(),
             conn.cursor() as cur,
         ):
@@ -520,7 +577,7 @@ class PostgresStorage(PostgresInterruptMixin):
         return await asyncio.to_thread(self._append_event_sync, run_id, event_type, ts, data)
 
     def _list_events_sync(self, run_id: str, after_seq: int) -> list[dict[str, Any]]:
-        with psycopg.connect(self._dsn) as conn, conn.cursor() as cur:
+        with self._connection() as conn, conn.cursor() as cur:
             cur.execute(
                 "SELECT seq, run_id, ts, event_type, payload FROM run_events WHERE run_id=%s AND seq>%s ORDER BY seq ASC",
                 (run_id, after_seq),

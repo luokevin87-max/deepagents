@@ -1,0 +1,1136 @@
+[
+  {
+    "key": "contract_clause_review",
+    "title": "合同条款复核",
+    "workflow_id": "contract_clause_review",
+    "description_zh": "提取合同编号、金额与相对方并筛查条款风险; 低于 10 万且合规免审, 10 万及以上或不合规提交总经理复核。",
+    "operation_guide_zh": "入口路径: 工作台「模板」下拉选择「合同条款复核」。 字段示例: contract_no=HT-2026-001, amount=5000, seller=华东供应商(合同编号以 RISK 开头会判定 compliant=false)。 金额阈值与审批角色: >= 100000 元或 compliant=false 进入总经理 general_manager 复核, 其余免审。 通过/驳回含义: 审批中心通过后 result=approved; 驳回后 result=rejected 并附审批意见 comment。 防错提示: 即使金额仅 5000 元, 只要编号触发 RISK 不合规也会强制进入总经理审批, 切勿误以为小额必免审。",
+    "ir": {
+      "schema_version": "1.0",
+      "workflow_id": "contract_clause_review",
+      "title": "合同条款复核",
+      "description": "提取合同要素并筛查条款风险; 金额低于 10 万且合规免审, 10 万及以上或条款不合规进入总经理复核。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "contract_no": {
+            "type": "string",
+            "title": "合同编号"
+          },
+          "amount": {
+            "type": "number",
+            "title": "合同金额"
+          },
+          "seller": {
+            "type": "string",
+            "title": "相对方名称"
+          }
+        },
+        "required": [
+          "contract_no",
+          "amount",
+          "seller"
+        ]
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "contract_no": {
+            "type": "string"
+          },
+          "compliant": {
+            "type": "boolean"
+          },
+          "result": {
+            "type": "string"
+          },
+          "decision": {
+            "type": "string"
+          },
+          "comment": {
+            "type": "string"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "amount": {
+            "type": "number"
+          }
+        }
+      },
+      "nodes": [
+        {
+          "id": "start",
+          "type": "start",
+          "config": {
+            "title": "开始"
+          }
+        },
+        {
+          "id": "extract_contract",
+          "type": "agent",
+          "config": {
+            "title": "合同要素提取",
+            "agent_ref": "contract_clause_extractor",
+            "inputs": {
+              "contract_no": {
+                "type": "ref",
+                "content": [
+                  "start",
+                  "contract_no"
+                ]
+              },
+              "amount": {
+                "type": "ref",
+                "content": [
+                  "start",
+                  "amount"
+                ]
+              },
+              "seller": {
+                "type": "ref",
+                "content": [
+                  "start",
+                  "seller"
+                ]
+              }
+            }
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "contract_no": {
+                "type": "string",
+                "title": "合同编号"
+              },
+              "amount": {
+                "type": "number",
+                "title": "合同金额"
+              },
+              "seller": {
+                "type": "string",
+                "title": "相对方名称"
+              },
+              "clause_summary": {
+                "type": "string",
+                "title": "条款摘要"
+              }
+            }
+          }
+        },
+        {
+          "id": "check_contract",
+          "type": "tool",
+          "config": {
+            "title": "合同风险筛查",
+            "tool_id": "contract_risk_check",
+            "tool_version": "1.0.0",
+            "inputs": {
+              "contract_no": {
+                "type": "ref",
+                "content": [
+                  "extract_contract",
+                  "contract_no"
+                ]
+              },
+              "amount": {
+                "type": "ref",
+                "content": [
+                  "extract_contract",
+                  "amount"
+                ]
+              }
+            }
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "contract_no": {
+                "type": "string",
+                "title": "合同编号"
+              },
+              "compliant": {
+                "type": "boolean",
+                "title": "条款合规"
+              },
+              "risk_level": {
+                "type": "string",
+                "title": "风险等级"
+              }
+            }
+          }
+        },
+        {
+          "id": "amount_check",
+          "type": "condition",
+          "config": {
+            "title": "金额与合规分级",
+            "branches": [
+              {
+                "handle": "high",
+                "label": "大额或条款风险(≥10万/不合规)",
+                "combinator": "or",
+                "conditions": [
+                  {
+                    "left": {
+                      "type": "ref",
+                      "content": [
+                        "extract_contract",
+                        "amount"
+                      ]
+                    },
+                    "op": "gte",
+                    "right": {
+                      "type": "constant",
+                      "content": 100000
+                    }
+                  },
+                  {
+                    "left": {
+                      "type": "ref",
+                      "content": [
+                        "check_contract",
+                        "compliant"
+                      ]
+                    },
+                    "op": "eq",
+                    "right": {
+                      "type": "constant",
+                      "content": false
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "branch": {
+                "type": "string",
+                "title": "命中分支"
+              }
+            }
+          }
+        },
+        {
+          "id": "gm_approval",
+          "type": "approval",
+          "config": {
+            "title": "总经理合同复核",
+            "approver_role": "general_manager",
+            "payload_fields": [
+              "contract_no",
+              "amount",
+              "seller",
+              "compliant"
+            ],
+            "allowed_decisions": [
+              "approve",
+              "reject"
+            ],
+            "timeout_hours": 24
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "decision": {
+                "type": "string",
+                "title": "审批决策"
+              },
+              "comment": {
+                "type": "string",
+                "title": "审批意见"
+              }
+            }
+          }
+        },
+        {
+          "id": "approved_end",
+          "type": "end",
+          "config": {
+            "title": "审批通过结束",
+            "outputs": {
+              "amount": {
+                "type": "ref",
+                "content": [
+                  "extract_contract",
+                  "amount"
+                ]
+              },
+              "branch": {
+                "type": "ref",
+                "content": [
+                  "amount_check",
+                  "branch"
+                ]
+              },
+              "contract_no": {
+                "type": "ref",
+                "content": [
+                  "extract_contract",
+                  "contract_no"
+                ]
+              },
+              "compliant": {
+                "type": "ref",
+                "content": [
+                  "check_contract",
+                  "compliant"
+                ]
+              },
+              "result": {
+                "type": "constant",
+                "content": "approved"
+              },
+              "decision": {
+                "type": "ref",
+                "content": [
+                  "gm_approval",
+                  "decision"
+                ]
+              },
+              "comment": {
+                "type": "ref",
+                "content": [
+                  "gm_approval",
+                  "comment"
+                ]
+              }
+            }
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "amount": {
+                "type": "number"
+              },
+              "branch": {
+                "type": "string"
+              },
+              "contract_no": {
+                "type": "string"
+              },
+              "compliant": {
+                "type": "boolean"
+              },
+              "result": {
+                "type": "string"
+              },
+              "decision": {
+                "type": "string"
+              },
+              "comment": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "id": "rejected_end",
+          "type": "end",
+          "config": {
+            "title": "审批驳回结束",
+            "outputs": {
+              "amount": {
+                "type": "ref",
+                "content": [
+                  "extract_contract",
+                  "amount"
+                ]
+              },
+              "branch": {
+                "type": "ref",
+                "content": [
+                  "amount_check",
+                  "branch"
+                ]
+              },
+              "contract_no": {
+                "type": "ref",
+                "content": [
+                  "extract_contract",
+                  "contract_no"
+                ]
+              },
+              "compliant": {
+                "type": "ref",
+                "content": [
+                  "check_contract",
+                  "compliant"
+                ]
+              },
+              "result": {
+                "type": "constant",
+                "content": "rejected"
+              },
+              "decision": {
+                "type": "ref",
+                "content": [
+                  "gm_approval",
+                  "decision"
+                ]
+              },
+              "comment": {
+                "type": "ref",
+                "content": [
+                  "gm_approval",
+                  "comment"
+                ]
+              }
+            }
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "amount": {
+                "type": "number"
+              },
+              "branch": {
+                "type": "string"
+              },
+              "contract_no": {
+                "type": "string"
+              },
+              "compliant": {
+                "type": "boolean"
+              },
+              "result": {
+                "type": "string"
+              },
+              "decision": {
+                "type": "string"
+              },
+              "comment": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "id": "auto_end",
+          "type": "end",
+          "config": {
+            "title": "免审通过结束",
+            "outputs": {
+              "amount": {
+                "type": "ref",
+                "content": [
+                  "extract_contract",
+                  "amount"
+                ]
+              },
+              "branch": {
+                "type": "ref",
+                "content": [
+                  "amount_check",
+                  "branch"
+                ]
+              },
+              "contract_no": {
+                "type": "ref",
+                "content": [
+                  "extract_contract",
+                  "contract_no"
+                ]
+              },
+              "compliant": {
+                "type": "ref",
+                "content": [
+                  "check_contract",
+                  "compliant"
+                ]
+              },
+              "result": {
+                "type": "constant",
+                "content": "auto_approved"
+              },
+              "decision": {
+                "type": "constant",
+                "content": "approve"
+              },
+              "comment": {
+                "type": "constant",
+                "content": "金额低于阈值且校验合规, 自动免审通过"
+              }
+            }
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "amount": {
+                "type": "number"
+              },
+              "branch": {
+                "type": "string"
+              },
+              "contract_no": {
+                "type": "string"
+              },
+              "compliant": {
+                "type": "boolean"
+              },
+              "result": {
+                "type": "string"
+              },
+              "decision": {
+                "type": "string"
+              },
+              "comment": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      ],
+      "edges": [
+        {
+          "id": "edge_start_agent",
+          "source": "start",
+          "target": "extract_contract"
+        },
+        {
+          "id": "edge_agent_tool",
+          "source": "extract_contract",
+          "target": "check_contract"
+        },
+        {
+          "id": "edge_tool_check",
+          "source": "check_contract",
+          "target": "amount_check"
+        },
+        {
+          "id": "edge_check_high",
+          "source": "amount_check",
+          "target": "gm_approval",
+          "source_handle": "high"
+        },
+        {
+          "id": "edge_check_default",
+          "source": "amount_check",
+          "target": "auto_end",
+          "source_handle": "default"
+        },
+        {
+          "id": "edge_approval_approve",
+          "source": "gm_approval",
+          "target": "approved_end",
+          "source_handle": "approve"
+        },
+        {
+          "id": "edge_approval_reject",
+          "source": "gm_approval",
+          "target": "rejected_end",
+          "source_handle": "reject"
+        }
+      ],
+      "limits": {
+        "run_timeout_seconds": 300,
+        "max_node_executions": 50
+      },
+      "ui": {
+        "positions": {
+          "start": {
+            "x": 40,
+            "y": 220
+          },
+          "extract_contract": {
+            "x": 280,
+            "y": 220
+          },
+          "check_contract": {
+            "x": 540,
+            "y": 220
+          },
+          "amount_check": {
+            "x": 800,
+            "y": 220
+          },
+          "gm_approval": {
+            "x": 1060,
+            "y": 90
+          },
+          "approved_end": {
+            "x": 1340,
+            "y": 10
+          },
+          "rejected_end": {
+            "x": 1340,
+            "y": 190
+          },
+          "auto_end": {
+            "x": 1060,
+            "y": 360
+          }
+        }
+      }
+    }
+  },
+  {
+    "key": "expense_reimbursement",
+    "title": "费用报销审批",
+    "workflow_id": "expense_reimbursement",
+    "description_zh": "提取报销单号、金额与报销人并校验报销制度; 低于 1 万且合规自动通过, 1 万及以上或不合规由部门经理审批。",
+    "operation_guide_zh": "入口路径: 工作台「模板」下拉选择「费用报销审批」。 字段示例: expense_no=BX-2026-001, amount=8000, applicant=张三(报销单号以 INVALID 开头会判定 verified=false)。 金额阈值与审批角色: >= 10000 元或 verified=false 进入部门经理 dept_manager 审批, 其余自动通过。 通过/驳回含义: 批准后 result=approved 进入报销付款依据, 驳回后 result=rejected 需员工整改重提。 防错提示: 低额但票据无效(INVALID)仍会挂起待审, 请确认 expense_no 与发票原件一致。",
+    "ir": {
+      "schema_version": "1.0",
+      "workflow_id": "expense_reimbursement",
+      "title": "费用报销审批",
+      "description": "提取报销单要素并校验报销制度; 低于 1 万且票据合规自动通过, 1 万及以上或票据不合规由部门经理审批。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "expense_no": {
+            "type": "string",
+            "title": "报销单号"
+          },
+          "amount": {
+            "type": "number",
+            "title": "报销金额"
+          },
+          "applicant": {
+            "type": "string",
+            "title": "报销人"
+          }
+        },
+        "required": [
+          "expense_no",
+          "amount",
+          "applicant"
+        ]
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "expense_no": {
+            "type": "string"
+          },
+          "verified": {
+            "type": "boolean"
+          },
+          "result": {
+            "type": "string"
+          },
+          "decision": {
+            "type": "string"
+          },
+          "comment": {
+            "type": "string"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "amount": {
+            "type": "number"
+          }
+        }
+      },
+      "nodes": [
+        {
+          "id": "start",
+          "type": "start",
+          "config": {
+            "title": "开始"
+          }
+        },
+        {
+          "id": "extract_expense",
+          "type": "agent",
+          "config": {
+            "title": "报销要素提取",
+            "agent_ref": "expense_extractor",
+            "inputs": {
+              "expense_no": {
+                "type": "ref",
+                "content": [
+                  "start",
+                  "expense_no"
+                ]
+              },
+              "amount": {
+                "type": "ref",
+                "content": [
+                  "start",
+                  "amount"
+                ]
+              },
+              "applicant": {
+                "type": "ref",
+                "content": [
+                  "start",
+                  "applicant"
+                ]
+              }
+            }
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "expense_no": {
+                "type": "string",
+                "title": "报销单号"
+              },
+              "amount": {
+                "type": "number",
+                "title": "报销金额"
+              },
+              "applicant": {
+                "type": "string",
+                "title": "报销人"
+              },
+              "category": {
+                "type": "string",
+                "title": "费用类别"
+              }
+            }
+          }
+        },
+        {
+          "id": "check_policy",
+          "type": "tool",
+          "config": {
+            "title": "报销制度校验",
+            "tool_id": "expense_policy_check",
+            "tool_version": "1.0.0",
+            "inputs": {
+              "expense_no": {
+                "type": "ref",
+                "content": [
+                  "extract_expense",
+                  "expense_no"
+                ]
+              },
+              "amount": {
+                "type": "ref",
+                "content": [
+                  "extract_expense",
+                  "amount"
+                ]
+              }
+            }
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "expense_no": {
+                "type": "string",
+                "title": "报销单号"
+              },
+              "verified": {
+                "type": "boolean",
+                "title": "票据合规"
+              },
+              "policy_result": {
+                "type": "string",
+                "title": "制度校验结果"
+              }
+            }
+          }
+        },
+        {
+          "id": "amount_check",
+          "type": "condition",
+          "config": {
+            "title": "金额与合规分级",
+            "branches": [
+              {
+                "handle": "high",
+                "label": "大额或票据异常(≥1万/不合规)",
+                "combinator": "or",
+                "conditions": [
+                  {
+                    "left": {
+                      "type": "ref",
+                      "content": [
+                        "extract_expense",
+                        "amount"
+                      ]
+                    },
+                    "op": "gte",
+                    "right": {
+                      "type": "constant",
+                      "content": 10000
+                    }
+                  },
+                  {
+                    "left": {
+                      "type": "ref",
+                      "content": [
+                        "check_policy",
+                        "verified"
+                      ]
+                    },
+                    "op": "eq",
+                    "right": {
+                      "type": "constant",
+                      "content": false
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "branch": {
+                "type": "string",
+                "title": "命中分支"
+              }
+            }
+          }
+        },
+        {
+          "id": "dept_approval",
+          "type": "approval",
+          "config": {
+            "title": "部门经理报销审批",
+            "approver_role": "dept_manager",
+            "payload_fields": [
+              "expense_no",
+              "amount",
+              "applicant",
+              "verified"
+            ],
+            "allowed_decisions": [
+              "approve",
+              "reject"
+            ],
+            "timeout_hours": 24
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "decision": {
+                "type": "string",
+                "title": "审批决策"
+              },
+              "comment": {
+                "type": "string",
+                "title": "审批意见"
+              }
+            }
+          }
+        },
+        {
+          "id": "approved_end",
+          "type": "end",
+          "config": {
+            "title": "审批通过结束",
+            "outputs": {
+              "amount": {
+                "type": "ref",
+                "content": [
+                  "extract_expense",
+                  "amount"
+                ]
+              },
+              "branch": {
+                "type": "ref",
+                "content": [
+                  "amount_check",
+                  "branch"
+                ]
+              },
+              "expense_no": {
+                "type": "ref",
+                "content": [
+                  "extract_expense",
+                  "expense_no"
+                ]
+              },
+              "verified": {
+                "type": "ref",
+                "content": [
+                  "check_policy",
+                  "verified"
+                ]
+              },
+              "result": {
+                "type": "constant",
+                "content": "approved"
+              },
+              "decision": {
+                "type": "ref",
+                "content": [
+                  "dept_approval",
+                  "decision"
+                ]
+              },
+              "comment": {
+                "type": "ref",
+                "content": [
+                  "dept_approval",
+                  "comment"
+                ]
+              }
+            }
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "amount": {
+                "type": "number"
+              },
+              "branch": {
+                "type": "string"
+              },
+              "expense_no": {
+                "type": "string"
+              },
+              "verified": {
+                "type": "boolean"
+              },
+              "result": {
+                "type": "string"
+              },
+              "decision": {
+                "type": "string"
+              },
+              "comment": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "id": "rejected_end",
+          "type": "end",
+          "config": {
+            "title": "审批驳回结束",
+            "outputs": {
+              "amount": {
+                "type": "ref",
+                "content": [
+                  "extract_expense",
+                  "amount"
+                ]
+              },
+              "branch": {
+                "type": "ref",
+                "content": [
+                  "amount_check",
+                  "branch"
+                ]
+              },
+              "expense_no": {
+                "type": "ref",
+                "content": [
+                  "extract_expense",
+                  "expense_no"
+                ]
+              },
+              "verified": {
+                "type": "ref",
+                "content": [
+                  "check_policy",
+                  "verified"
+                ]
+              },
+              "result": {
+                "type": "constant",
+                "content": "rejected"
+              },
+              "decision": {
+                "type": "ref",
+                "content": [
+                  "dept_approval",
+                  "decision"
+                ]
+              },
+              "comment": {
+                "type": "ref",
+                "content": [
+                  "dept_approval",
+                  "comment"
+                ]
+              }
+            }
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "amount": {
+                "type": "number"
+              },
+              "branch": {
+                "type": "string"
+              },
+              "expense_no": {
+                "type": "string"
+              },
+              "verified": {
+                "type": "boolean"
+              },
+              "result": {
+                "type": "string"
+              },
+              "decision": {
+                "type": "string"
+              },
+              "comment": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "id": "auto_end",
+          "type": "end",
+          "config": {
+            "title": "免审通过结束",
+            "outputs": {
+              "amount": {
+                "type": "ref",
+                "content": [
+                  "extract_expense",
+                  "amount"
+                ]
+              },
+              "branch": {
+                "type": "ref",
+                "content": [
+                  "amount_check",
+                  "branch"
+                ]
+              },
+              "expense_no": {
+                "type": "ref",
+                "content": [
+                  "extract_expense",
+                  "expense_no"
+                ]
+              },
+              "verified": {
+                "type": "ref",
+                "content": [
+                  "check_policy",
+                  "verified"
+                ]
+              },
+              "result": {
+                "type": "constant",
+                "content": "auto_approved"
+              },
+              "decision": {
+                "type": "constant",
+                "content": "approve"
+              },
+              "comment": {
+                "type": "constant",
+                "content": "金额低于阈值且校验合规, 自动免审通过"
+              }
+            }
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "amount": {
+                "type": "number"
+              },
+              "branch": {
+                "type": "string"
+              },
+              "expense_no": {
+                "type": "string"
+              },
+              "verified": {
+                "type": "boolean"
+              },
+              "result": {
+                "type": "string"
+              },
+              "decision": {
+                "type": "string"
+              },
+              "comment": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      ],
+      "edges": [
+        {
+          "id": "edge_start_agent",
+          "source": "start",
+          "target": "extract_expense"
+        },
+        {
+          "id": "edge_agent_tool",
+          "source": "extract_expense",
+          "target": "check_policy"
+        },
+        {
+          "id": "edge_tool_check",
+          "source": "check_policy",
+          "target": "amount_check"
+        },
+        {
+          "id": "edge_check_high",
+          "source": "amount_check",
+          "target": "dept_approval",
+          "source_handle": "high"
+        },
+        {
+          "id": "edge_check_default",
+          "source": "amount_check",
+          "target": "auto_end",
+          "source_handle": "default"
+        },
+        {
+          "id": "edge_approval_approve",
+          "source": "dept_approval",
+          "target": "approved_end",
+          "source_handle": "approve"
+        },
+        {
+          "id": "edge_approval_reject",
+          "source": "dept_approval",
+          "target": "rejected_end",
+          "source_handle": "reject"
+        }
+      ],
+      "limits": {
+        "run_timeout_seconds": 300,
+        "max_node_executions": 50
+      },
+      "ui": {
+        "positions": {
+          "start": {
+            "x": 40,
+            "y": 220
+          },
+          "extract_expense": {
+            "x": 280,
+            "y": 220
+          },
+          "check_policy": {
+            "x": 540,
+            "y": 220
+          },
+          "amount_check": {
+            "x": 800,
+            "y": 220
+          },
+          "dept_approval": {
+            "x": 1060,
+            "y": 90
+          },
+          "approved_end": {
+            "x": 1340,
+            "y": 10
+          },
+          "rejected_end": {
+            "x": 1340,
+            "y": 190
+          },
+          "auto_end": {
+            "x": 1060,
+            "y": 360
+          }
+        }
+      }
+    }
+  }
+]
