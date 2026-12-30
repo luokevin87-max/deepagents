@@ -1,0 +1,19 @@
+/* Memory center three-tier overview cards. */
+
+.pa-memory-tiers {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 16px;
+}
+
+.pa-memory-tiers .pa-info-card {
+  border-top: 3px solid var(--wf-primary);
+}
+
+.pa-memory-tiers .pa-info-card:nth-child(2) {
+  border-top-color: var(--wf-success);
+}
+
+.pa-memory-tiers .pa-info-card:nth-child(3) {
+  border-top-color: #f59e0b;
+}

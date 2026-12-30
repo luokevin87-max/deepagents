@@ -1,6 +1,6 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { App } from './App';
+import { PlatformApp } from './platform/platform-app';
 
 const container = document.getElementById('root');
 if (!container) {
@@ -8,6 +8,6 @@ if (!container) {
 }
 createRoot(container).render(
   <StrictMode>
-    <App />
+    <PlatformApp />
   </StrictMode>,
 );

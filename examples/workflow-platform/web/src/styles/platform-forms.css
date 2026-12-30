@@ -1,0 +1,227 @@
+/* Platform form sections, fields, modal dialog, and orchestration sub-layout. */
+
+.pa-agent-form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.pa-form-section {
+  background: var(--wf-surface);
+  border: 1px solid var(--wf-border);
+  border-radius: 12px;
+  padding: 18px 20px;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.03);
+}
+
+.pa-form-section-title {
+  margin: 0 0 14px;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--wf-text);
+}
+
+.pa-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 18px;
+}
+
+.pa-form-grid-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.pa-form-span-2 {
+  grid-column: span 2;
+}
+
+.pa-form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.pa-form-grid .pa-form-field {
+  margin-bottom: 0;
+}
+
+.pa-field-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--wf-text-secondary);
+}
+
+.pa-agent-form input,
+.pa-agent-form select,
+.pa-agent-form textarea {
+  width: 100%;
+  padding: 8px 11px;
+  border: 1px solid var(--wf-border-strong);
+  border-radius: 7px;
+  background: var(--wf-surface);
+  color: var(--wf-text);
+  font-size: 13px;
+  line-height: 1.5;
+  outline: none;
+}
+
+.pa-agent-form input {
+  height: 36px;
+}
+
+.pa-agent-form input:focus,
+.pa-agent-form select:focus,
+.pa-agent-form textarea:focus {
+  border-color: var(--wf-primary);
+  box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.12);
+}
+
+.pa-agent-form input:read-only:not(:disabled),
+.pa-agent-form textarea:read-only:not(:disabled) {
+  background: var(--wf-surface-subtle);
+  color: var(--wf-text-secondary);
+}
+
+.pa-agent-form input:disabled,
+.pa-agent-form select:disabled {
+  background: #f1f5f9;
+  color: var(--wf-text-muted);
+  cursor: not-allowed;
+}
+
+.pa-textarea {
+  min-height: 140px;
+  resize: vertical;
+}
+
+.pa-field-hint {
+  font-size: 11.5px;
+  color: var(--wf-text-muted);
+  line-height: 1.4;
+}
+
+.pa-field-error {
+  font-size: 12px;
+  color: var(--wf-danger);
+  line-height: 1.4;
+}
+
+.pa-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.pa-form-actions .wf-btn,
+.pa-modal .wf-btn,
+.pa-detail-head .wf-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 34px;
+  padding: 0 14px;
+  border: 1px solid var(--wf-border-strong);
+  border-radius: 7px;
+  background: var(--wf-surface);
+  color: var(--wf-text);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.pa-form-actions .wf-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.pa-form-actions .wf-btn-primary,
+.pa-modal .wf-btn-primary,
+.pa-conflict-banner .wf-btn-primary {
+  background: var(--wf-primary);
+  border-color: var(--wf-primary);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.pa-form-actions .wf-btn-primary:hover:not(:disabled),
+.pa-modal .wf-btn-primary:hover:not(:disabled),
+.pa-conflict-banner .wf-btn-primary:hover:not(:disabled) {
+  background: var(--wf-primary-hover);
+}
+
+.pa-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(15, 23, 42, 0.42);
+}
+
+.pa-modal {
+  display: flex;
+  flex-direction: column;
+  width: min(880px, 100%);
+  max-height: 92vh;
+  border-radius: 12px;
+  background: var(--wf-bg);
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.25);
+  overflow: hidden;
+}
+
+.pa-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 20px;
+  background: var(--wf-surface);
+  border-bottom: 1px solid var(--wf-border);
+}
+
+.pa-modal-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--wf-text);
+}
+
+.pa-modal-body {
+  overflow-y: auto;
+  padding: 16px 20px 22px;
+}
+
+.pa-orchestration-page {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.pa-subtabs {
+  flex-shrink: 0;
+}
+
+.pa-orchestration-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.pa-orchestration-delegation {
+  padding: 24px 28px;
+  overflow-y: auto;
+}
+
+@media (max-width: 900px) {
+  .pa-form-grid,
+  .pa-form-grid-3 {
+    grid-template-columns: 1fr;
+  }
+  .pa-form-span-2 {
+    grid-column: span 1;
+  }
+}

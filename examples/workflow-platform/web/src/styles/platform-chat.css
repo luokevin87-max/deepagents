@@ -1,0 +1,32 @@
+/* Chat workbench skeleton and shared module placeholder layout. */
+
+.pa-chat-page {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 24px 28px 40px;
+}
+
+.pa-chat-placeholder {
+  max-width: 860px;
+}
+
+.pa-chat-preselect {
+  margin: 10px 0 14px;
+  padding: 8px 12px;
+  border-radius: 7px;
+  background: var(--wf-primary-soft);
+  color: var(--wf-primary);
+  font-size: 13px;
+}
+
+.pa-tool-preview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 16px;
+}
+
+.pa-tool-preview-grid .pa-domain-tag,
+.pa-memory-tiers .pa-domain-tag {
+  margin-bottom: 10px;
+}
