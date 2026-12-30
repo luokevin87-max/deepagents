@@ -657,6 +657,14 @@ jobs:
         shell: bash
         run: WORKFLOW_PLATFORM_REQUIRE_E2E=1 WORKFLOW_PLATFORM_TEST_PG_DSN=postgresql://postgres:postgres@127.0.0.1:5432/workflow_t21 uv run --no-sync pytest -q -p no:xdist tests/integration_tests/test_cross_track_e2e.py tests/integration_tests/test_cross_track_pg_live.py
 
+      - name: "Run Agent Platform PG Live Tests"
+        shell: bash
+        run: WORKFLOW_PLATFORM_TEST_PG_DSN=postgresql://postgres:postgres@127.0.0.1:5432/workflow_t22 uv run --no-sync pytest -q -p no:xdist tests/integration_tests/ -k "agent_platform_smoke_live or agent_runtime_pg_live or agent_registry_pg_live"
+
+      - name: "Run Agent Platform E2E"
+        shell: bash
+        run: WORKFLOW_PLATFORM_REQUIRE_E2E=1 uv run --no-sync pytest -q -p no:xdist tests/integration_tests/ -k "agent_platform_e2e or agent_e2e_smoke"
+
       - name: "🧹 Verify Clean Working Directory"
         shell: bash
         run: |

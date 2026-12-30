@@ -18,6 +18,7 @@ from workflow_platform.dynamic.run_manager import DynamicRunManager
 from workflow_platform.dynamic.run_service import DynamicRunService
 from workflow_platform.executor.runner import WorkflowRunManager
 from workflow_platform.limits import CallLimitConfig
+from workflow_platform.platform.bootstrap import init_agent_platform, platform_router
 from workflow_platform.registry import (
     AgentRegistry,
     ApproverRoleRegistry,
@@ -197,6 +198,9 @@ def create_app(
                 resume_lease_seconds=resume_lease_seconds,
             )
             audit_store = await init_audit_store(stack, active_storage)
+            app.state.memory_bridge = bridge
+            app.state.agent_platform_scene_override = scene_memory_store
+            await init_agent_platform(stack, app, cfg, saver)
 
             runner_manager = WorkflowRunManager(
                 storage=active_storage,
@@ -263,6 +267,7 @@ def create_app(
     app.include_router(scene_router)
     app.include_router(audit_router)
     app.include_router(template_router)
+    app.include_router(platform_router)
     return app
 
 

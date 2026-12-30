@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from starlette.requests import Request
 
+from workflow_platform.platform.secrets_redact import extract_env_refs, redact_secret_text, redact_secret_values
 from workflow_platform.redact import mask_sensitive
 from workflow_platform.server.permissions import resolve_request_context
 
@@ -48,6 +49,19 @@ _RULES: tuple[_RouteRule, ...] = (
     _RouteRule("POST", r"/api/v1/runs/([^/]+)/interrupts/([^/]+)/resume", "approval.resume", "run"),
     _RouteRule("POST", r"/api/v1/runs/([^/]+)/cancel", "run.cancel", "run"),
     _RouteRule("POST", r"/api/v1/dynamic-workflows", "dynamic.register", "dynamic_asset"),
+    # Agent platform plain-JSON mutations only. Never add `/agent-runtime` SSE stream
+    # paths (response buffering would stall long-lived streams) or `/agent-approvals`
+    # resume decisions (chat_service writes `approval.resume` atomically on claim).
+    _RouteRule("POST", r"/api/v1/agents", "agent.create", "agent"),
+    _RouteRule("PUT", r"/api/v1/agents/([^/]+)/draft", "agent.draft.save", "agent"),
+    _RouteRule("POST", r"/api/v1/agents/([^/]+)/publish", "agent.publish", "agent"),
+    _RouteRule("POST", r"/api/v1/agent-tools", "tool.create", "tool"),
+    _RouteRule("POST", r"/api/v1/agent-tools/([^/]+)/test", "tool.test", "tool"),
+    _RouteRule("POST", r"/api/v1/agent-skills", "skill.save", "skill"),
+    _RouteRule("POST", r"/api/v1/agent-memory/scenes/([^/]+)/entries/([^/]+)/revise", "memory.revise", "memory"),
+    _RouteRule("POST", r"/api/v1/agent-memory/scenes/([^/]+)/entries/([^/]+)/suspect", "memory.mark_suspect", "memory"),
+    _RouteRule("POST", r"/api/v1/agent-memory/scenes/([^/]+)/consolidate", "memory.consolidate", "memory"),
+    _RouteRule("POST", r"/api/v1/agents/([^/]+)/versions/([^/]+)/status", "agent.version.status", "agent"),
 )
 
 
@@ -112,7 +126,47 @@ async def _interrupt_role(scope: Scope, interrupt_id: str) -> str | None:
         return None
 
 
+def _platform_target_id(rule: _RouteRule, groups: tuple[str, ...], req: dict[str, Any], resp: dict[str, Any]) -> str:
+    if rule.action == "agent.create":
+        spec_raw = req.get("spec")
+        spec = spec_raw if isinstance(spec_raw, dict) else {}
+        return str(resp.get("agent_id") or req.get("agent_id") or spec.get("agent_id") or "")
+    if rule.action in ("agent.draft.save", "agent.publish", "agent.version.status", "tool.test", "memory.consolidate"):
+        return str(groups[0] if groups else "")
+    if rule.action in ("memory.revise", "memory.mark_suspect"):
+        return f"{groups[0]}:{groups[1]}"
+    key = "tool_id" if rule.action == "tool.create" else "skill_id"
+    return str(resp.get(key) or req.get(key) or "")
+
+
+def _platform_version_detail(
+    req: dict[str, Any],
+    resp: dict[str, Any],
+    status_code: int,
+    roles: list[str],
+    headers: dict[str, str],
+) -> tuple[str | None, dict[str, Any]]:
+    raw_version = resp.get("version") if resp.get("version") is not None else resp.get("revision")
+    version = str(raw_version) if raw_version is not None else None
+    detail = _base_detail(req, headers, roles, status_code)
+    for key in ("status", "revision", "version", "target_status", "mode", "expected_revision"):
+        val = resp.get(key, req.get(key))
+        if val is not None:
+            detail[key] = val
+    refs = extract_env_refs(req)
+    for key in ("reason", "change_note", "comment", "decision"):
+        if req.get(key) is not None:
+            safe_text = redact_secret_text(str(req.get(key)), refs)
+            detail[key] = _clip(safe_text)
+    masked = mask_sensitive(detail)
+    redacted = redact_secret_values(masked, refs)
+    result = dict(redacted) if isinstance(redacted, dict) else detail
+    return version, result
+
+
 def _target_id_for(rule: _RouteRule, groups: tuple[str, ...], req: dict[str, Any], resp: dict[str, Any]) -> str:
+    if rule.action.startswith(("agent.", "tool.", "skill.", "memory.")):
+        return _platform_target_id(rule, groups, req, resp)
     draft_ir_raw = req.get("draft_ir")
     draft_ir = draft_ir_raw if isinstance(draft_ir_raw, dict) else {}
     if rule.action == "draft.create":
@@ -154,6 +208,8 @@ def _version_and_detail(
     run_record: dict[str, Any],
     approver_role: str | None,
 ) -> tuple[str | None, dict[str, Any]]:
+    if rule.action.startswith(("agent.", "tool.", "skill.", "memory.")):
+        return _platform_version_detail(req, resp, status_code, roles, headers)
     detail = _base_detail(req, headers, roles, status_code)
     version: str | None = None
     if rule.action in ("draft.create", "draft.save"):
