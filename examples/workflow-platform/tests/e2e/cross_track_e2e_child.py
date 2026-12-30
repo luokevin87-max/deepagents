@@ -26,6 +26,7 @@ import urllib.request
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from navigation import open_approval_center, open_dynamic_panel, open_flow_designer
 from playwright.sync_api import Error as PlaywrightError, expect, sync_playwright
 from production_e2e_chains import run_production_chains
 
@@ -148,7 +149,7 @@ def _pending_interrupts(api_base: str, run_id: str, *, exclude_launch: bool = Fa
 
 
 def _approve_in_center(page: Page, interrupt_id: str, comment: str, *, expected_label: str | None = None) -> None:
-    page.get_by_test_id("wf.view-tab.approval-center").click()
+    open_approval_center(page)
     page.get_by_test_id("ac.refresh").click()
     approve_btn = page.get_by_test_id(f"ac.approve.{interrupt_id}")
     expect(approve_btn).to_be_visible(timeout=20000)
@@ -204,7 +205,7 @@ def _node_config_from_ir(ir: dict[str, Any], node_id: str) -> dict[str, Any]:
 
 def _edit_and_publish_fixed_chain(page: Page, api_base: str, web_base: str, edit_text: str, marker: str) -> int:
     page.goto(f"{web_base}/?demo=1", wait_until="domcontentloaded")
-    expect(page.get_by_test_id("wf.designer.view")).to_be_visible(timeout=20000)
+    open_flow_designer(page)
     page.get_by_test_id("wf.approval.template-button").click()
     expect(page.get_by_test_id("wf.input.invoice_no")).to_be_visible(timeout=10000)
     page.get_by_test_id("wf.input.invoice_no").fill("INV-E2E-T21")
@@ -274,8 +275,7 @@ def _run_fixed_chain(page: Page, api_base: str, web_base: str, artifact_dir: Pat
 
     types, _ = _api_sse(api_base, run_id)
     assert types.count("run.completed") == 1, types
-    page.get_by_test_id("wf.view-tab.designer").click()
-    expect(page.get_by_test_id("wf.designer.view")).to_be_visible(timeout=10000)
+    open_flow_designer(page)
     page.screenshot(path=str(artifact_dir / "chain1_fixed_succeeded.png"), full_page=False)
     return run_id
 
@@ -331,8 +331,8 @@ def _run_second_dynamic_cancel(page: Page, api_base: str, asset_name: str, first
     assert rt_pending[0]["payload"]["approval_kind"] == "interrupt"
 
     # Remount dynamic panel to confirm run 2 restoration and cancel button.
-    page.get_by_test_id("wf.view-tab.approval-center").click()
-    page.get_by_test_id("wf.view-tab.dynamic").click()
+    open_approval_center(page)
+    open_dynamic_panel(page)
     expect(page.get_by_test_id("dyn.run.id")).to_contain_text(cancel_run_id, timeout=15000)
     cancel_btn = page.get_by_test_id("dyn.cancel.button")
     expect(cancel_btn).to_be_enabled(timeout=10000)
@@ -370,7 +370,7 @@ def _run_second_dynamic_cancel(page: Page, api_base: str, asset_name: str, first
 def _run_dynamic_chain(page: Page, api_base: str, artifact_dir: Path) -> tuple[str, str, float]:
     asset_name = "e2e_dyn_cross_track"
     pb_marker = f"E2E_PHASE_PB_MARKER_{int(time.time())}"
-    page.get_by_test_id("wf.view-tab.dynamic").click()
+    open_dynamic_panel(page)
     expect(page.get_by_test_id("dyn.draft.block")).to_be_visible(timeout=10000)
 
     page.get_by_test_id("dyn.goal.input").fill("起草跨轨验收报告流程")
@@ -413,7 +413,7 @@ def _run_dynamic_chain(page: Page, api_base: str, artifact_dir: Path) -> tuple[s
     assert pre_obs["work_calls"] == 1 and pre_obs["write_calls"] == 0, pre_obs
     _approve_in_center(page, str(rt_list[0]["interrupt_id"]), "E2E 敏感写入批准", expected_label="运行中工具审批")
 
-    page.get_by_test_id("wf.view-tab.dynamic").click()
+    open_dynamic_panel(page)
     expect(page.get_by_test_id("dyn.run.detail")).to_be_visible(timeout=15000)
     expect(page.get_by_test_id("dyn.run.id")).to_contain_text(run_id, timeout=15000)
     _assert_dynamic_run1_evidence(api_base, page, asset_name, run_id, pb_marker)

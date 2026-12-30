@@ -10,6 +10,7 @@ import urllib.parse
 import urllib.request
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from navigation import open_approval_center, open_flow_designer
 from playwright.sync_api import expect
 
 from workflow_platform.ir.hardening_templates import CONTRACT_CLAUSE_REVIEW_TEMPLATE_IR
@@ -101,7 +102,7 @@ def _pending_interrupts(api_base: str, run_id: str) -> list[dict[str, Any]]:
 
 
 def _select_template(page: Page, key: str, guide_keyword: str, present: list[str], absent: list[str]) -> None:
-    page.get_by_test_id("wf.view-tab.designer").click()
+    open_flow_designer(page)
     page.get_by_test_id("wf.template.select").select_option(key)
     guide = page.get_by_test_id("wf.template.guide")
     expect(guide).to_be_visible(timeout=10000)
@@ -169,8 +170,7 @@ def _decide_in_center(page: Page, api_base: str, run_id: str, decision: str, com
     pending = _pending_interrupts(api_base, run_id)
     assert len(pending) == 1, f"expected 1 pending interrupt for {run_id}, got {pending}"
     iid = str(pending[0]["interrupt_id"])
-    page.get_by_test_id("wf.view-tab.approval-center").click()
-    expect(page.get_by_test_id("approval-center.view")).to_be_visible(timeout=10000)
+    open_approval_center(page)
     page.get_by_test_id("ac.refresh").click()
     btn = page.get_by_test_id(f"ac.{decision}.{iid}")
     expect(btn).to_be_visible(timeout=20000)
@@ -183,8 +183,7 @@ def _decide_in_center(page: Page, api_base: str, run_id: str, decision: str, com
         page.get_by_test_id("ac.modal.confirm").click()
     assert int(info.value.status) == 200, f"resume failed: {info.value.text()}"
     expect(modal).not_to_be_visible(timeout=30000)
-    page.get_by_test_id("wf.view-tab.designer").click()
-    expect(page.get_by_test_id("wf.designer.view")).to_be_visible(timeout=10000)
+    open_flow_designer(page)
 
 
 def _run_hitl_trial(
