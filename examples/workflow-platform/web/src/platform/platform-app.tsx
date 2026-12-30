@@ -178,7 +178,7 @@ export function PlatformApp({ initialDemoPresets }: PlatformAppProps = {}) {
         ) : null}
         {visited.includes('tools-skills') ? (
           <div className="pa-keepalive-pane" data-pa-pane="tools-skills" hidden={topKey !== 'tools-skills'}>
-            <ToolsSkillsPage />
+            <ToolsSkillsPage identity={identity} authFetch={authFetch} permissions={permissions} />
           </div>
         ) : null}
         {visited.includes('memory') ? (

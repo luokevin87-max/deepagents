@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Request
 from workflow_platform.platform.agent_registry_store import get_agent_registry_store
 from workflow_platform.platform.registry_helpers import (
     build_agent_detail,
+    check_asset_references,
     extract_spec_payload,
     read_json_object,
     reject_eval_status,
@@ -18,6 +19,7 @@ from workflow_platform.platform.registry_helpers import (
     validate_spec_or_422,
 )
 from workflow_platform.platform.route_common import not_implemented
+from workflow_platform.platform.spec import check_agent_spec
 from workflow_platform.platform.store_base import AgentDraftConflictError, AgentStoreNotFoundError
 from workflow_platform.server.permissions import require_permission, resolve_request_context
 
@@ -56,7 +58,12 @@ async def create_agent(request: Request) -> dict[str, Any]:
     raw_spec = extract_spec_payload(body)
     reject_eval_status(raw_spec)
     spec = validate_spec_or_422(raw_spec)
-    registry = get_agent_registry_store(_platform_ctx(request))
+    ctx = _platform_ctx(request)
+    ref_issues = await check_asset_references(ctx, spec)
+    if ref_issues:
+        detail = {"message_zh": "工具或技能引用校验未通过", "issues": ref_issues}
+        raise HTTPException(status_code=422, detail=detail)
+    registry = get_agent_registry_store(ctx)
     try:
         return await registry.create_draft(agent_id=spec.agent_id, spec=spec.model_dump(mode="json"), updated_by=req_ctx.user_id)
     except (AgentDraftConflictError, AgentStoreNotFoundError) as exc:
@@ -103,7 +110,12 @@ async def save_agent_draft(request: Request, agent_id: str) -> dict[str, Any]:
     raw_spec = _draft_spec_for_update(body, agent_id)
     reject_eval_status(raw_spec)
     spec = validate_spec_or_422(raw_spec)
-    registry = get_agent_registry_store(_platform_ctx(request))
+    ctx = _platform_ctx(request)
+    ref_issues = await check_asset_references(ctx, spec)
+    if ref_issues:
+        detail = {"message_zh": "工具或技能引用校验未通过", "issues": ref_issues}
+        raise HTTPException(status_code=422, detail=detail)
+    registry = get_agent_registry_store(ctx)
     try:
         return await registry.save_draft(
             agent_id=agent_id,
@@ -117,10 +129,20 @@ async def save_agent_draft(request: Request, agent_id: str) -> dict[str, Any]:
 
 @router.post("/{agent_id}/validate")
 async def validate_agent(request: Request, agent_id: str) -> dict[str, Any]:
-    """Pure spec validation returning `{valid: bool, issues: [...]}` with HTTP 200."""
+    """Spec and asset pin validation returning `{valid: bool, issues: [...]}` with HTTP 200."""
     resolve_request_context(request)
     body = await read_json_object(request)
-    return validate_for_agent_id(body, agent_id)
+    result = validate_for_agent_id(body, agent_id)
+    raw_spec = extract_spec_payload(body)
+    clean_payload = {key: value for key, value in raw_spec.items() if key != "eval_status"}
+    if not clean_payload.get("agent_id"):
+        clean_payload["agent_id"] = agent_id
+    candidate, _spec_issues = check_agent_spec(clean_payload)
+    if candidate is not None:
+        ref_issues = await check_asset_references(_platform_ctx(request), candidate)
+        result["issues"] = [*result["issues"], *ref_issues]
+        result["valid"] = not result["issues"]
+    return result
 
 
 @router.post("/{agent_id}/publish")

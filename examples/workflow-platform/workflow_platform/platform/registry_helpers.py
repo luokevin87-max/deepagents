@@ -14,12 +14,15 @@ from workflow_platform.platform.store_base import AgentDraftConflictError, Agent
 from workflow_platform.platform.store_memory import InMemoryPlatformStore
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Awaitable, Sequence
 
     from fastapi import Request
 
-    from workflow_platform.platform.spec import AgentSpec
+    from workflow_platform.platform.bootstrap import AgentPlatformContext
+    from workflow_platform.platform.skill_store import SkillStore
+    from workflow_platform.platform.spec import AgentSpec, SkillBinding, SubAgentSpec, ToolBinding
     from workflow_platform.platform.store_base import PlatformStore
+    from workflow_platform.platform.tool_store import ToolStore
 
 DEFAULT_TARGET_STATUS = "staging"
 VALID_TARGET_STATUSES = ("staging", "production")
@@ -96,6 +99,72 @@ def validate_for_agent_id(body: Mapping[str, Any], agent_id: str) -> dict[str, A
     _ = spec
     merged = [*issues, *spec_issues]
     return {"valid": not merged, "issues": merged}
+
+
+async def check_asset_references(ctx: AgentPlatformContext, spec: AgentSpec) -> list[SpecIssue]:
+    """Check that every pinned tool and skill version in `spec` exists in immutable stores."""
+    from workflow_platform.platform.skill_store import get_skill_store  # noqa: PLC0415
+    from workflow_platform.platform.tool_store import get_tool_store  # noqa: PLC0415
+
+    tool_store = get_tool_store(ctx)
+    skill_store = get_skill_store(ctx)
+    issues: list[SpecIssue] = []
+    for binding in spec.tools:
+        found = await tool_store.get_tool_version(binding.tool_id, binding.tool_version)
+        if found is None:
+            issues.append(
+                SpecIssue(
+                    field=f"tools.{binding.tool_id}",
+                    message_zh=f"工具 {binding.tool_id} 的版本 v{binding.tool_version} 不存在, 无法绑定",
+                    code="tool_not_found",
+                )
+            )
+    for sb in spec.skills:
+        found_skill = await skill_store.get_version(sb.skill_id, sb.skill_version)
+        if found_skill is None:
+            issues.append(
+                SpecIssue(
+                    field=f"skills.{sb.skill_id}",
+                    message_zh=f"技能包 {sb.skill_id} 的版本 v{sb.skill_version} 不存在, 无法绑定",
+                    code="skill_not_found",
+                )
+            )
+    sub_checks = _subagent_pin_coroutines(tool_store, skill_store, spec.subagents)
+    if sub_checks:
+        sub_results = await asyncio.gather(*(item[1] for item in sub_checks))
+        issues.extend(item[0] for item, found in zip(sub_checks, sub_results, strict=True) if found is None)
+    return issues
+
+
+def _subagent_pin_coroutines(
+    tool_store: ToolStore,
+    skill_store: SkillStore,
+    subagents: Sequence[SubAgentSpec],
+) -> list[tuple[SpecIssue, Awaitable[object]]]:
+    items: list[tuple[SpecIssue, Awaitable[object]]] = []
+    for sub in subagents:
+        label = sub.name or sub.alias_name or sub.ref_agent_id or "sub"
+        items.extend(_sub_tool_item(label, b, tool_store) for b in (sub.tools or []))
+        items.extend(_sub_skill_item(label, sb, skill_store) for sb in (sub.skills or []))
+    return items
+
+
+def _sub_tool_item(label: str, b: ToolBinding, tool_store: ToolStore) -> tuple[SpecIssue, Awaitable[object]]:
+    issue = SpecIssue(
+        field=f"subagents.{label}.tools.{b.tool_id}",
+        message_zh=f"成员 {label} 引用的工具 {b.tool_id} 版本 v{b.tool_version} 不存在, 无法绑定",
+        code="tool_not_found",
+    )
+    return issue, tool_store.get_tool_version(b.tool_id, b.tool_version)
+
+
+def _sub_skill_item(label: str, sb: SkillBinding, skill_store: SkillStore) -> tuple[SpecIssue, Awaitable[object]]:
+    issue = SpecIssue(
+        field=f"subagents.{label}.skills.{sb.skill_id}",
+        message_zh=f"成员 {label} 引用的技能包 {sb.skill_id} 版本 v{sb.skill_version} 不存在, 无法绑定",
+        code="skill_not_found",
+    )
+    return issue, skill_store.get_version(sb.skill_id, sb.skill_version)
 
 
 def conflict_message(expected_revision: int, current_revision: int | None) -> str:
