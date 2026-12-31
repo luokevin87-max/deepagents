@@ -1,32 +1,337 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { DEFAULT_API_BASE } from '../../api/workflow-api';
+import type { IdentitySelection } from '../../identity';
+import { useIdentityState } from '../../workflow-designer/use-identity-state';
+import { listAgents } from '../api-agents';
+import { createRuntimeThread, fetchGatewayStatus, listRuntimeThreads } from '../api-runtime';
+import type { GatewayStatus } from '../api-runtime';
+import type { AgentSummary, ThreadInfo } from '../types';
+import { MemoryInspectorPanel } from './memory-inspector-panel';
+import { MessageList } from './message-list';
+import { ToolCallCard } from './tool-call-card';
+import { useChatStream } from './use-chat-stream';
+import type { ChatRunStatus } from './chat-events';
+
 export interface ChatWorkbenchPageProps {
   agentId?: string;
   onNavigate?: (path: string) => void;
+  identity?: IdentitySelection;
+  authFetch?: typeof fetch;
+  permissions?: string[];
+  apiBase?: string;
 }
 
-export function ChatWorkbenchPage({ agentId, onNavigate }: ChatWorkbenchPageProps) {
+interface SelectOption {
+  value: string;
+  label: string;
+}
+
+const STATUS_LABELS: Record<ChatRunStatus, string> = {
+  idle: '未运行',
+  running: '运行中',
+  interrupted: '待审批',
+  succeeded: '已完成',
+  failed: '已失败',
+  cancelled: '已取消',
+};
+
+function parseSelection(value: string): { agent_id: string; use_draft: boolean; agent_version?: number } {
+  if (value.startsWith('ver:')) {
+    const rest = value.slice(4);
+    const idx = rest.lastIndexOf(':');
+    const agentId = idx === -1 ? rest : rest.slice(0, idx);
+    const ver = Number(idx === -1 ? '' : rest.slice(idx + 1));
+    if (agentId && Number.isInteger(ver) && ver > 0) {
+      return { agent_id: agentId, use_draft: false, agent_version: ver };
+    }
+  }
+  const agentId = value.startsWith('draft:') ? value.slice(6) : value;
+  return { agent_id: agentId, use_draft: true };
+}
+
+function buildAgentOptions(agents: AgentSummary[], preselectAgentId?: string): SelectOption[] {
+  const options: SelectOption[] = [];
+  for (const agent of agents) {
+    const title = agent.title || agent.agent_id;
+    options.push({ value: `draft:${agent.agent_id}`, label: `${title}（当前草稿）` });
+    if (agent.latest_version !== undefined && agent.latest_version !== null && Number(agent.latest_version) > 0) {
+      options.push({
+        value: `ver:${agent.agent_id}:${agent.latest_version}`,
+        label: `${title}（已发布 v${agent.latest_version}）`,
+      });
+    }
+  }
+  if (preselectAgentId && !options.some((o) => o.value === `draft:${preselectAgentId}`)) {
+    options.unshift({ value: `draft:${preselectAgentId}`, label: `${preselectAgentId}（当前草稿）` });
+  }
+  return options;
+}
+
+function formatTime(raw?: string): string {
+  if (!raw) return '';
+  const date = new Date(raw);
+  if (Number.isNaN(date.getTime())) return raw.slice(0, 16);
+  return date.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+}
+
+export function ChatWorkbenchPage(props: ChatWorkbenchPageProps) {
+  const identityState = useIdentityState();
+  const authFetch = props.authFetch ?? identityState.authFetch;
+  const apiBase = props.apiBase ?? DEFAULT_API_BASE;
+  const preselectRef = useRef(props.agentId);
+  preselectRef.current = props.agentId;
+
+  const [agents, setAgents] = useState<AgentSummary[]>([]);
+  const [selectValue, setSelectValue] = useState<string>(props.agentId ? `draft:${props.agentId}` : '');
+  const [gateway, setGateway] = useState<GatewayStatus | null>(null);
+  const [threads, setThreads] = useState<ThreadInfo[]>([]);
+  const [currentThread, setCurrentThread] = useState<ThreadInfo | null>(null);
+  const [input, setInput] = useState('');
+  const [busyAction, setBusyAction] = useState(false);
+  const [pageError, setPageError] = useState<string | null>(null);
+
+  const stream = useChatStream({ apiBase, authFetch });
+  const isRunning = stream.state.status === 'running';
+  const options = useMemo(() => buildAgentOptions(agents, props.agentId), [agents, props.agentId]);
+
+  const loadThreads = useCallback(async () => {
+    try {
+      setThreads(await listRuntimeThreads(undefined, apiBase, authFetch));
+    } catch {
+      // Thread list refresh failure does not block active conversation.
+    }
+  }, [apiBase, authFetch]);
+
+  useEffect(() => {
+    let cancelled = false;
+    listAgents(apiBase, authFetch)
+      .then((res) => {
+        if (cancelled) return;
+        setAgents(res.agents);
+        setSelectValue((prev) => {
+          if (preselectRef.current) return `draft:${preselectRef.current}`;
+          if (prev) return prev;
+          const first = buildAgentOptions(res.agents, undefined)[0];
+          return first ? first.value : '';
+        });
+      })
+      .catch(() => {
+        if (!cancelled && preselectRef.current) setSelectValue(`draft:${preselectRef.current}`);
+      });
+    fetchGatewayStatus(apiBase, authFetch)
+      .then((status) => {
+        if (!cancelled) setGateway(status);
+      })
+      .catch(() => {});
+    void loadThreads();
+    return () => {
+      cancelled = true;
+    };
+  }, [apiBase, authFetch, loadThreads]);
+
+  useEffect(() => {
+    if (props.agentId) setSelectValue(`draft:${props.agentId}`);
+  }, [props.agentId]);
+
+  const terminalStatus = stream.state.status;
+  useEffect(() => {
+    if (terminalStatus === 'succeeded' || terminalStatus === 'failed' || terminalStatus === 'cancelled') {
+      void loadThreads();
+    }
+  }, [terminalStatus, loadThreads]);
+
+  const handleSelectThread = async (thread: ThreadInfo) => {
+    setCurrentThread(thread);
+    setPageError(null);
+    setSelectValue(thread.agent_version === 0 ? `draft:${thread.agent_id}` : `ver:${thread.agent_id}:${thread.agent_version}`);
+    await stream.selectThreadState(thread.thread_id);
+  };
+
+  const handleCreateThread = async (): Promise<ThreadInfo | null> => {
+    const binding = parseSelection(selectValue);
+    if (!binding.agent_id) {
+      setPageError('请先选择要试聊的智能体');
+      return null;
+    }
+    setBusyAction(true);
+    try {
+      const created = await createRuntimeThread(binding, apiBase, authFetch);
+      setCurrentThread(created);
+      await loadThreads();
+      setPageError(null);
+      await stream.selectThreadState(created.thread_id);
+      return created;
+    } catch (err) {
+      setPageError(err instanceof Error ? err.message : '创建会话失败');
+      return null;
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleSend = async () => {
+    const text = input.trim();
+    if (!text || isRunning || busyAction) return;
+    let target = currentThread;
+    if (!target) {
+      target = await handleCreateThread();
+      if (!target) return;
+    } else {
+      stream.bindThread(target.thread_id);
+    }
+    setInput('');
+    setPageError(null);
+    await stream.start(text, target.thread_id);
+  };
+
+  const errorText = stream.state.error ?? stream.connectionError ?? pageError;
+  const pinLabel = currentThread ? (currentThread.agent_version === 0 ? '草稿' : `v${currentThread.agent_version}`) : '未锁定';
+
   return (
-    <div className="pa-chat-page" data-testid="pa.view.chat">
-      <header className="pa-page-head">
-        <div>
-          <h2 className="pa-page-title">对话工作台</h2>
-          <p className="pa-page-subtitle">基于已保存草稿或已发布版本与平台智能体交互，支持工具审批与记忆追踪。</p>
+    <div className="pa-chat-page pa-chat-workbench" data-testid="pa.view.chat">
+      <aside className="pa-chat-left">
+        <div className="pa-chat-left-head">
+          <h2 className="pa-chat-title">对话工作台</h2>
+          <div className="pa-chat-gateway-badge" data-testid="pa.chat.gateway-badge">
+            模型网关: {gateway ? gateway.label : '读取中…'}
+          </div>
         </div>
-      </header>
-      <div className="pa-info-card pa-chat-placeholder">
-        <h3>对话工作台运行时已就绪接口底座</h3>
-        <p>流式模型对话将在下一批接入；草稿创建、保存与版本乐观锁保护现已可用。</p>
-        {agentId ? <p className="pa-chat-preselect">当前预选智能体：<span className="pa-mono" data-testid="pa.chat.preselected-agent">{agentId}</span></p> : null}
-        <div className="pa-form-actions">
-          <button type="button" className="wf-btn wf-btn-primary" data-testid="pa.chat.go-agents" onClick={() => onNavigate?.('/agents')}>
-            前往智能体管理选择智能体
-          </button>
-          {agentId ? (
-            <button type="button" className="wf-btn" data-testid="pa.chat.back-agent" onClick={() => onNavigate?.(`/agents/${encodeURIComponent(agentId)}`)}>
-              查看该智能体配置
+
+        <div className="pa-chat-side-field">
+          <label className="pa-chat-label" htmlFor="pa-chat-agent-select">选择智能体</label>
+          <select
+            id="pa-chat-agent-select"
+            className="pa-chat-select"
+            data-testid="pa.chat.agent-select"
+            value={selectValue}
+            onChange={(e) => setSelectValue(e.target.value)}
+          >
+            {options.length === 0 ? <option value="">暂无智能体 (请先在智能体管理创建)</option> : null}
+            {options.map((opt) => (
+              <option key={opt.value} value={opt.value}>{opt.label}</option>
+            ))}
+          </select>
+        </div>
+
+        <button
+          type="button"
+          className="wf-btn wf-btn-primary pa-chat-new-btn"
+          data-testid="pa.chat.new-thread"
+          disabled={busyAction || !selectValue}
+          onClick={() => void handleCreateThread()}
+        >
+          新建会话
+        </button>
+
+        <div className="pa-chat-thread-list" data-testid="pa.chat.thread-list">
+          {threads.length === 0 ? <div className="pa-chat-side-empty">暂无历史会话</div> : null}
+          {threads.map((t) => (
+            <button
+              key={t.thread_id}
+              type="button"
+              className={`pa-chat-thread-item${currentThread?.thread_id === t.thread_id ? ' is-active' : ''}`}
+              data-testid={`pa.chat.thread.${t.thread_id}`}
+              onClick={() => void handleSelectThread(t)}
+            >
+              <span className="pa-chat-thread-name">{t.title || t.agent_id}</span>
+              <span className="pa-chat-thread-meta">
+                {t.agent_version === 0 ? '草稿' : `v${t.agent_version}`} · {formatTime(t.updated_at)}
+              </span>
             </button>
+          ))}
+        </div>
+      </aside>
+
+      <section className="pa-chat-center">
+        <header className="pa-chat-center-head">
+          <div className="pa-chat-current-info">
+            <strong>{currentThread ? currentThread.title || currentThread.agent_id : '未选择会话 (发送时自动创建)'}</strong>
+            <span className="pa-chat-pin-tag">会话锁定: {pinLabel}</span>
+          </div>
+          <span className={`pa-chat-status pa-chat-status-${stream.state.status}`} data-testid="pa.chat.status">
+            {STATUS_LABELS[stream.state.status]}
+          </span>
+        </header>
+
+        {errorText ? (
+          <div className="pa-chat-error" data-testid="pa.chat.error" role="alert">
+            <span>{errorText}</span>
+            <button type="button" className="wf-btn pa-chat-retry-btn" data-testid="pa.chat.retry" onClick={() => void stream.resumeStream()}>
+              重试
+            </button>
+          </div>
+        ) : null}
+
+        {stream.state.status === 'interrupted' ? (
+          <div className="pa-chat-interrupted-banner" data-testid="pa.chat.interrupted-banner" role="status">
+            运行已挂起, 等待人工审批 ({stream.state.interrupts.length} 项待审批中断)。
+          </div>
+        ) : null}
+
+        {stream.state.todos.length > 0 ? (
+          <div className="pa-chat-todos" data-testid="pa.chat.todos">
+            <div className="pa-chat-todos-title">计划清单</div>
+            <ul>
+              {stream.state.todos.map((todo, idx) => (
+                <li key={`${String(todo.content)}-${idx}`}>
+                  <span className="pa-todo-status">{String(todo.status ?? 'pending')}</span>
+                  <span>{String(todo.content ?? '')}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+
+        <div className="pa-chat-messages" data-testid="pa.chat.messages">
+          <MessageList messages={stream.state.messages} />
+          {stream.state.tools.length > 0 ? (
+            <div className="pa-chat-tool-list">
+              {stream.state.tools.map((tool) => (
+                <ToolCallCard key={tool.toolCallId} tool={tool} />
+              ))}
+            </div>
           ) : null}
         </div>
-      </div>
+
+        <footer className="pa-chat-composer">
+          <textarea
+            className="pa-chat-textarea"
+            data-testid="pa.chat.input"
+            rows={3}
+            placeholder="输入消息, Enter 发送, Shift+Enter 换行。试试: 制定计划 / 调用工具 / 记住: 偏好蓝色"
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                void handleSend();
+              }
+            }}
+          />
+          <div className="pa-chat-composer-actions">
+            <button
+              type="button"
+              className="wf-btn wf-btn-primary"
+              data-testid="pa.chat.send"
+              disabled={isRunning || busyAction || !input.trim()}
+              onClick={() => void handleSend()}
+            >
+              发送
+            </button>
+            <button
+              type="button"
+              className="wf-btn pa-chat-stop-btn"
+              data-testid="pa.chat.stop"
+              disabled={!isRunning}
+              onClick={() => void stream.stopRun()}
+            >
+              停止
+            </button>
+          </div>
+        </footer>
+      </section>
+
+      <MemoryInspectorPanel usage={stream.state.usage} />
     </div>
   );
 }

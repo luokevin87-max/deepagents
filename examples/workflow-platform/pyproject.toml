@@ -15,6 +15,8 @@ dependencies = [
     "psycopg[binary]>=3.3.9",
     "jsonschema>=4.23",
     "langchain>=1.7.1,<2.0.0",
+    # User-approved 2A model gateway access: OpenAI-compatible intranet gateway.
+    "langchain-openai>=1.8.11,<2.0.0",
     "langchain-quickjs>=0.4.3",
 ]
 

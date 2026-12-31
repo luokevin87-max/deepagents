@@ -95,6 +95,10 @@ describe('智能体挂载绑定', () => {
     await waitFor(() => expect(screen.getByTestId('pa.bindings.tool.t1').getAttribute('checked') !== null || (screen.getByTestId('pa.bindings.tool.t1') as HTMLInputElement).checked).toBe(true));
     expect((screen.getByTestId('pa.bindings.tool.t1') as HTMLInputElement).checked).toBe(true);
 
+    await waitFor(() => {
+      const sel = screen.getByTestId('pa.bindings.tool-version.t1') as HTMLSelectElement;
+      expect(Array.from(sel.options).map((o) => o.value)).toContain('2');
+    });
     fireEvent.change(screen.getByTestId('pa.bindings.tool-version.t1'), { target: { value: '2' } });
     fireEvent.click(screen.getByTestId('pa.bindings.skill.s1'));
     fireEvent.click(screen.getByTestId('pa.agent.save-draft'));
