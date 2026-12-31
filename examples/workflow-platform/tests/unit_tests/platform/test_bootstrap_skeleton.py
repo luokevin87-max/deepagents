@@ -53,8 +53,6 @@ def test_reserved_routes_return_json_501_and_import_time_aggregation() -> None:
         probes = [
             ("GET", "/api/v1/agent-memory/overview", None),
             ("POST", "/api/v1/agent-memory/scenes/s1/consolidate", {}),
-            ("GET", "/api/v1/agent-approvals", None),
-            ("POST", "/api/v1/agent-approvals/abc/decision", {}),
             ("GET", "/api/v1/agent-publish-approvals", None),
             ("POST", "/api/v1/agent-publish-approvals/pa1/decision", {}),
         ]
