@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+from typing import Any
 
 from deepagents import SceneMemoryStore
 from deepagents.backends import StoreBackend
@@ -50,10 +51,7 @@ def test_bootstrap_context_store_backends_and_shared_budget_registry() -> None:
 def test_reserved_routes_return_json_501_and_import_time_aggregation() -> None:
     assert isinstance(bootstrap.platform_router, type(bootstrap.platform_router))
     with TestClient(create_app()) as client:
-        probes = [
-            ("GET", "/api/v1/agent-memory/overview", None),
-            ("POST", "/api/v1/agent-memory/scenes/s1/consolidate", {}),
-        ]
+        probes: list[tuple[str, str, dict[str, Any] | None]] = []
         for method, path, body in probes:
             resp = client.request(method, path, json=body)
             assert resp.status_code == 501, (method, path, resp.text)

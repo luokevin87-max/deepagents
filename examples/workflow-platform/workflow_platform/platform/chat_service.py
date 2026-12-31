@@ -313,7 +313,9 @@ class ChatService:
             env_refs = await _collect_bound_env_refs(ctx, spec)
             graph: Any = await self._graph_factory().get_graph(spec, cache_key=spec_sha256(spec))
             decoder = RunStreamDecoder(extra_env_refs=env_refs)
-            stream_input = {"messages": [{"role": "user", "content": input_text}]}
+            stream_input: dict[str, Any] = {"messages": [{"role": "user", "content": input_text}]}
+            if isinstance(thread.get("scene_id"), str) and thread["scene_id"].strip():
+                stream_input["scene_id"] = thread["scene_id"].strip()
             async for ns, mode, payload in graph.astream(
                 stream_input,
                 config=self._thread_config(thread_id, uid),
