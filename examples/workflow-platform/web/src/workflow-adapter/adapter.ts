@@ -1,5 +1,6 @@
 import type { WorkflowEdgeJSON, WorkflowJSON } from '@flowgram.ai/free-layout-editor';
 import { computeParallelMergedUpstream } from '../parallel-topology';
+import { AGENT_PIN_OUTPUT_SCHEMA, isAgentPinConfig } from '../pin-output-schema';
 import type {
   ConditionBranch,
   ConditionRule,
@@ -42,7 +43,9 @@ function positionFor(ir: WorkflowIR, nodeId: string, index: number): { x: number
 export function toCanvasJSON(ir: WorkflowIR): WorkflowJSON {
   const nodes = ir.nodes.map((node, index) => {
     const data: Record<string, unknown> = cloneJson(node.config ?? {});
-    if (node.output_schema !== undefined) {
+    if (isAgentPinConfig(node.config)) {
+      data.output_schema = cloneJson(AGENT_PIN_OUTPUT_SCHEMA);
+    } else if (node.output_schema !== undefined) {
       data.output_schema = cloneJson(node.output_schema);
     }
     return {
@@ -80,7 +83,9 @@ export function fromCanvasJSON(doc: WorkflowJSON, base: WorkflowIR): WorkflowIR 
       type: String(node.type),
       config: cloneJson(rawData),
     };
-    if (outputSchema !== undefined) {
+    if (isAgentPinConfig(item.config)) {
+      item.output_schema = cloneJson(AGENT_PIN_OUTPUT_SCHEMA);
+    } else if (outputSchema !== undefined) {
       item.output_schema = cloneJson(outputSchema) as Record<string, unknown>;
     }
     return item;
@@ -319,7 +324,11 @@ export function computeUpstreamOptions(ir: WorkflowIR, targetNodeId: string): Va
     if (!allowed.has(node.id)) {
       continue;
     }
-    const schema = node.type === 'start' ? ir.input_schema : node.output_schema;
+    const schema = isAgentPinConfig(node.config)
+      ? (AGENT_PIN_OUTPUT_SCHEMA as { properties?: Record<string, Record<string, unknown>> })
+      : node.type === 'start'
+        ? ir.input_schema
+        : node.output_schema;
     const props = (schema?.properties ?? {}) as Record<string, Record<string, unknown>>;
     const nodeTitle = String(node.config.title ?? node.id);
     for (const [field, prop] of Object.entries(props)) {

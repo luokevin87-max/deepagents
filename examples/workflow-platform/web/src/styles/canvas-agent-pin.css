@@ -1,0 +1,41 @@
+.pa-cpin-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pa-cpin-lock-hint {
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: #eef6ff;
+  border: 1px solid #bfd8ff;
+  color: #1d4ed8;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.pa-cpin-warn {
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #b91c1c;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.pa-cpin-error {
+  color: #b91c1c;
+  font-size: 12px;
+}
+
+.pa-cpin-goto {
+  font-size: 12px;
+  color: #2563eb;
+  text-decoration: underline;
+}
+
+.wf-node-card.wf-node-card--invalid {
+  border-color: #ef4444 !important;
+  box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.35), 0 4px 14px rgba(239, 68, 68, 0.2) !important;
+}

@@ -20,6 +20,7 @@ from workflow_platform.ir.schema import WorkflowIR, WorkflowIRValidationError
 from workflow_platform.ir.subgraph import load_subgraph_snapshots
 from workflow_platform.ir.validate import validate_workflow
 from workflow_platform.limits import DEFAULT_LIMITS, NodeExecutionLimitExceededError
+from workflow_platform.platform.canvas_agent_bridge import build_canvas_agent_pin_runner, collect_agent_pin_issues, merge_pin_issues
 from workflow_platform.redact import mask_sensitive, redact_event_data
 from workflow_platform.storage.base import InterruptConflictError, PlatformStorage, RunConflictError, utc_now_iso
 
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
     from langgraph.graph.state import CompiledStateGraph
 
     from workflow_platform.cross_track.memory_bridge import CrossTrackMemoryBridge
+    from workflow_platform.platform.bootstrap import AgentPlatformContext
     from workflow_platform.registry import AgentRegistry, ToolRegistry
 
 logger = logging.getLogger(__name__)
@@ -90,6 +92,12 @@ class WorkflowRunManager:
         self._pub_lock = asyncio.Lock()
         self._locks_guard = asyncio.Lock()
         self._run_locks: dict[str, asyncio.Lock] = {}
+        self.platform_context: AgentPlatformContext | None = None
+
+    def with_platform_context(self, ctx: AgentPlatformContext | None) -> WorkflowRunManager:
+        """Bind the platform context and return self for chained lifespan wiring."""
+        self.platform_context = ctx
+        return self
 
     async def aclose(self) -> None:
         """Cancel and await background tasks owned by this manager on shutdown."""
@@ -134,6 +142,9 @@ class WorkflowRunManager:
             tool_registry=self._tools,
             subgraph_versions=subgraph_versions,
         )
+        pin_relational = self.platform_context.relational if self.platform_context is not None else None
+        pin_issues = await collect_agent_pin_issues(ir, pin_relational)
+        report = merge_pin_issues(report, pin_issues)
         if not report.valid:
             raise WorkflowIRValidationError(report)
         try:
@@ -461,6 +472,7 @@ class WorkflowRunManager:
             check_deprecated=check_deprecated,
             node_hooks=self._memory_bridge.node_hooks if self._memory_bridge is not None else None,
             run_id=run_id,
+            agent_pin_runner=build_canvas_agent_pin_runner(self.platform_context) if self.platform_context is not None else None,
         )
 
     async def _process_graph_result(
@@ -769,7 +781,12 @@ class WorkflowRunManager:
             field_schemas={"input": input_schema} if input_schema else None,
         )
         graph = self._compile_for_run(run_id, ir, node_states, None, subgraph_versions, check_deprecated=True)
-        initial = {"inputs": input_data, "node_outputs": {}, "meta": {"run_id": run_id}, "result": {}}
+        initial = {
+            "inputs": input_data,
+            "node_outputs": {},
+            "meta": {"run_id": run_id, "user_id": created_by, "created_by": created_by},
+            "result": {},
+        }
         run_timeout = float((ir.get("limits") or {}).get("run_timeout_seconds", DEFAULT_LIMITS["run_timeout_seconds"]))
         try:
             state = await asyncio.wait_for(graph.ainvoke(initial, config=self._graph_config(ir, thread_id)), timeout=run_timeout)
