@@ -19,7 +19,8 @@ from pydantic import BaseModel
 from workflow_platform.cross_track.guards import BudgetGuardMiddleware
 from workflow_platform.platform.delegation import DEFAULT_MAX_DEPTH, check_subagent_topology
 from workflow_platform.platform.memory_usage_mw import MemoryUsageReporterMiddleware
-from workflow_platform.platform.model_resolver import resolve_chat_model
+from workflow_platform.platform.model_gateway_settings import load_runtime_gateway_config
+from workflow_platform.platform.model_resolver import get_runtime_gateway_config, resolve_chat_model
 from workflow_platform.platform.spec import AgentSpec, SubAgentSpec, spec_sha256, validate_agent_spec
 from workflow_platform.platform.store_paths import NS_SKILLS, skill_virtual_source, user_mem_namespace
 from workflow_platform.platform.tool_store import get_tool_store
@@ -95,6 +96,10 @@ class AgentGraphFactory:
         """Bind the shared platform context (store, checkpointer, memory, budget registry)."""
         self.ctx = ctx
         self._cache: dict[str, CompiledStateGraph] = {}
+
+    def clear_cache(self) -> None:
+        """Drop compiled graphs so gateway config changes take effect on the next run."""
+        self._cache.clear()
 
     async def _build_tools(self, bindings: list[ToolBinding]) -> list[BaseTool]:
         tool_store = get_tool_store(self.ctx)
@@ -334,6 +339,10 @@ class AgentGraphFactory:
 
     async def get_graph(self, spec: AgentSpec, *, cache_key: str | None = None) -> CompiledStateGraph:
         """Return cached or newly compiled `create_deep_agent` graph for `spec`."""
+        before_gateway = get_runtime_gateway_config()
+        await load_runtime_gateway_config(self.ctx)
+        if get_runtime_gateway_config() != before_gateway:
+            self._cache.clear()
         validated = validate_agent_spec(spec)
         key = cache_key or spec_sha256(validated)
         cached = self._cache.get(key)

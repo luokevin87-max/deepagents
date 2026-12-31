@@ -27,6 +27,7 @@ from workflow_platform.platform.memory_service import (
     DistillNotConfiguredError,
     MemoryService,
 )
+from workflow_platform.platform.model_gateway_settings import load_runtime_gateway_config
 from workflow_platform.server.permissions import RequestContext, require_permission, resolve_request_context
 
 router = APIRouter(prefix="/api/v1/agent-memory", tags=["agent-memory"])
@@ -154,6 +155,7 @@ async def consolidate_memory_scene(request: Request, scene_id: str) -> dict[str,
         msg = "巩固模式 mode 仅支持 light 或 heavy"
         raise HTTPException(status_code=422, detail=msg)
     svc = MemoryService(request.app.state.agent_platform)
+    await load_runtime_gateway_config(request.app.state.agent_platform)
     try:
         return await svc.consolidate(scene_id, mode=str(mode), ctx_user_id=uid, is_admin=is_admin)
     except (DistillNotConfiguredError, DistillConfigError) as exc:

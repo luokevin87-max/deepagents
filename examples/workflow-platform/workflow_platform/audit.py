@@ -62,6 +62,9 @@ _RULES: tuple[_RouteRule, ...] = (
     _RouteRule("POST", r"/api/v1/agent-memory/scenes/([^/]+)/entries/([^/]+)/suspect", "memory.mark_suspect", "memory"),
     _RouteRule("POST", r"/api/v1/agent-memory/scenes/([^/]+)/consolidate", "memory.consolidate", "memory"),
     _RouteRule("POST", r"/api/v1/agents/([^/]+)/versions/([^/]+)/status", "agent.version.status", "agent"),
+    # Model gateway settings are admin-only; audit detail only records actor/status/request_id (never api_key).
+    _RouteRule("PUT", r"/api/v1/agent-runtime/model-gateway/config", "model_gateway.configure", "model_gateway"),
+    _RouteRule("DELETE", r"/api/v1/agent-runtime/model-gateway/config", "model_gateway.reset", "model_gateway"),
 )
 
 
@@ -172,6 +175,8 @@ def _platform_version_detail(
 
 
 def _target_id_for(rule: _RouteRule, groups: tuple[str, ...], req: dict[str, Any], resp: dict[str, Any]) -> str:
+    if rule.action.startswith("model_gateway."):
+        return "model_gateway"
     if rule.action.startswith(("agent.", "tool.", "skill.", "memory.")):
         return _platform_target_id(rule, groups, req, resp)
     draft_ir_raw = req.get("draft_ir")

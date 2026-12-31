@@ -10,6 +10,8 @@ from fastapi.responses import StreamingResponse
 
 from workflow_platform.platform.chat_service import ChatRunConflictError, ChatService
 from workflow_platform.platform.chat_store import ResumeAdmissionError
+from workflow_platform.platform.model_gateway_routes import router as model_gateway_router
+from workflow_platform.platform.model_gateway_settings import load_runtime_gateway_config
 from workflow_platform.platform.model_resolver import model_gateway_status as _gateway_status_payload, model_options_payload
 from workflow_platform.platform.resume_builder import ResumeValidationError
 from workflow_platform.platform.runtime_helpers import RUN_STATUSES_ACTIVE
@@ -332,6 +334,7 @@ async def cancel_run(request: Request, run_id: str) -> dict[str, Any]:
 async def list_models(request: Request) -> dict[str, Any]:
     """List available offline-demo and gateway chat models."""
     resolve_request_context(request)
+    await load_runtime_gateway_config(request.app.state.agent_platform)
     return model_options_payload()
 
 
@@ -339,6 +342,7 @@ async def list_models(request: Request) -> dict[str, Any]:
 async def model_gateway_status(request: Request) -> dict[str, Any]:
     """Return model gateway status badge payload."""
     resolve_request_context(request)
+    await load_runtime_gateway_config(request.app.state.agent_platform)
     return _gateway_status_payload()
 
 
@@ -346,3 +350,6 @@ async def model_gateway_status(request: Request) -> dict[str, Any]:
 async def get_chat_run_detail(request: Request, run_id: str) -> dict[str, Any]:
     """Return one chat run row for polling and inspector display."""
     return await _get_accessible_run(request, run_id)
+
+
+router.include_router(model_gateway_router)

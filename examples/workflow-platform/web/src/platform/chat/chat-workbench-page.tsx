@@ -6,6 +6,7 @@ import { listAgents } from '../api-agents';
 import { createRuntimeThread, fetchGatewayStatus, getRuntimeThread, listRuntimeThreads } from '../api-runtime';
 import type { GatewayStatus } from '../api-runtime';
 import type { AgentSummary, ThreadInfo } from '../types';
+import { ChatGatewayBadge } from './chat-gateway-badge';
 import { MemoryInspectorPanel } from './memory-inspector-panel';
 import { MessageList } from './message-list';
 import { SubagentDelegationBlock } from './subagent-delegation-block';
@@ -139,6 +140,22 @@ export function ChatWorkbenchPage(props: ChatWorkbenchPageProps) {
       cancelled = true;
     };
   }, [apiBase, authFetch, loadThreads]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const onGatewayChanged = () => {
+      fetchGatewayStatus(apiBase, authFetch)
+        .then((status) => {
+          if (!cancelled) setGateway(status);
+        })
+        .catch(() => {});
+    };
+    window.addEventListener('pa:gateway-config-changed', onGatewayChanged);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('pa:gateway-config-changed', onGatewayChanged);
+    };
+  }, [apiBase, authFetch]);
 
   useEffect(() => {
     if (props.agentId && !focusTargetRef.current) setSelectValue(`draft:${props.agentId}`);
@@ -308,9 +325,7 @@ export function ChatWorkbenchPage(props: ChatWorkbenchPageProps) {
       <aside className="pa-chat-left">
         <div className="pa-chat-left-head">
           <h2 className="pa-chat-title">对话工作台</h2>
-          <div className="pa-chat-gateway-badge" data-testid="pa.chat.gateway-badge">
-            模型网关: {gateway ? gateway.label : '读取中…'}
-          </div>
+          <ChatGatewayBadge gateway={gateway} onNavigate={props.onNavigate} />
         </div>
 
         <div className="pa-chat-side-field">
