@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+import threading
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, NoReturn
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any, LiteralString, NoReturn, cast
 
 import psycopg
 from fastapi import HTTPException
+from psycopg.types.json import Jsonb
 
 from workflow_platform.platform.spec import SpecIssue, check_agent_spec
 from workflow_platform.platform.store_base import AgentDraftConflictError, AgentStoreNotFoundError
@@ -275,3 +279,204 @@ async def build_agent_detail(store: PlatformStore, agent_id: str) -> dict[str, A
     spec = _spec_of(draft) if draft is not None else _spec_of(latest)
     draft_out = {**draft, "status": "draft"} if draft is not None else None
     return {**summary, "spec": spec, "draft": draft_out, "latest_version_info": latest}
+
+
+PA_ROW_COLUMNS: tuple[str, ...] = (
+    "publish_approval_id",
+    "agent_id",
+    "base_revision",
+    "target_status",
+    "spec",
+    "spec_sha256",
+    "change_note",
+    "approver_comment",
+    "status",
+    "request_id",
+    "lease_until",
+    "version",
+    "requested_by",
+    "resolved_by",
+    "created_at",
+    "resolved_at",
+)
+_PA_COL_LIST = ", ".join(PA_ROW_COLUMNS)
+_PA_UPDATE_SQL: dict[str, str] = {
+    "status": "status=%s",
+    "request_id": "request_id=%s",
+    "lease_until": "lease_until=%s",
+    "version": "version=%s",
+    "resolved_by": "resolved_by=%s",
+    "resolved_at": "resolved_at=%s",
+    "approver_comment": "approver_comment=%s",
+}
+_PA_DATETIME_FIELDS = frozenset({"lease_until", "resolved_at"})
+_PA_GUARD = threading.RLock()
+
+
+def _pa_serialize(row: Mapping[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in row.items():
+        out[key] = value.isoformat() if isinstance(value, datetime) else copy.deepcopy(value)
+    return out
+
+
+def _pa_tuple_to_row(values: tuple[Any, ...] | None) -> dict[str, Any] | None:
+    if values is None:
+        return None
+    return _pa_serialize(dict(zip(PA_ROW_COLUMNS, values, strict=True)))
+
+
+def _pg_dt(value: object) -> datetime | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value
+    return datetime.fromisoformat(str(value))
+
+
+def _memory_pa_store(ctx: AgentPlatformContext) -> dict[str, dict[str, Any]]:
+    store = ctx.extras.get("publish_approvals_rows")
+    if not isinstance(store, dict):
+        store = {}
+        ctx.extras["publish_approvals_rows"] = store
+    return cast("dict[str, dict[str, Any]]", store)
+
+
+def get_publish_approval_lock(ctx: AgentPlatformContext) -> asyncio.Lock:
+    """Return the context-level async lock serializing publish approval decisions."""
+    lock = ctx.extras.get("publish_approval_lock")
+    if not isinstance(lock, asyncio.Lock):
+        lock = asyncio.Lock()
+        ctx.extras["publish_approval_lock"] = lock
+    return lock
+
+
+def _pg_insert_pa_sync(dsn: str, row: dict[str, Any]) -> None:
+    sql = (
+        "INSERT INTO agent_publish_approvals (publish_approval_id, agent_id, base_revision, target_status, spec, spec_sha256, "
+        "change_note, approver_comment, status, request_id, lease_until, version, requested_by, resolved_by, created_at, resolved_at) "
+        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
+    )
+    params = tuple(
+        Jsonb(row[col]) if col == "spec" else (_pg_dt(row[col]) if col in _PA_DATETIME_FIELDS or col == "created_at" else row.get(col))
+        for col in PA_ROW_COLUMNS
+    )
+    with psycopg.connect(dsn, connect_timeout=5) as conn, conn.cursor() as cur:
+        cur.execute(cast("LiteralString", sql), params)
+
+
+def _pg_get_pa_sync(dsn: str, pa_id: str) -> dict[str, Any] | None:
+    sql = (
+        "SELECT publish_approval_id, agent_id, base_revision, target_status, spec, spec_sha256, change_note, approver_comment, "
+        "status, request_id, lease_until, version, requested_by, resolved_by, created_at, resolved_at "
+        "FROM agent_publish_approvals WHERE publish_approval_id=%s"
+    )
+    with psycopg.connect(dsn, connect_timeout=5) as conn, conn.cursor() as cur:
+        cur.execute(cast("LiteralString", sql), (pa_id,))
+        return _pa_tuple_to_row(cur.fetchone())
+
+
+def _pg_list_pa_sync(dsn: str, agent_id: str | None, status: str | None) -> list[dict[str, Any]]:
+    sql = (
+        "SELECT publish_approval_id, agent_id, base_revision, target_status, spec, spec_sha256, change_note, approver_comment, "
+        "status, request_id, lease_until, version, requested_by, resolved_by, created_at, resolved_at "
+        "FROM agent_publish_approvals WHERE (%s='' OR agent_id=%s) AND (%s='' OR status=%s) ORDER BY created_at DESC, publish_approval_id ASC"
+    )
+    aid = agent_id or ""
+    st = status or ""
+    with psycopg.connect(dsn, connect_timeout=5) as conn, conn.cursor() as cur:
+        cur.execute(cast("LiteralString", sql), (aid, aid, st, st))
+        rows = list(cur.fetchall())
+    out = [_pa_tuple_to_row(tuple(r)) for r in rows]
+    return [item for item in out if item is not None]
+
+
+def _pg_update_pa_sync(dsn: str, pa_id: str, fields: dict[str, Any], expected_status: str | None) -> bool:
+    keys = [k for k in fields if k in _PA_UPDATE_SQL]
+    if not keys:
+        return False
+    set_sql = ", ".join(_PA_UPDATE_SQL[k] for k in keys)
+    params: list[Any] = []
+    for k in keys:
+        val = fields[k]
+        if k in _PA_DATETIME_FIELDS:
+            params.append(_pg_dt(val))
+        else:
+            params.append(val)
+    params.append(pa_id)
+    sql = f"UPDATE agent_publish_approvals SET {set_sql} WHERE publish_approval_id=%s"  # noqa: S608 - whitelisted static columns, parameterized values
+    if expected_status is not None:
+        sql += " AND status=%s"
+        params.append(expected_status)
+    with psycopg.connect(dsn, connect_timeout=5) as conn, conn.cursor() as cur:
+        cur.execute(cast("LiteralString", sql), tuple(params))
+        return cur.rowcount == 1
+
+
+async def list_publish_approval_rows(
+    ctx: AgentPlatformContext,
+    *,
+    agent_id: str | None = None,
+    status: str | None = None,
+) -> list[dict[str, Any]]:
+    """List publish approval rows filtered by optional `agent_id` and `status` (`all` = no status filter)."""
+    st = None if status in (None, "", "all") else status
+    if ctx.pg_dsn:
+        return await asyncio.to_thread(_pg_list_pa_sync, ctx.pg_dsn, agent_id, st)
+    with _PA_GUARD:
+        rows = list(_memory_pa_store(ctx).values())
+        filtered = [r for r in rows if (agent_id is None or r.get("agent_id") == agent_id) and (st is None or r.get("status") == st)]
+        filtered.sort(key=lambda r: (str(r.get("created_at") or ""), str(r.get("publish_approval_id") or "")), reverse=True)
+        return [_pa_serialize(r) for r in filtered]
+
+
+async def get_publish_approval_row(ctx: AgentPlatformContext, pa_id: str) -> dict[str, Any] | None:
+    """Fetch one publish approval ticket by id or return `None`."""
+    if ctx.pg_dsn:
+        return await asyncio.to_thread(_pg_get_pa_sync, ctx.pg_dsn, pa_id)
+    with _PA_GUARD:
+        row = _memory_pa_store(ctx).get(pa_id)
+        return _pa_serialize(row) if row is not None else None
+
+
+async def insert_publish_approval_row(ctx: AgentPlatformContext, row: Mapping[str, Any]) -> dict[str, Any]:
+    """Insert a new publish approval row (spec deep-copied and frozen)."""
+    normalized = {col: row.get(col) for col in PA_ROW_COLUMNS}
+    normalized["spec"] = copy.deepcopy(dict(row["spec"])) if isinstance(row.get("spec"), Mapping) else {}
+    normalized["created_at"] = row.get("created_at") or datetime.now(UTC).isoformat()
+    if ctx.pg_dsn:
+        await asyncio.to_thread(_pg_insert_pa_sync, ctx.pg_dsn, normalized)
+    else:
+        _memory_pa_store(ctx)[str(normalized["publish_approval_id"])] = copy.deepcopy(normalized)
+    return _pa_serialize(normalized)
+
+
+async def update_publish_approval_row(
+    ctx: AgentPlatformContext,
+    pa_id: str,
+    fields: Mapping[str, Any],
+    *,
+    expected_status: str | None = None,
+) -> bool:
+    """Conditionally update whitelisted mutable fields on a publish approval row."""
+    clean = {str(k): v for k, v in fields.items() if str(k) in _PA_UPDATE_SQL}
+    if not clean:
+        return False
+    if ctx.pg_dsn:
+        try:
+            return await asyncio.to_thread(_pg_update_pa_sync, ctx.pg_dsn, pa_id, clean, expected_status)
+        except psycopg.errors.UniqueViolation as exc:
+            msg = "request_id 已被其他发布审批记录使用, 请更换 request_id"
+            raise HTTPException(status_code=409, detail=msg) from exc
+    store = _memory_pa_store(ctx)
+    row = store.get(pa_id)
+    if row is None or (expected_status is not None and row.get("status") != expected_status):
+        return False
+    for key, value in clean.items():
+        if key == "request_id" and value is not None:
+            for other_id, other in store.items():
+                if other_id != pa_id and other.get("request_id") == value:
+                    msg = "request_id 已被其他发布审批记录使用, 请更换 request_id"
+                    raise HTTPException(status_code=409, detail=msg)
+    row.update(copy.deepcopy(clean))
+    return True

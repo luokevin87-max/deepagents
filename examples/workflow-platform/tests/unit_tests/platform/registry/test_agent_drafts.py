@@ -281,4 +281,4 @@ def test_audit_events_recorded_and_reserved_routes_still_501() -> None:
         assert save_event["target_id"] == aid and str(save_event["version"]) == "2"
 
         publish = client.post(f"/api/v1/agents/{aid}/publish", json={})
-        assert publish.status_code == 501 and "尚未实现" in publish.json()["detail"]
+        assert publish.status_code == 422 and len(publish.json()["detail"]["gates"]) == 6

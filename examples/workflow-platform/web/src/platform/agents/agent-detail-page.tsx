@@ -2,10 +2,15 @@ import { useCallback, useEffect, useState } from 'react';
 import { DEFAULT_API_BASE } from '../../api/workflow-api';
 import { PlatformApiError } from '../api-client';
 import { createAgentDraft, getAgent, getAgentDraft, saveAgentDraft } from '../api-agents';
-import type { AgentDraft, AgentSpec, SpecIssue } from '../types';
-import { AgentStatusBadges, RiskBadge } from './agent-badges';
+import type { AgentDraft, AgentSpec, AgentVersion, SpecIssue } from '../types';
+import { getAgentVersion, listAgentVersions } from './api-publish';
+import { AgentPublishModal } from './agent-publish-modal';
+import type { PublishResponse } from './api-publish';
+import { PublishApprovalsPanel } from '../governance/publish-approvals-panel';
+import { AgentStatusBadges, RiskBadge, statusBadgeLabel } from './agent-badges';
 import { AgentForm } from './agent-form';
 import { AgentDraftBindingsPanel } from './agent-bindings-editor';
+import '../../styles/platform-publish.css';
 
 export interface AgentDetailPageProps {
   agentId: string;
@@ -25,10 +30,145 @@ const TABS: Array<{ key: DetailTab; label: string; testId: string }> = [
   { key: 'chat', label: '测试对话', testId: 'pa.agent.tab.chat' },
 ];
 
-const SKELETON_COPY: Record<Exclude<DetailTab, 'config' | 'chat' | 'bindings'>, { title: string; body: string }> = {
-  memory: { title: '记忆与护栏策略', body: '记忆注入预算、场景记忆开关与人工审批节点配置将在后续版本开放；护栏限额已在配置表单中生效。' },
-  versions: { title: '版本记录', body: '发布后的不可变版本快照与灰度/生产生命周期记录将在发布模块接入后展示。' },
-};
+const MEMORY_CARD = { title: '记忆与护栏策略', body: '记忆注入预算、场景记忆开关与人工审批节点配置将在后续版本开放；护栏限额已在配置表单中生效。' };
+
+const VERSION_STATUS_ZH: Record<string, string> = { production: '生产', staging: '灰度', offline: '已下线' };
+
+interface VersionsSectionProps {
+  agentId: string;
+  permissions: string[];
+  authFetch: typeof fetch;
+  reloadTick: number;
+  onChanged: () => void;
+}
+
+function AgentVersionsSection({ agentId, permissions, authFetch, reloadTick, onChanged }: VersionsSectionProps) {
+  const [versions, setVersions] = useState<AgentVersion[]>([]);
+  const [selected, setSelected] = useState<AgentVersion | null>(null);
+  const [copied, setCopied] = useState<number | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    listAgentVersions(agentId, DEFAULT_API_BASE, authFetch)
+      .then((rows) => { if (!cancelled) setVersions(rows); })
+      .catch(() => { if (!cancelled) setVersions([]); });
+    return () => { cancelled = true; };
+  }, [agentId, authFetch, reloadTick]);
+
+  const viewVersion = (version: number, fallback: AgentVersion) => {
+    getAgentVersion(agentId, version, DEFAULT_API_BASE, authFetch)
+      .then((row) => setSelected(row))
+      .catch(() => setSelected(fallback));
+  };
+
+  const copySha = (version: number, sha: string) => {
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(sha).catch(() => undefined);
+    }
+    setCopied(version);
+  };
+
+  return (
+    <div className="pa-info-card" data-testid="pa.versions.pane">
+      <h3>版本记录</h3>
+      {versions.length === 0 ? <div className="pa-empty-card">尚未发布版本</div> : null}
+      <div data-testid="pa.versions.list">
+        {versions.map((row) => {
+          const fullSha = row.yaml_commit_sha || '';
+          return (
+            <div key={row.version} className="pa-pub-version-row" data-testid={`pa.versions.item.${row.version}`}>
+              <div className="pa-pub-version-row-main">
+                <strong>v{row.version}</strong>
+                <span className={`pa-pub-status pa-pub-status-${row.status}`}>{VERSION_STATUS_ZH[row.status] ?? row.status}</span>
+                <span>风险：{row.risk_level || 'low'}</span>
+                <span title="配置 SHA-256">配置哈希 <code className="pa-pub-mono">{row.spec_sha256 ? row.spec_sha256.slice(0, 12) : '-'}</code></span>
+                {fullSha ? (
+                  <span>
+                    Git 提交 <code className="pa-pub-mono" title={fullSha}>{fullSha.slice(0, 12)}</code>
+                    <button type="button" className="wf-btn" data-testid={`pa.versions.copy-sha.${row.version}`} onClick={() => copySha(row.version, fullSha)}>
+                      {copied === row.version ? '已复制' : '复制完整'}
+                    </button>
+                  </span>
+                ) : <span>未启用 Git 载体</span>}
+                <span>发布人：{row.published_by || '-'}</span>
+                <span>时间：{row.created_at || '-'}</span>
+              </div>
+              <div className="pa-pub-version-note">
+                变更说明：{row.change_note || '无'}
+                <button type="button" className="wf-btn" data-testid={`pa.versions.view.${row.version}`} onClick={() => viewVersion(row.version, row)}>
+                  查看冻结配置
+                </button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      {selected ? (
+        <div className="pa-pub-spec-viewer" data-testid="pa.versions.spec-viewer">
+          <div>版本 v{selected.version} 冻结配置（只读快照）</div>
+          <pre>{JSON.stringify(selected.spec, null, 2)}</pre>
+        </div>
+      ) : null}
+      <PublishApprovalsPanel agentId={agentId} permissions={permissions} authFetch={authFetch} onChanged={onChanged} />
+    </div>
+  );
+}
+
+interface ChatTabCardProps {
+  agentId: string;
+  draftRevision: number | null;
+  latestVersion: number | null;
+  authFetch: typeof fetch;
+  onNavigateChat: (agentId: string) => void;
+}
+
+function ChatTabCard({ agentId, draftRevision, latestVersion, authFetch, onNavigateChat }: ChatTabCardProps) {
+  const [versions, setVersions] = useState<AgentVersion[]>([]);
+  const [selected, setSelected] = useState<string>(latestVersion != null ? `ver:${latestVersion}` : 'draft');
+
+  useEffect(() => {
+    let cancelled = false;
+    listAgentVersions(agentId, DEFAULT_API_BASE, authFetch)
+      .then((rows) => { if (!cancelled) setVersions(rows); })
+      .catch(() => { if (!cancelled) setVersions([]); });
+    return () => { cancelled = true; };
+  }, [agentId, authFetch]);
+
+  const goChat = () => {
+    try {
+      if (selected.startsWith('ver:')) {
+        const v = Number(selected.slice(4));
+        sessionStorage.setItem('pa.chat.focusAgentBinding', JSON.stringify({ agent_id: agentId, use_draft: false, agent_version: v }));
+      } else {
+        sessionStorage.setItem('pa.chat.focusAgentBinding', JSON.stringify({ agent_id: agentId, use_draft: true }));
+      }
+    } catch {
+      // sessionStorage may be unavailable; navigation still proceeds.
+    }
+    onNavigateChat(agentId);
+  };
+
+  return (
+    <div className="pa-info-card">
+      <h3>测试对话</h3>
+      <p>选择本次会话锁定的版本（创建后不可变），再前往对话工作台发起运行。</p>
+      <label className="pa-pub-field" style={{ maxWidth: 320 }}>
+        <span>会话绑定版本</span>
+        <select data-testid="pa.agent.chat-version-select" value={selected} onChange={(e) => setSelected(e.target.value)}>
+          <option value="draft">当前草稿（revision {draftRevision ?? 1}）</option>
+          {versions.map((v) => (
+            <option key={v.version} value={`ver:${v.version}`}>已发布 v{v.version}（{statusBadgeLabel(v.status)}）</option>
+          ))}
+        </select>
+      </label>
+      <div>
+        <button type="button" className="wf-btn wf-btn-primary" data-testid="pa.agent.go-chat" onClick={goChat}>
+          前往对话工作台
+        </button>
+      </div>
+    </div>
+  );
+}
 
 interface LoadedDraftState {
   formSpec: AgentSpec;
@@ -66,7 +206,10 @@ export function AgentDetailPage({ agentId, authFetch, permissions, onBack, onNav
   const [conflict, setConflict] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [formResetTick, setFormResetTick] = useState(0);
+  const [publishOpen, setPublishOpen] = useState(false);
+  const [versionsTick, setVersionsTick] = useState(0);
   const canEdit = permissions.includes('edit');
+  const canPublish = permissions.includes('publish');
 
   useEffect(() => {
     let cancelled = false;
@@ -168,6 +311,23 @@ export function AgentDetailPage({ agentId, authFetch, permissions, onBack, onNav
 
   const status = loaded?.status ?? 'draft';
 
+  const handlePublished = useCallback(async (res: PublishResponse) => {
+    setVersionsTick((n) => n + 1);
+    try {
+      const detail = await getAgent(agentId, DEFAULT_API_BASE, authFetch);
+      setTitle(detail.title || agentId);
+      setLoaded((prev) => prev ? {
+        ...prev,
+        status: res.status || detail.status || prev.status,
+        latestVersion: detail.latest_version ?? res.version ?? prev.latestVersion,
+        riskLevel: detail.risk_level || prev.riskLevel,
+      } : prev);
+    } catch {
+      // Version list reload still works via versionsTick even if detail refresh fails.
+    }
+    setNotice(res.published ? `已发布版本 v${res.version}` : '已提交发布审批待办');
+  }, [agentId, authFetch]);
+
   return (
     <div className="pa-detail-page" data-testid="pa.view.agent-detail">
       <header className="pa-detail-head">
@@ -183,8 +343,23 @@ export function AgentDetailPage({ agentId, authFetch, permissions, onBack, onNav
           </div>
         </div>
         <div className="pa-detail-lock-info">
-          {loaded?.revision != null ? <span>草稿 revision {loaded.revision}</span> : <span>尚未保存草稿</span>}
-          {loaded?.latestVersion != null ? <span> · 发布版 v{loaded.latestVersion}</span> : null}
+          <div>
+            {loaded?.revision != null ? <span>草稿 revision {loaded.revision}</span> : <span>尚未保存草稿</span>}
+            {loaded?.latestVersion != null ? <span> · 发布版 v{loaded.latestVersion}</span> : null}
+          </div>
+          <div className="pa-pub-head-actions">
+            <button
+              type="button"
+              className="wf-btn wf-btn-primary"
+              data-testid="pa.agent.publish-open"
+              disabled={!canPublish}
+              title={canPublish ? '提交上线' : '无发布权限 (需要 publish 权限)'}
+              onClick={() => setPublishOpen(true)}
+            >
+              提交上线
+            </button>
+            {!canPublish ? <span className="pa-pub-perm-hint">无发布权限（需要 publish 权限）</span> : null}
+          </div>
         </div>
       </header>
 
@@ -264,33 +439,45 @@ export function AgentDetailPage({ agentId, authFetch, permissions, onBack, onNav
             </div>
             <div className="pa-tab-pane" hidden={activeTab !== 'memory'}>
               <div className="pa-info-card">
-                <h3>{SKELETON_COPY.memory.title}</h3>
-                <p>{SKELETON_COPY.memory.body}</p>
+                <h3>{MEMORY_CARD.title}</h3>
+                <p>{MEMORY_CARD.body}</p>
               </div>
             </div>
             <div className="pa-tab-pane" hidden={activeTab !== 'versions'}>
-              <div className="pa-info-card">
-                <h3>{SKELETON_COPY.versions.title}</h3>
-                <p>{SKELETON_COPY.versions.body}</p>
-              </div>
+              {activeTab === 'versions' ? (
+                <AgentVersionsSection
+                  agentId={agentId}
+                  permissions={permissions}
+                  authFetch={authFetch}
+                  reloadTick={versionsTick}
+                  onChanged={() => setVersionsTick((n) => n + 1)}
+                />
+              ) : null}
             </div>
             <div className="pa-tab-pane" hidden={activeTab !== 'chat'}>
-              <div className="pa-info-card">
-                <h3>测试对话</h3>
-                <p>先保存最新草稿，再前往对话工作台使用草稿快照发起试运行。</p>
-                <button
-                  type="button"
-                  className="wf-btn wf-btn-primary"
-                  data-testid="pa.agent.go-chat"
-                  onClick={() => onNavigateChat(agentId)}
-                >
-                  前往对话工作台
-                </button>
-              </div>
+              {activeTab === 'chat' ? (
+                <ChatTabCard
+                  agentId={agentId}
+                  draftRevision={loaded.revision}
+                  latestVersion={loaded.latestVersion}
+                  authFetch={authFetch}
+                  onNavigateChat={onNavigateChat}
+                />
+              ) : null}
             </div>
           </>
         ) : null}
       </div>
+      {publishOpen ? (
+      <AgentPublishModal
+        agentId={agentId}
+        open
+        currentRevision={loaded?.revision ?? null}
+        onClose={() => setPublishOpen(false)}
+        onPublished={handlePublished}
+        authFetch={authFetch}
+      />
+      ) : null}
     </div>
   );
 }

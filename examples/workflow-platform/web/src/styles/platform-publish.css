@@ -1,0 +1,272 @@
+.pa-pub-modal-mask {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.42);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+}
+
+.pa-pub-modal-card {
+  background: #fff;
+  border-radius: 10px;
+  padding: 20px;
+  width: min(680px, 94vw);
+  max-height: 88vh;
+  overflow-y: auto;
+  box-shadow: 0 12px 36px rgba(15, 23, 42, 0.2);
+}
+
+.pa-pub-modal-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+
+.pa-pub-modal-head h3 {
+  margin: 0;
+}
+
+.pa-pub-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+  font-size: 13px;
+}
+
+.pa-pub-field select,
+.pa-pub-field textarea {
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  padding: 7px 10px;
+  font: inherit;
+}
+
+.pa-pub-modal-actions {
+  display: flex;
+  gap: 10px;
+  margin: 12px 0;
+}
+
+.pa-pub-gates {
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 10px;
+  margin-bottom: 12px;
+}
+
+.pa-pub-gates-title {
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+
+.pa-pub-gate-item {
+  padding: 8px 10px;
+  border-radius: 6px;
+  margin-bottom: 6px;
+  background: #f8fafc;
+}
+
+.pa-pub-gate-item.is-fail {
+  background: #fef2f2;
+  border-left: 3px solid #dc2626;
+}
+
+.pa-pub-gate-item.is-pass {
+  border-left: 3px solid #16a34a;
+}
+
+.pa-pub-gate-item p {
+  margin: 4px 0 0;
+  color: #475569;
+  font-size: 12px;
+}
+
+.pa-pub-gate-tag {
+  display: inline-block;
+  margin-right: 8px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 12px;
+}
+
+.pa-pub-gate-tag.is-pass {
+  color: #15803d;
+  background: #dcfce7;
+}
+
+.pa-pub-gate-tag.is-fail {
+  color: #b91c1c;
+  background: #fee2e2;
+}
+
+.pa-pub-error {
+  color: #b91c1c;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  border-radius: 6px;
+  padding: 8px 10px;
+  margin-top: 10px;
+}
+
+.pa-pub-pending-banner {
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1d4ed8;
+  padding: 10px;
+  border-radius: 6px;
+  margin-top: 10px;
+}
+
+.pa-pub-success-banner {
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+  color: #15803d;
+  padding: 10px;
+  border-radius: 6px;
+  margin-top: 10px;
+}
+
+.pa-pub-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+
+.pa-pub-approvals-panel {
+  margin-top: 18px;
+  border-top: 1px solid #e2e8f0;
+  padding-top: 12px;
+}
+
+.pa-pub-approvals-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pa-pub-approvals-tools {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+.pa-pub-approval-list {
+  list-style: none;
+  padding: 0;
+  margin: 10px 0 0;
+}
+
+.pa-pub-approval-item {
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 10px;
+  margin-bottom: 8px;
+}
+
+.pa-pub-approval-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+
+.pa-pub-approval-note {
+  color: #475569;
+  margin-top: 6px;
+  font-size: 12px;
+}
+
+.pa-pub-approval-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+
+.pa-pub-approval-actions input {
+  flex: 1;
+  min-width: 200px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+
+.pa-pub-status {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 10px;
+  font-size: 12px;
+  background: #f1f5f9;
+  color: #334155;
+}
+
+.pa-pub-status-production,
+.pa-pub-status-approved {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.pa-pub-status-staging,
+.pa-pub-status-pending {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.pa-pub-status-offline,
+.pa-pub-status-rejected {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.pa-pub-version-row {
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 10px;
+  margin-bottom: 8px;
+}
+
+.pa-pub-version-row-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.pa-pub-version-note {
+  margin-top: 6px;
+  color: #475569;
+  font-size: 12px;
+}
+
+.pa-pub-spec-viewer {
+  margin-top: 12px;
+}
+
+.pa-pub-spec-viewer pre {
+  background: #0f172a;
+  color: #e2e8f0;
+  padding: 12px;
+  border-radius: 8px;
+  overflow: auto;
+  max-height: 360px;
+  font-size: 12px;
+}
+
+.pa-pub-perm-hint,
+.pa-pub-empty {
+  color: #64748b;
+  font-size: 12px;
+  margin-top: 6px;
+}
+
+.pa-pub-head-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}

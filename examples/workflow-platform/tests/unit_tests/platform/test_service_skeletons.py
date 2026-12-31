@@ -65,7 +65,7 @@ async def test_chat_service_frozen_stream_contract() -> None:
         await service.get_thread_state("t")
 
 
-async def test_empty_service_classes_have_frozen_methods() -> None:
+async def test_empty_service_classes_have_frozen_methods(tmp_path: Path) -> None:
     service = ChatStore(None)  # type: ignore[arg-type]
     expected: dict[type, tuple[str, ...]] = {
         ChatStore: ("create_thread", "get_thread", "append_event", "claim_resume", "release_resume"),
@@ -88,11 +88,12 @@ async def test_empty_service_classes_have_frozen_methods() -> None:
         for name in names:
             await _expect_not_implemented(name, instance)
 
-    git = LocalGitRegistry("/nonexistent_da_registry", mode="local_git")
+    git = LocalGitRegistry(tmp_path / "reg", mode="local_git")
     assert git.mode == "local_git"
     params = inspect.signature(git.commit_agent_version).parameters
     assert list(params) == ["agent_id", "version", "agent_yaml", "config_yaml"]
     assert params["agent_yaml"].kind is inspect.Parameter.KEYWORD_ONLY
-    with pytest.raises(NotImplementedError):
-        await git.commit_agent_version("a1", 1, agent_yaml="a", config_yaml="c")
+    await git.ensure_ready()
+    sha = await git.commit_agent_version("a1", 1, agent_yaml="a", config_yaml="c")
+    assert len(sha) == 40
     assert Mapping is not None and AgentPlatformContext is not None

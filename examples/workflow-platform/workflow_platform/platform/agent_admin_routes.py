@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import hmac
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
 from fastapi import APIRouter, HTTPException, Request
 
-from workflow_platform.platform.agent_registry_store import get_agent_registry_store
+from workflow_platform.platform.agent_registry_store import evaluate_and_publish, get_agent_registry_store
+from workflow_platform.platform.registry_bootstrap import resolve_internal_eval_token
 from workflow_platform.platform.registry_helpers import (
     build_agent_detail,
     check_asset_references,
     extract_spec_payload,
+    list_publish_approval_rows,
     read_json_object,
     reject_eval_status,
     require_expected_revision,
@@ -25,6 +29,8 @@ from workflow_platform.server.permissions import require_permission, resolve_req
 
 if TYPE_CHECKING:
     from workflow_platform.platform.bootstrap import AgentPlatformContext
+
+_BEARER_PARTS = 2
 
 router = APIRouter(prefix="/api/v1/agents", tags=["agent-admin"])
 
@@ -147,41 +153,108 @@ async def validate_agent(request: Request, agent_id: str) -> dict[str, Any]:
 
 @router.post("/{agent_id}/publish")
 async def publish_agent(request: Request, agent_id: str) -> dict[str, Any]:
-    """Reserved: publish agent version."""
-    _ = (request, agent_id)
-    not_implemented("发布智能体版本")
+    """Publish an agent draft (direct for eligible low-risk targets, else publish approval ticket)."""
+    req_ctx = require_permission(request, "publish")
+    body = await read_json_object(request)
+    try:
+        return await evaluate_and_publish(_platform_ctx(request), agent_id=agent_id, body=body, user_id=req_ctx.user_id)
+    except (AgentDraftConflictError, AgentStoreNotFoundError) as exc:
+        translate_store_error(exc, agent_id=agent_id)
 
 
 @router.get("/{agent_id}/versions")
 async def list_agent_versions(request: Request, agent_id: str) -> dict[str, Any]:
-    """Reserved: list immutable agent versions."""
-    _ = (request, agent_id)
-    not_implemented("智能体版本列表")
+    """List immutable published versions ordered by version DESC (`{versions: [...]}`)."""
+    resolve_request_context(request)
+    store = _platform_ctx(request).relational
+    versions = await store.list_agent_versions(agent_id, include_deprecated=True) if store is not None else []
+    ordered = sorted(versions, key=lambda item: int(item["version"]), reverse=True)
+    return {"versions": ordered}
 
 
 @router.get("/{agent_id}/versions/{version}")
 async def get_agent_version(request: Request, agent_id: str, version: int) -> dict[str, Any]:
-    """Reserved: fetch immutable agent version."""
-    _ = (request, agent_id, version)
-    not_implemented("查询智能体版本")
+    """Fetch one immutable published version row or 404."""
+    resolve_request_context(request)
+    store = _platform_ctx(request).relational
+    row = await store.get_agent_version(agent_id, version) if store is not None else None
+    if row is None:
+        msg = f"智能体版本不存在 (agent_id={agent_id}, version={version})"
+        raise HTTPException(status_code=404, detail=msg)
+    return row
 
 
 @router.post("/{agent_id}/versions/{version}/status")
 async def update_agent_version_status(request: Request, agent_id: str, version: int) -> dict[str, Any]:
-    """Reserved: switch version lifecycle status."""
+    """Reserved: switch version lifecycle status (ticket 09)."""
     _ = (request, agent_id, version)
     not_implemented("智能体版本上下线")
 
 
+def _extract_internal_token(request: Request) -> str:
+    direct = request.headers.get("x-internal-token")
+    if direct and direct.strip():
+        return direct.strip()
+    auth = request.headers.get("authorization") or ""
+    parts = auth.strip().split(None, 1)
+    if len(parts) >= _BEARER_PARTS and parts[0].lower() == "bearer":
+        return parts[1].strip()
+    return ""
+
+
 @router.post("/{agent_id}/internal/eval-status")
 async def update_eval_status(request: Request, agent_id: str) -> dict[str, Any]:
-    """Reserved: internal evaluation status callback."""
-    _ = (request, agent_id)
-    not_implemented("内部评测状态回调")
+    """Internal-token protected evaluation callback writing `eval_status` into the draft spec."""
+    ctx = _platform_ctx(request)
+    token = _extract_internal_token(request)
+    expected = resolve_internal_eval_token(ctx)
+    if not token or not expected or not hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
+        msg = "内部令牌校验失败 (缺少或不匹配 X-Internal-Token)"
+        raise HTTPException(status_code=403, detail=msg)
+    body = await read_json_object(request)
+    raw_result = body.get("result")
+    if not isinstance(raw_result, str) or raw_result.strip() not in ("passed", "failed"):
+        msg = "result 仅支持 passed 或 failed"
+        raise HTTPException(status_code=422, detail=msg)
+    raw_at = body.get("at")
+    if raw_at is None:
+        at = datetime.now(UTC).isoformat()
+    elif isinstance(raw_at, str) and raw_at.strip():
+        try:
+            datetime.fromisoformat(raw_at.strip())
+        except ValueError as exc:
+            msg = "评测时间 at 必须是合法的 ISO 8601 字符串"
+            raise HTTPException(status_code=422, detail=msg) from exc
+        at = raw_at.strip()
+    else:
+        msg = "评测时间 at 必须是合法的 ISO 8601 字符串"
+        raise HTTPException(status_code=422, detail=msg)
+    store = _platform_ctx(request).relational
+    if store is None:
+        msg = "智能体平台存储尚未初始化"
+        raise HTTPException(status_code=503, detail=msg)
+    draft = await store.get_draft(agent_id)
+    if draft is None or not isinstance(draft.get("spec"), dict):
+        msg = f"智能体草稿不存在 (agent_id={agent_id}), 请先创建草稿"
+        raise HTTPException(status_code=404, detail=msg)
+    eval_payload = {"result": raw_result.strip(), "at": at, "source": str(body.get("source") or "internal-eval")}
+    spec_d = dict(draft["spec"])
+    spec_d["eval_status"] = eval_payload
+    try:
+        saved = await store.save_draft(
+            agent_id=agent_id,
+            spec=spec_d,
+            expected_revision=int(draft["revision"]),
+            updated_by="internal-eval",
+        )
+    except (AgentDraftConflictError, AgentStoreNotFoundError) as exc:
+        translate_store_error(exc, agent_id=agent_id)
+    return {"ok": True, "agent_id": agent_id, "eval_status": eval_payload, "revision": saved["revision"]}
 
 
 @router.get("/{agent_id}/publish-approvals")
-async def list_publish_approvals(request: Request, agent_id: str) -> dict[str, Any]:
-    """Reserved: list publish approvals for an agent."""
-    _ = (request, agent_id)
-    not_implemented("智能体发布审批列表")
+async def list_publish_approvals(request: Request, agent_id: str, status: str | None = None) -> dict[str, Any]:
+    """List publish approval tickets for one agent (`status` optional or `all`)."""
+    resolve_request_context(request)
+    rows = await list_publish_approval_rows(_platform_ctx(request), agent_id=agent_id, status=status)
+    return {"publish_approvals": rows, "approvals": rows}
