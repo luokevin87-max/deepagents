@@ -53,16 +53,17 @@ function buildAgentOptions(agents: AgentSummary[], preselectAgentId?: string): S
   const options: SelectOption[] = [];
   for (const agent of agents) {
     const title = agent.title || agent.agent_id;
-    options.push({ value: `draft:${agent.agent_id}`, label: `${title}（当前草稿）` });
+    const draftRev = agent.draft_revision !== undefined && agent.draft_revision !== null ? agent.draft_revision : 1;
+    options.push({ value: `draft:${agent.agent_id}`, label: `${title} · 当前草稿（revision ${draftRev}）` });
     if (agent.latest_version !== undefined && agent.latest_version !== null && Number(agent.latest_version) > 0) {
       options.push({
         value: `ver:${agent.agent_id}:${agent.latest_version}`,
-        label: `${title}（已发布 v${agent.latest_version}）`,
+        label: `${title} · 已发布 v${agent.latest_version}（最新）`,
       });
     }
   }
   if (preselectAgentId && !options.some((o) => o.value === `draft:${preselectAgentId}`)) {
-    options.unshift({ value: `draft:${preselectAgentId}`, label: `${preselectAgentId}（当前草稿）` });
+    options.unshift({ value: `draft:${preselectAgentId}`, label: `${preselectAgentId} · 当前草稿` });
   }
   return options;
 }
@@ -79,6 +80,7 @@ export function ChatWorkbenchPage(props: ChatWorkbenchPageProps) {
   const authFetch = props.authFetch ?? identityState.authFetch;
   const apiBase = props.apiBase ?? DEFAULT_API_BASE;
   const preselectRef = useRef(props.agentId);
+  const focusTargetRef = useRef<string | null>(null);
   preselectRef.current = props.agentId;
 
   const [agents, setAgents] = useState<AgentSummary[]>([]);
@@ -109,6 +111,7 @@ export function ChatWorkbenchPage(props: ChatWorkbenchPageProps) {
         if (cancelled) return;
         setAgents(res.agents);
         setSelectValue((prev) => {
+          if (focusTargetRef.current) return focusTargetRef.current;
           if (preselectRef.current) return `draft:${preselectRef.current}`;
           if (prev) return prev;
           const first = buildAgentOptions(res.agents, undefined)[0];
@@ -130,15 +133,46 @@ export function ChatWorkbenchPage(props: ChatWorkbenchPageProps) {
   }, [apiBase, authFetch, loadThreads]);
 
   useEffect(() => {
-    if (props.agentId) setSelectValue(`draft:${props.agentId}`);
+    if (props.agentId && !focusTargetRef.current) setSelectValue(`draft:${props.agentId}`);
   }, [props.agentId]);
 
-  const terminalStatus = stream.state.status;
+  const [focusOption, setFocusOption] = useState<SelectOption | null>(null);
+
   useEffect(() => {
-    if (terminalStatus === 'succeeded' || terminalStatus === 'failed' || terminalStatus === 'cancelled') {
-      void loadThreads();
-    }
-  }, [terminalStatus, loadThreads]);
+    const applyStoredFocus = () => {
+      try {
+        const raw = sessionStorage.getItem('pa.chat.focusAgentBinding');
+        if (!raw) return;
+        sessionStorage.removeItem('pa.chat.focusAgentBinding');
+        const parsed = JSON.parse(raw) as { agent_id?: unknown; use_draft?: unknown; agent_version?: unknown };
+        if (!parsed || typeof parsed.agent_id !== 'string' || !parsed.agent_id) return;
+        const agentId = parsed.agent_id;
+        if (parsed.use_draft === false) {
+          const ver = Number(parsed.agent_version);
+          if (Number.isInteger(ver) && ver > 0) {
+            const value = `ver:${agentId}:${ver}`;
+            setFocusOption({ value, label: `${agentId} · 已发布 v${ver}` });
+            focusTargetRef.current = value;
+            setSelectValue(value);
+          }
+        } else {
+          const value = `draft:${agentId}`;
+          setFocusOption({ value, label: `${agentId} · 当前草稿` });
+          focusTargetRef.current = value;
+          setSelectValue(value);
+        }
+      } catch {
+        // Ignore malformed session storage focus payloads.
+      }
+    };
+    applyStoredFocus();
+    window.addEventListener('hashchange', applyStoredFocus);
+    return () => window.removeEventListener('hashchange', applyStoredFocus);
+  }, []);
+
+  const allSelectOptions = focusOption && !options.some((o) => o.value === focusOption.value)
+    ? [...options, focusOption]
+    : options;
 
   const handleSelectThread = async (thread: ThreadInfo) => {
     setCurrentThread(thread);
@@ -204,10 +238,10 @@ export function ChatWorkbenchPage(props: ChatWorkbenchPageProps) {
             className="pa-chat-select"
             data-testid="pa.chat.agent-select"
             value={selectValue}
-            onChange={(e) => setSelectValue(e.target.value)}
+            onChange={(e) => { focusTargetRef.current = null; setSelectValue(e.target.value); }}
           >
             {options.length === 0 ? <option value="">暂无智能体 (请先在智能体管理创建)</option> : null}
-            {options.map((opt) => (
+            {allSelectOptions.map((opt) => (
               <option key={opt.value} value={opt.value}>{opt.label}</option>
             ))}
           </select>
