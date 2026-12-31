@@ -16,6 +16,7 @@ from workflow_platform.ir.parallel import parallel_extra_ref_scope
 from workflow_platform.ir.schema import WorkflowIR
 from workflow_platform.ir.subgraph import subgraph_output_schema
 from workflow_platform.ir.topology import topological_order
+from workflow_platform.platform.canvas_agent_bridge import is_agent_pin_node, pin_output_schema
 from workflow_platform.registry import (
     AgentRegistry,
     ToolRegistry,
@@ -37,6 +38,8 @@ def _output_schema_of(
     schema: dict[str, Any] | None = None
     if node.type == "start":
         schema = ir.input_schema
+    elif is_agent_pin_node(node):
+        schema = pin_output_schema()
     elif node.type == "subgraph":
         schema = subgraph_output_schema(node, subgraph_versions=subgraph_versions) or {"type": "object"}
     elif node.output_schema is not None:

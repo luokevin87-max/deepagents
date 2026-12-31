@@ -12,6 +12,8 @@ import {
   useNodeRender,
 } from '@flowgram.ai/free-layout-editor';
 import { useNodeStatusContext } from './node-status-context';
+import { useHasNodeValidationError } from './pin-node-errors';
+import './styles/canvas-agent-pin.css';
 import { defaultRegistryCatalog } from './registry-catalog';
 import type { ConditionBranch, NodeRunStatus } from './types/workflow-ir';
 
@@ -590,18 +592,49 @@ function subgraphPinBadgeText(node: WorkflowNodeEntity): string | null {
   return '未固定有效版本（禁止跟随最新）';
 }
 
+/** Canvas badge text `智能体名 · vX` for pinned AI agent nodes; null for template mode. */
+export function agentPinBadgeText(node: WorkflowNodeEntity): string | null {
+  if (String(node.flowNodeType) !== 'agent') {
+    return null;
+  }
+  let values: Record<string, unknown> = {};
+  try {
+    values = node.getData(FlowNodeFormData).formModel.toJSON() as Record<string, unknown>;
+  } catch {
+    const fallback = (node as unknown as { config?: unknown }).config;
+    if (fallback && typeof fallback === 'object' && !Array.isArray(fallback)) {
+      values = fallback as Record<string, unknown>;
+    }
+  }
+  const nested = values.config && typeof values.config === 'object' ? (values.config as Record<string, unknown>) : {};
+  if ((values.agent_source ?? nested.agent_source) !== 'agent_pin') {
+    return null;
+  }
+  const rawTitle = values.agent_title ?? nested.agent_title ?? values.agent_id ?? nested.agent_id;
+  const titlePart = typeof rawTitle === 'string' && rawTitle.trim() ? rawTitle.trim() : '智能体';
+  const rawVer = values.agent_version ?? nested.agent_version;
+  const verNum = typeof rawVer === 'number' || (typeof rawVer === 'string' && rawVer.trim() !== '') ? Number(rawVer) : NaN;
+  if (!Number.isInteger(verNum) || verNum < 1) {
+    return '未固定有效版本';
+  }
+  return `${titlePart} · v${verNum}`;
+}
+
 export function RenderDefaultNode({ node }: { node: WorkflowNodeEntity }) {
   const runtime = useNodeStatusContext();
   const runState = runtime.statuses[node.id];
   const status: NodeRunStatus | 'idle' = runState?.status ?? 'idle';
   const pinBadge = subgraphPinBadgeText(node);
+  const agentPinBadge = agentPinBadgeText(node);
+  const hasError = useHasNodeValidationError(node.id);
 
   return (
     <WorkflowNodeRenderer node={node} className={`wf-node wf-node--${status}`}>
       <div
-        className={`wf-node-card wf-node-card--${status}`}
+        className={`wf-node-card wf-node-card--${status}${hasError ? ' wf-node-card--invalid' : ''}`}
         data-testid={`wf.node.card.${node.id}`}
         data-status={status}
+        data-has-error={hasError ? 'true' : 'false'}
         data-node-type={String(node.flowNodeType)}
       >
         <div className="wf-node-header-row">
@@ -627,6 +660,7 @@ export function RenderDefaultNode({ node }: { node: WorkflowNodeEntity }) {
             {pinBadge}
           </div>
         ) : null}
+        {agentPinBadge ? <div className="wf-subgraph-pin-badge pa-cpin-badge" data-testid={`wf.agent.pin.${node.id}`}>{agentPinBadge}</div> : null}
         <PortLabels node={node} />
         <NodeRender node={node} />
         {runState?.error ? (

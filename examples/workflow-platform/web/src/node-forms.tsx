@@ -1,5 +1,6 @@
 /** 右侧节点中文配置表单：AI 助手模板选择/补充要求/限额、业务工具 JSON Schema 入参、汇总/结束/开始节点。 */
 
+import { AgentPinInspector } from './agent-pin-inspector';
 import { BindingEditor } from './binding-editor';
 import { InlineIssues } from './inline-issues';
 import type { FieldSpec, JsonSchema, RegistryCatalog } from './registry-catalog';
@@ -52,10 +53,15 @@ export function AgentInspector({
 }: NodeInspectorProps) {
   const agentRef = typeof node.config.agent_ref === 'string' ? node.config.agent_ref : '';
   const template = findAgentTemplate(catalog, agentRef);
+  const agentSource = node.config.agent_source === 'agent_pin' ? 'agent_pin' : 'template';
   const limits = asRecord(node.config.limits);
   const instructions = typeof node.config.instructions === 'string' ? node.config.instructions : '';
   const bindings = getNodeBindings(node);
-  const fields: FieldSpec[] = fieldsFromSchema(template?.input_schema as JsonSchema | undefined, Object.keys(bindings));
+  const pinKeys = Array.from(new Set(['text', ...Object.keys(bindings)]));
+  const fields: FieldSpec[] =
+    agentSource === 'template'
+      ? fieldsFromSchema(template?.input_schema as JsonSchema | undefined, Object.keys(bindings))
+      : fieldsFromSchema(undefined, pinKeys);
   const templateIssues = issuesForField(issues, node.id, 'config.agent_ref');
   const instructionIssues = issuesForField(issues, node.id, 'config.instructions');
   const limitIssues = issuesForField(issues, node.id, 'config.limits');
@@ -76,30 +82,64 @@ export function AgentInspector({
   return (
     <div className="wf-node-form" data-testid={`wf.agent.editor.${node.id}`}>
       <div className="wf-subsection-title">AI 助手配置</div>
-      <label className={`wf-field${templateIssues.length > 0 ? ' wf-field-invalid' : ''}`}>
-        <span>AI 助手模板（预注册）</span>
+      <label className="wf-field">
+        <span>助手来源</span>
         <select
-          aria-label="AI 助手模板"
-          data-testid={`wf.agent.template.${node.id}`}
-          value={agentRef}
+          aria-label="助手来源"
+          data-testid={`wf.agent.source.${node.id}`}
+          value={agentSource}
           disabled={disabled}
-          onChange={(event) => onConfigChange({ agent_ref: event.target.value })}
+          onChange={(event) => {
+            if (event.target.value === 'agent_pin') {
+              onConfigChange({ agent_source: 'agent_pin', agent_ref: '' });
+            } else {
+              onConfigChange({
+                agent_source: 'template',
+                agent_ref: agentRef || catalog.agents[0]?.agent_ref || '',
+              });
+            }
+          }}
         >
-          {!agentRef ? <option value="">请选择预注册模板</option> : null}
-          {agentRef && !hasTemplateOption ? <option value={agentRef}>{agentRef}（未注册模板）</option> : null}
-          {catalog.agents.map((item) => (
-            <option key={item.agent_ref} value={item.agent_ref}>
-              {item.title} ({item.agent_ref})
-            </option>
-          ))}
+          <option value="template">内置助手模板</option>
+          <option value="agent_pin">已发布智能体（版本 pin）</option>
         </select>
       </label>
-      <InlineIssues issues={templateIssues} testIdPrefix={`wf.agent.template-error.${node.id}`} onLocateIssue={onLocateIssue} />
-      {template ? (
-        <div className="wf-scope-tip" data-testid={`wf.agent.template-meta.${node.id}`}>
-          模板：{template.title} · 默认超时 {template.timeout_seconds ?? 120} 秒
-        </div>
-      ) : null}
+      {agentSource === 'template' ? (
+        <>
+          <label className={`wf-field${templateIssues.length > 0 ? ' wf-field-invalid' : ''}`}>
+            <span>AI 助手模板（预注册）</span>
+            <select
+              aria-label="AI 助手模板"
+              data-testid={`wf.agent.template.${node.id}`}
+              value={agentRef}
+              disabled={disabled}
+              onChange={(event) => onConfigChange({ agent_ref: event.target.value })}
+            >
+              {!agentRef ? <option value="">请选择预注册模板</option> : null}
+              {agentRef && !hasTemplateOption ? <option value={agentRef}>{agentRef}（未注册模板）</option> : null}
+              {catalog.agents.map((item) => (
+                <option key={item.agent_ref} value={item.agent_ref}>
+                  {item.title} ({item.agent_ref})
+                </option>
+              ))}
+            </select>
+          </label>
+          <InlineIssues issues={templateIssues} testIdPrefix={`wf.agent.template-error.${node.id}`} onLocateIssue={onLocateIssue} />
+          {template ? (
+            <div className="wf-scope-tip" data-testid={`wf.agent.template-meta.${node.id}`}>
+              模板：{template.title} · 默认超时 {template.timeout_seconds ?? 120} 秒
+            </div>
+          ) : null}
+        </>
+      ) : (
+        <AgentPinInspector
+          node={node}
+          disabled={disabled}
+          onConfigChange={onConfigChange}
+          issues={issues}
+          onLocateIssue={onLocateIssue}
+        />
+      )}
       <label className={`wf-field${instructionIssues.length > 0 ? ' wf-field-invalid' : ''}`}>
         <span>补充要求（可选）</span>
         <textarea
@@ -113,7 +153,12 @@ export function AgentInspector({
         />
       </label>
       <InlineIssues issues={instructionIssues} testIdPrefix={`wf.agent.instructions-error.${node.id}`} onLocateIssue={onLocateIssue} />
-      <div className="wf-subsection-title">调用限额</div>
+      <div className="wf-subsection-title">
+        {agentSource === 'agent_pin' ? '调用限额（使用已锁定智能体版本的护栏限额）' : '调用限额'}
+      </div>
+      {agentSource === 'agent_pin' ? (
+        <div className="wf-scope-tip">节点级限额对版本 pin 不生效，运行按已冻结版本护栏限额执行</div>
+      ) : null}
       <div className={`wf-limit-grid${limitIssues.length > 0 ? ' wf-field-invalid' : ''}`}>
         <label className="wf-field">
           <span>模型调用次数上限</span>
@@ -123,7 +168,7 @@ export function AgentInspector({
             type="number"
             min={1}
             value={numberValueText(limits.model_call_run_limit)}
-            disabled={disabled}
+            disabled={disabled || agentSource === 'agent_pin'}
             onChange={(event) => updateLimit('model_call_run_limit', event.target.value)}
           />
         </label>
@@ -135,7 +180,7 @@ export function AgentInspector({
             type="number"
             min={1}
             value={numberValueText(limits.tool_call_run_limit)}
-            disabled={disabled}
+            disabled={disabled || agentSource === 'agent_pin'}
             onChange={(event) => updateLimit('tool_call_run_limit', event.target.value)}
           />
         </label>
@@ -161,7 +206,7 @@ export function AgentInspector({
         />
       </label>
       <InlineIssues issues={timeoutIssues} testIdPrefix={`wf.agent.timeout-error.${node.id}`} onLocateIssue={onLocateIssue} />
-      <div className="wf-subsection-title">输入数据映射（按模板 Schema）</div>
+      <div className="wf-subsection-title">{agentSource === 'template' ? '输入数据映射（按模板 Schema）' : '输入数据映射'}</div>
       <BindingEditor
         nodeId={node.id}
         group="inputs"
