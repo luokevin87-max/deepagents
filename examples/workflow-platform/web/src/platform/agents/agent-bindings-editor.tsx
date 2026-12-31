@@ -148,6 +148,7 @@ export function AgentBindingsEditor({ tools, skills, onChange, readonly = false,
                 disabled={readonly}
                 onChange={(e) => {
                   const nextVersion = Number(e.target.value);
+                  if (!Number.isInteger(nextVersion) || nextVersion < 1) return;
                   setPickedVersions((prev) => ({ ...prev, [`t:${row.id}`]: nextVersion }));
                   if (checked) {
                     onChange(tools.map((t) => (t.tool_id === row.id ? { ...t, tool_version: nextVersion } : t)), skills);
@@ -198,6 +199,7 @@ export function AgentBindingsEditor({ tools, skills, onChange, readonly = false,
                 disabled={readonly}
                 onChange={(e) => {
                   const nextVersion = Number(e.target.value);
+                  if (!Number.isInteger(nextVersion) || nextVersion < 1) return;
                   setPickedVersions((prev) => ({ ...prev, [`s:${row.id}`]: nextVersion }));
                   if (checked) {
                     onChange(tools, skills.map((s) => (s.skill_id === row.id ? { ...s, skill_version: nextVersion } : s)));
