@@ -186,7 +186,7 @@ export function PlatformApp({ initialDemoPresets }: PlatformAppProps = {}) {
         ) : null}
         {visited.includes('memory') ? (
           <div className="pa-keepalive-pane" data-pa-pane="memory" hidden={topKey !== 'memory'}>
-            <MemoryCenterPage />
+            <MemoryCenterPage identity={identity} authFetch={authFetch} permissions={permissions} />
           </div>
         ) : null}
         {visited.includes('governance') ? (
