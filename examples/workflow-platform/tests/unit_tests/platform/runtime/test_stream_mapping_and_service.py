@@ -157,8 +157,8 @@ def test_http_routes_validation_rbac_stream_idempotency_and_state() -> None:
         assert client.post(base_url, json={"request_id": "v2"}).status_code == 400
         assert client.post(base_url, json={"input": "hi"}).status_code == 400
         resume_only = client.post(base_url, json={"resume_decisions": {"i1": [{"type": "approve"}]}, "request_id": "v3"})
-        assert resume_only.status_code == 501 and resume_only.headers["content-type"].startswith("application/json")
-        assert "审批恢复" in resume_only.json()["detail"]
+        assert resume_only.status_code == 404 and resume_only.headers["content-type"].startswith("application/json")
+        assert "审批中断记录不存在" in resume_only.json()["detail"]
 
         # Normal stream + idempotent repeat.
         r1 = client.post(base_url, json={"input": "你好流式", "request_id": "same-req"})

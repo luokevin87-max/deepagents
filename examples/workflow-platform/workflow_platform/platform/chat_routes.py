@@ -9,7 +9,9 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 
 from workflow_platform.platform.chat_service import ChatRunConflictError, ChatService
+from workflow_platform.platform.chat_store import ResumeAdmissionError
 from workflow_platform.platform.model_resolver import model_gateway_status as _gateway_status_payload, model_options_payload
+from workflow_platform.platform.resume_builder import ResumeValidationError
 from workflow_platform.platform.runtime_helpers import RUN_STATUSES_ACTIVE
 from workflow_platform.platform.spec import validate_agent_spec
 from workflow_platform.platform.store_base import (
@@ -224,12 +226,11 @@ async def stream_thread_run(request: Request, thread_id: str) -> Response:
     if input_ok == resume_ok:
         msg = "input 与 resume_decisions 必须且只能提供一个"
         raise HTTPException(status_code=400, detail=msg)
-    if resume_ok:
-        msg = "审批恢复功能将在下一票开放 (HITL 票 05)"
-        raise HTTPException(status_code=501, detail=msg)
     await _get_accessible_thread(request, thread_id, req_ctx)
-    input_text = input_val if isinstance(input_val, str) else ""
     service = _chat_service(request)
+    if resume_ok:
+        return await _stream_resume_run(request, thread_id, req_ctx, resume_val, request_id)
+    input_text = input_val if isinstance(input_val, str) else ""
     try:
         result = await service.start_run(thread_id=thread_id, input_text=input_text, request_id=request_id.strip(), user_id=req_ctx.user_id)
     except ThreadBusyError as exc:
@@ -245,6 +246,37 @@ async def stream_thread_run(request: Request, thread_id: str) -> Response:
     last_seq = parse_last_event_id(request.headers.get("last-event-id"), request.query_params.get("last_event_id"))
     run_id = str(result["run"]["run_id"])
     return _sse_response(service, run_id, last_seq)
+
+
+async def _stream_resume_run(
+    request: Request,
+    thread_id: str,
+    req_ctx: RequestContext,
+    resume_val: object,
+    request_id: str,
+) -> Response:
+    resume_map = resume_val if isinstance(resume_val, dict) else {}
+    try:
+        resume_result = await _chat_service(request).resume_run(
+            thread_id=thread_id,
+            resume_decisions=resume_map,
+            request_id=request_id.strip(),
+            user_id=req_ctx.user_id,
+        )
+    except ResumeValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ResumeAdmissionError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except AgentStoreNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ChatRunConflictError as exc:
+        code = "thread_busy" if "正忙" in str(exc) else "resume_conflict"
+        raise HTTPException(status_code=409, detail={"message_zh": str(exc), "code": code}) from exc
+    except ThreadBusyError as exc:
+        msg_detail = {"message_zh": str(exc) or "当前会话正忙", "code": "thread_busy"}
+        raise HTTPException(status_code=409, detail=msg_detail) from exc
+    last_seq = parse_last_event_id(request.headers.get("last-event-id"), request.query_params.get("last_event_id"))
+    return _sse_response(_chat_service(request), str(resume_result["run_id"]), last_seq)
 
 
 @router.get("/runs")
