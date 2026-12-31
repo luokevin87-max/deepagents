@@ -3,11 +3,12 @@ import { DEFAULT_API_BASE } from '../../api/workflow-api';
 import type { IdentitySelection } from '../../identity';
 import { useIdentityState } from '../../workflow-designer/use-identity-state';
 import { listAgents } from '../api-agents';
-import { createRuntimeThread, fetchGatewayStatus, listRuntimeThreads } from '../api-runtime';
+import { createRuntimeThread, fetchGatewayStatus, getRuntimeThread, listRuntimeThreads } from '../api-runtime';
 import type { GatewayStatus } from '../api-runtime';
 import type { AgentSummary, ThreadInfo } from '../types';
 import { MemoryInspectorPanel } from './memory-inspector-panel';
 import { MessageList } from './message-list';
+import { HitlApprovalCard } from './hitl-approval-card';
 import { ToolCallCard } from './tool-call-card';
 import { useChatStream } from './use-chat-stream';
 import type { ChatRunStatus } from './chat-events';
@@ -92,7 +93,13 @@ export function ChatWorkbenchPage(props: ChatWorkbenchPageProps) {
 
   const stream = useChatStream({ apiBase, authFetch });
   const isRunning = stream.state.status === 'running';
-  const options = useMemo(() => buildAgentOptions(agents, props.agentId), [agents, props.agentId]);
+  const options = useMemo(() => {
+    const base = buildAgentOptions(agents, props.agentId);
+    if (selectValue.startsWith('ver:') && !base.some((o) => o.value === selectValue)) {
+      return [{ value: selectValue, label: `${selectValue}（会话锁定）` }, ...base];
+    }
+    return base;
+  }, [agents, props.agentId, selectValue]);
 
   const loadThreads = useCallback(async () => {
     try {
@@ -132,6 +139,52 @@ export function ChatWorkbenchPage(props: ChatWorkbenchPageProps) {
   useEffect(() => {
     if (props.agentId) setSelectValue(`draft:${props.agentId}`);
   }, [props.agentId]);
+
+  const focusSeqRef = useRef(0);
+  const selectThreadState = stream.selectThreadState;
+  useEffect(() => {
+    let disposed = false;
+    const consumeFocus = async () => {
+      const raw = sessionStorage.getItem('pa.chat.focusThread');
+      if (!raw) return;
+      sessionStorage.removeItem('pa.chat.focusThread');
+      let threadId = '';
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && typeof (parsed as { thread_id?: unknown }).thread_id === 'string') {
+          threadId = (parsed as { thread_id: string }).thread_id;
+        }
+      } catch {
+        threadId = '';
+      }
+      if (!threadId) return;
+      const seq = ++focusSeqRef.current;
+      try {
+        const target = await getRuntimeThread(threadId, apiBase, authFetch);
+        if (disposed || seq !== focusSeqRef.current) return;
+        setCurrentThread(target);
+        setSelectValue(target.agent_version === 0 ? `draft:${target.agent_id}` : `ver:${target.agent_id}:${target.agent_version}`);
+        setPageError(null);
+        void loadThreads();
+        await selectThreadState(target.thread_id);
+      } catch (err) {
+        if (!disposed && seq === focusSeqRef.current) {
+          setPageError(err instanceof Error ? err.message : '打开目标会话失败');
+        }
+      }
+    };
+    const onFocusEvent = () => {
+      void consumeFocus();
+    };
+    void consumeFocus();
+    window.addEventListener('hashchange', onFocusEvent);
+    window.addEventListener('pa.chat.focusThread', onFocusEvent);
+    return () => {
+      disposed = true;
+      window.removeEventListener('hashchange', onFocusEvent);
+      window.removeEventListener('pa.chat.focusThread', onFocusEvent);
+    };
+  }, [apiBase, authFetch, loadThreads, selectThreadState]);
 
   const terminalStatus = stream.state.status;
   useEffect(() => {
@@ -266,6 +319,23 @@ export function ChatWorkbenchPage(props: ChatWorkbenchPageProps) {
           <div className="pa-chat-interrupted-banner" data-testid="pa.chat.interrupted-banner" role="status">
             运行已挂起, 等待人工审批 ({stream.state.interrupts.length} 项待审批中断)。
           </div>
+        ) : null}
+
+        {stream.state.interrupts.length > 0 ? (
+          <HitlApprovalCard
+            interrupts={stream.state.interrupts}
+            runId={stream.state.runId}
+            threadId={currentThread?.thread_id ?? null}
+            authFetch={authFetch}
+            apiBase={apiBase}
+            runStatus={stream.state.status}
+            onSubmitted={async (info) => {
+              await stream.resumeRunStream(info.runId);
+            }}
+            onOpenGovernance={() => {
+              window.location.hash = '#/governance';
+            }}
+          />
         ) : null}
 
         {stream.state.todos.length > 0 ? (

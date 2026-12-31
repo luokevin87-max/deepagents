@@ -8,6 +8,7 @@ import {
   subscribeRunStream,
 } from '../api-runtime';
 import type { StreamEventPayload } from '../api-runtime';
+import { listAgentChatRuns } from '../api-approvals';
 import { initialChatStreamState, reduceChatEvent } from './chat-events';
 import type { ChatMessageItem, ChatStreamState } from './chat-events';
 
@@ -144,6 +145,27 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
     );
   }, [handleEvent, runStreamWithAbort]);
 
+  const resumeRunStream = useCallback(
+    async (runIdOverride?: string) => {
+      const targetRunId = runIdOverride ?? runIdRef.current;
+      if (!targetRunId) {
+        setConnectionError('暂无可恢复的审批运行记录, 请先选择会话');
+        return;
+      }
+      runIdRef.current = targetRunId;
+      await runStreamWithAbort((signal) =>
+        subscribeRunStream(targetRunId, {
+          onEvent: handleEvent,
+          lastEventId: lastSeqRef.current,
+          signal,
+          apiBase: optsRef.current.apiBase ?? DEFAULT_API_BASE,
+          authFetch: optsRef.current.authFetch,
+        }),
+      );
+    },
+    [handleEvent, runStreamWithAbort],
+  );
+
   const resetState = useCallback(
     (threadId: string | null) => {
       detachLocalStream();
@@ -172,7 +194,23 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
           status: snap.interrupts.length > 0 ? 'interrupted' : prev.status,
         }));
         const active = await getActiveRun(threadId, base, opts.authFetch);
-        if (!active || threadIdRef.current !== threadId) return;
+        if (threadIdRef.current !== threadId) return;
+        if (!active) {
+          if (snap.interrupts.length > 0) {
+            try {
+              const recent = await listAgentChatRuns({ thread_id: threadId, limit: 20 }, base, opts.authFetch);
+              if (threadIdRef.current !== threadId) return;
+              const pendingRun = recent.find((r) => r.status === 'interrupted') ?? recent[0];
+              if (pendingRun?.run_id) {
+                runIdRef.current = pendingRun.run_id;
+                setState((prev) => ({ ...prev, runId: pendingRun.run_id, status: 'interrupted' }));
+              }
+            } catch {
+              // Listing recent runs for an interrupted thread is best-effort.
+            }
+          }
+          return;
+        }
         runIdRef.current = active.run_id;
         lastSeqRef.current = 0;
         setState((prev) => ({ ...prev, runId: active.run_id, status: 'running' }));
@@ -210,6 +248,7 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
     connectionError,
     start,
     resumeStream,
+    resumeRunStream,
     selectThreadState,
     resetState,
     detachLocalStream,

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from workflow_platform.platform.budget_tracker import clear_run_budget, prepare_run_budget
+from workflow_platform.platform.chat_store import cancel_run_approvals, orchestrate_resume_run
 from workflow_platform.platform.contracts import AGENT_TERMINAL_EVENT_TYPES
 from workflow_platform.platform.graph_factory import AgentGraphFactory
 from workflow_platform.platform.model_resolver import ModelResolutionError
@@ -213,13 +214,16 @@ class ChatService:
         request_id: str,
         user_id: str,
     ) -> dict[str, Any]:
-        """Resume an interrupted thread; HITL resume execution is delivered by ticket 05."""
-        _ = (thread_id, resume_decisions, request_id, user_id)
-        if self.ctx is None:
-            msg = "ChatService.resume_run 尚未实现: ctx 未绑定"
-            raise NotImplementedError(msg)
-        msg = "审批恢复尚未实现: 将在 HITL 票 05 开放"
-        raise NotImplementedError(msg)
+        """Atomically claim pending interrupts and resume execution on the original run ID."""
+        ctx = self._require_ctx()
+        _ = ctx
+        return await orchestrate_resume_run(
+            self,
+            thread_id=thread_id,
+            resume_decisions=resume_decisions,
+            request_id=request_id,
+            user_id=user_id,
+        )
 
     async def cancel_run(self, run_id: str, *, user_id: str = "") -> dict[str, Any]:
         """Idempotently cancel pending/running/interrupted runs and cancel the detached task."""
@@ -248,7 +252,7 @@ class ChatService:
             if fresh["status"] != status:
                 return await self._cancel_with_row(fresh, user_id)
             return {"run_id": run_id, "status": "cancelled", "idempotent": True}
-        await relational.cancel_pending_agent_approvals(run_id, resolved_by=user_id)
+        await cancel_run_approvals(relational, run_id, user_id)
         await self._publisher().publish(run_id, "run.cancelled", {"reason": "用户主动取消"})
         task = self._tasks.get(run_id)
         if task is not None and not task.done():
@@ -413,6 +417,8 @@ class ChatService:
             if changed:
                 with suppress(asyncio.CancelledError):
                     await asyncio.shield(publisher.publish(run_id, "run.cancelled", {"reason": "运行任务被取消"}))
+        if row is not None:
+            await cancel_run_approvals(relational, run_id, "system")
 
     async def _handle_run_exception(
         self,

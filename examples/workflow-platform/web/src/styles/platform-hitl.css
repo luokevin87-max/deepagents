@@ -1,0 +1,154 @@
+.pa-hitl-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 10px 0;
+}
+
+.pa-hitl-card {
+  border: 1px solid #d7c7a3;
+  background: #fffaf0;
+  border-radius: 8px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pa-hitl-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 13px;
+  color: #5c4b2b;
+}
+
+.pa-hitl-action-item {
+  border-top: 1px dashed #e6d9bd;
+  padding-top: 8px;
+}
+
+.pa-hitl-args {
+  margin: 6px 0;
+  padding: 8px;
+  background: #fff;
+  border: 1px solid #eadfc8;
+  border-radius: 6px;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 200px;
+  overflow: auto;
+}
+
+.pa-hitl-btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pa-hitl-btn {
+  border: 1px solid #c8b28a;
+  background: #fff;
+  border-radius: 6px;
+  padding: 5px 10px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.pa-hitl-btn.is-active {
+  background: #5b4a2d;
+  color: #fff;
+  border-color: #5b4a2d;
+}
+
+.pa-hitl-btn:disabled,
+.pa-hitl-submit:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.pa-hitl-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid #cdbd9d;
+  border-radius: 6px;
+  padding: 8px;
+  font-family: monospace;
+  font-size: 12px;
+  min-height: 96px;
+  background: #fff;
+}
+
+.pa-hitl-submit {
+  align-self: flex-start;
+  border: none;
+  background: #3d6a4d;
+  color: #fff;
+  border-radius: 6px;
+  padding: 8px 16px;
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.pa-hitl-error {
+  color: #a4262c;
+  background: #fdecec;
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 12px;
+}
+
+.pa-hitl-resolved {
+  font-size: 13px;
+  color: #2e5b3f;
+  padding: 4px 0;
+}
+
+.pa-hitl-history {
+  margin-top: 8px;
+  font-size: 12px;
+  color: #4f5d52;
+}
+
+.pa-hitl-tabs {
+  display: flex;
+  gap: 8px;
+  margin: 12px 0 16px;
+}
+
+.pa-hitl-tab-btn {
+  border: 1px solid #cfd8dc;
+  background: #f7f9fa;
+  padding: 7px 16px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.pa-hitl-tab-btn.is-active {
+  background: #1f4e79;
+  color: #fff;
+  border-color: #1f4e79;
+}
+
+.pa-hitl-panel-card {
+  border: 1px solid #dde4e8;
+  border-radius: 8px;
+  padding: 12px;
+  margin-bottom: 10px;
+  background: #fff;
+}
+
+.pa-hitl-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.pa-hitl-table th,
+.pa-hitl-table td {
+  border-bottom: 1px solid #e8edf0;
+  padding: 8px;
+  text-align: left;
+  vertical-align: top;
+}
