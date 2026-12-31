@@ -24,6 +24,9 @@ router = APIRouter(prefix="/api/v1/scenes")
 
 
 def _store(request: Request) -> SceneMemoryStore:
+    platform = getattr(request.app.state, "agent_platform", None)
+    if platform is not None and getattr(platform, "scene_memory_store", None) is not None:
+        return platform.scene_memory_store
     bridge = cast("CrossTrackMemoryBridge", request.app.state.memory_bridge)
     return bridge.store
 

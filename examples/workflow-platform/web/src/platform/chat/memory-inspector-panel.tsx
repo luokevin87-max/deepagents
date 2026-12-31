@@ -1,10 +1,35 @@
 import type { MemoryUsageData } from '../types';
 
-export interface MemoryInspectorPanelProps {
-  usage: MemoryUsageData | null;
+export interface MemoryInspectorTarget {
+  kind: 'scene' | 'user' | 'file' | 'session';
+  id: string;
+  filePath?: string;
 }
 
-export function MemoryInspectorPanel({ usage }: MemoryInspectorPanelProps) {
+export interface MemoryInspectorPanelProps {
+  usage: MemoryUsageData | null;
+  onOpenMemory?: (target: MemoryInspectorTarget) => void;
+}
+
+export function MemoryInspectorPanel({ usage, onOpenMemory }: MemoryInspectorPanelProps) {
+  const openMemory = (target: MemoryInspectorTarget) => {
+    if (onOpenMemory) {
+      onOpenMemory(target);
+      return;
+    }
+    if (target.kind !== 'user' || target.filePath !== undefined || target.id !== '') {
+      try {
+        const payload = target.kind === 'file'
+          ? { kind: 'user', id: '', filePath: target.filePath ?? target.id }
+          : target;
+        window.sessionStorage.setItem('pa.memory.focus', JSON.stringify(payload));
+      } catch {
+        // Ignore storage failures and still navigate to the memory center.
+      }
+    }
+    window.location.hash = '#/memory';
+    window.dispatchEvent(new Event('pa.memory.focus'));
+  };
   const totalTokens = usage?.total_tokens ?? 0;
   const costUsd = usage?.cost_usd ?? 0;
   const modelUsed = usage?.model_calls_used ?? 0;
@@ -59,13 +84,30 @@ export function MemoryInspectorPanel({ usage }: MemoryInspectorPanelProps) {
         <h4 className="pa-inspector-card-title">模型本轮实际读取的记忆文件（read_file）</h4>
         {usage && usage.read_memory_paths.length > 0 ? (
           <ul className="pa-path-list">
-            {usage.read_memory_paths.map((path) => (
-              <li key={path} className="pa-mono">{path}</li>
+            {usage.read_memory_paths.map((path, idx) => (
+              <li key={path} className="pa-mono">
+                <button
+                  type="button"
+                  className="pa-mem-inspector-link"
+                  data-testid={`pa.inspector.open-mem.${idx}`}
+                  onClick={() => openMemory({ kind: 'file', id: path, filePath: path })}
+                >
+                  {path}
+                </button>
+              </li>
             ))}
           </ul>
         ) : (
           <p className="pa-inspector-empty">本轮未通过 read_file 读取记忆文件</p>
         )}
+        <button
+          type="button"
+          className="pa-mem-inspector-link"
+          data-testid="pa.inspector.goto-memory"
+          onClick={() => openMemory({ kind: 'user', id: '' })}
+        >
+          前往记忆中心查看三级记忆
+        </button>
       </section>
     </aside>
   );
