@@ -58,5 +58,5 @@
 
 ## 建议下一步
 
-1. 采用 [2026-12-30 智能体平台改造 L3 方案](../plans/2026-12-30-agent-platform-transformation-plan.md) 中的默认口径：自建 MIT 薄运行时 + `AgentSpec` 草稿/发布双轨 + `CompositeBackend`（PG `AsyncPostgresStore`）+ 三层记忆中心 + 零新前端 UI 依赖的 SSE 对话工作台。
+1. 采用 [2026-12-30 智能体平台改造 L3 方案](../archive/2026-12-30-agent-platform-transformation-plan.md) 中的默认口径：自建 MIT 薄运行时 + `AgentSpec` 草稿/发布双轨 + `CompositeBackend`（PG `AsyncPostgresStore`）+ 三层记忆中心 + 零新前端 UI 依赖的 SSE 对话工作台。
 2. 用户确认开工前的 2 个外部输入：① 内网模型端点与凭证方式（决定是否需要引入 `langchain-openai` 依赖）；② 当前工作区未提交的上一轮前端美化改动如何归集提交基线后再开并行 Worktree。

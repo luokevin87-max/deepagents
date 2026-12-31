@@ -29,6 +29,8 @@
 - [整体落地计划 v0.3](docs/plans/2026-12-25-optimization-portfolio-plan.md)：覆盖 01 记忆、02 动态工作流、03 平台底座、05 护栏与可视化固定工作流（本期明确排除 04 评测观测与 06 意图识别），拆为 Phase 0–4、共 22 张主票。
 - [可视化工作流子计划 v0.3](docs/plans/2026-12-25-visual-workflow-platform-plan.md)：FlowGram 自由布局（pin `1.0.16`）→ 扁平 DAG IR → LangGraph StateGraph，薄 FastAPI + Postgres 底座。
 - [Tickets 索引](tickets/optimization-portfolio/README.md)：22 张票的阻塞关系与实时状态（01–22 均已合入 `main`；Day-0 实测报告见 `examples/workflow-platform/docs/day0/`）。
+- [智能体平台改造 L3 方案 v0.2（已归档）](docs/archive/2026-12-30-agent-platform-transformation-plan.md)：工作流平台升级为智能体平台（票 01–10 全部合入 `main`，归档日期 2026-12-31）。
+- [智能体平台改造 Tickets 索引](tickets/agent-platform/README.md)：10 张垂直切片票的阻塞关系与完成状态（01–10 均已完成）。
 
 ### 01 的附属文档
 
@@ -69,6 +71,25 @@
 
 - **票 21 合入（2026-12-30）**：跨轨集成 01 scene_id/回执/playbook 与 05 护栏注入验收合入 `main`（PR #40，GitHub Actions CI 全绿合入，含新增 `e2e-workflow-platform` 门禁）：固定工作流（`workflow_id+node_id`、子流程挂载点与内层节点）与动态工作流（`workflow_name+phase`）经公开 `SceneMemoryStore` 写计划 todos、回执与 `flow`/`phase` 回放（新增带 RBAC 权限与脱敏口径对齐的 `/api/v1/scenes` 只读接口，`scene_id` 用 `~XX` 转义避免碰撞与路径二次解码）；playbook 仅在实际传给模型 agent prompt 或显式声明 `playbook_context` 的 runner 时上报 `playbook_injected=True`（不再假注入）。模型型固定 agent 与声明式动态子代理注入 `ModelCallLimitMiddleware`/`ToolCallLimitMiddleware`（禁 `continue`）、`BudgetGuardMiddleware`（并发预留与重启按 DB 用量播种）与可选 `NoProgressMiddleware`；显式拒绝绕过 middleware 的 `runnable`（`CompiledSubAgent`）规格；JS `max_tasks`/`max_wall_clock`/token/cost 预算与运营方 `budget_ceiling` 生效。动态嵌套 `interrupt_on` 落实双层防线：静态词法预检拦截常见并发 `task()` 写法返回 `concurrent_hitl_task_unsupported`（含三种回退指引），运行期对 HITL 名册相交的 run 强制 `max_subagent_concurrency=1` 配合内核 sticky fatal 保证任意脚本语法下子代理严格串行派发；单 interrupt 多 `action_requests` 生成等长合法 decisions，同 thread 恢复依赖 LangGraph 原生子图 checkpoint 重放（前序副作用=1、序号稳定）；`task` 工具级墙钟超时取消子代理本身而不强砍 worker VM eval（消除 `already closed` 未回收后台异常）。终态 flow/phase 回执与 `cost.settled` 唯一结算在 `_run_lock` 内完成后，由 `_pub_lock` 原子发布终态 DB 状态与终态 SSE 事件，SSE 客户端不漏终态事件。headless Playwright 两条链路（固定画布编辑→发布→模块 pin 版本调用→审批→回放；模型起草→批准保存→启动前批准→运行中 HITL 区分显示与批准→阶段/成本唯一→运行中取消 <10s）与 Postgres 跨轨测试已接入 CI `e2e-workflow-platform` job（Postgres service + Chromium，`WORKFLOW_PLATFORM_REQUIRE_E2E=1` 不允许 skip）并计入 `CI Success`。本地与 CI 全绿（合并前本地单测 346 passed、E2E+PG 集成 16 passed 0 skip、前端 111 vitest、CI 契约 391 passed）。此时 22 张主票中仅剩票 22 未合入，下一批 frontier：票 22（生产硬化收尾）。
 - **票 22 合入（2026-12-30）**：生产硬化收尾合入 `main`（PR #41，基于含票 21 的最新 `main`，GitHub Actions CI 全绿合入并打 `ci:ack-markdown`）：① D1 审计经 `AuditMiddleware` 覆盖 `draft.create`/`draft.save`/`workflow.publish`/`approval.resume`/`run.cancel`/`dynamic.register` 六类动作，记录操作人、时间、对象、版本号、审批决定/意见与 `request_id` 并做敏感脱敏（只记 2xx 非幂等重放，写审计失败不影响业务响应），查询接口 `GET /api/v1/audit-events` 要求独立 `audit` 权限点（admin/auditor/显式授权，普通角色 403），最新优先游标分页、配套索引与连接池探活检查。② 重启恢复与 D4：新增 `single_instance_lock`（默认 False 保持票 18 多实例原子租约共存与测试兼容，开启时先拿 PG session advisory lock 拒多开再做孤儿 running/pending 清理与 `checkpointer.aget_tuple` checkpoint 存在性核验，缺 checkpoint 标 `failed` 不冒充可恢复；`reap_stale_interrupts` 始终按租约执行）；生产模块级 `app` 走 `PlatformSettings.from_env()`（读 `DATABASE_URL`/`CHECKPOINTER_MODE`/`SINGLE_INSTANCE_LOCK`，程序化 `create_app()` 仍不读 env），`deploy/docker-compose.single.yml` 配置单副本、`--workers 1`、`restart: unless-stopped`、`/api/v1/health` 探活与必填 DSN，边界文档见 `examples/workflow-platform/docs/production-runbook.md`。③ D2 超时取消：同步 `AgentTemplate`/`ToolDefinition` runner 经 `asyncio.to_thread` 卸载不阻塞事件循环，节点超时失败不影响并行兄弟 run、取消 <5s 收敛并收到 `run.cancelled`（不可强杀线程与共享 executor 边界已写入 runbook）。④ 中文模板与业务说明：预置发票审核（沿用原 IR hash 不变、guide 如实对齐输出）、合同条款复核、费用报销审批三个模板（低额不合规 `compliant=false`/`verified=false` 经 OR 条件强制进入审批，end 输出含 `result`/`decision`/`comment`），接入 `/api/v1/templates` 目录、前端模板下拉与 `operation_guide_zh` 展示，试运行表单改为按 `ir.input_schema` 动态渲染字段与必填校验（前后端 fallback JSON 契约测试防漂移）。⑤ D3 负载基线与 E2E：在 Apple M4 / 10 核 / 24 GiB + Docker PostgreSQL 16 单实例单 uvicorn worker 下实测 20 挂起审批 + 20 并发运行窗口内抽样全部 20/20，PUT 草稿 P95 134.296ms、查询待办 P95 299.932ms（阈值 ≤500ms）、实时 SSE P95 12.679ms（阈值 ≤1s，采用独立并发 task 触发恢复且客户端持续读流的口径排除回放帧，未把同步 `/resume` 执行耗时误算为推送延迟），错误率与 409 均为 0，JSON 报告与 runbook D3 区块自动同步并有单测校验；Playwright headless 在同一 CI E2E job 覆盖票 21 两链路与票 22 三模板全流程（UI 表单、保存/发布、批准/驳回/免审、6 类审计落库与 403），且票 22 Postgres 审计/恢复/compose 运行/原子租约测试纳入 CI `e2e-workflow-platform` 实跑。合并后本地单测 381 passed 0 skip、E2E 非 skip、PG 测试 0 skip、前端 117 vitest、CI 契约 392 passed。至此本期 22 张主票全部合入 `main`（票 03 的可选 eval 阈值标定仍按原计划留作后续可选项）。
+
+### 智能体平台模块索引与已完成范围（2026-12-31）
+
+| 模块 | 范围 | 状态 |
+| --- | --- | --- |
+| 底座与外壳 | 11 张平台表双实现 store、AsyncPostgresStore/预算注册表引导、PlatformApp 六入口 hash 路由与 keep-alive、设计器拆分 | 已完成（票 01/02） |
+| 工具与技能中心 | HTTP/内置工具登记与 SSRF/重定向/2MB/60s 护栏、env 凭据零明文、技能包不可变版本 | 已完成（票 03） |
+| 模型网关与图工厂 | `langchain-openai` 网关接入、offline-demo 离线模型、图工厂与预算护栏、三栏流式对话工作台 | 已完成（票 04） |
+| HITL 审批与治理中心 | 中断原子恢复（同 run_id）、租约续租、聊天审批卡、治理中心三子标签与审计 | 已完成（票 05） |
+| 三级记忆中心 | 会话/个人/场景记忆浏览、轻/重档巩固、人工修订与标存疑 | 已完成（票 06） |
+| 发布与版本 pin | 六闸门发布、本地 Git 注册表不可变版本、发布审批与 pin 复用 | 已完成（票 07） |
+| 多智能体委派编排 | 内联/引用成员、拓扑校验（环/深度/人数）、受控子代理编译与委派可视化 | 已完成（票 08） |
+| 画布智能体 pin | 画布 AI 节点绑定已发布智能体固定版本、pin 不可漂移与版本状态收口 | 已完成（票 09） |
+| 联调与生产门禁 | 5 条真 Postgres+Chromium E2E、跨模块契约测试、安全零泄漏复验、小负载性能实测与运行手册 | 已完成（票 10） |
+
+- 运行手册与性能报告：`examples/workflow-platform/docs/production-runbook.md` 第 8–12 节、`examples/workflow-platform/benchmarks/agent-platform-perf.json`。
+- 最终门禁：离线单测 618 passed、前端 51 文件/223 测试、真实 Postgres 平台测试 31 passed 0 skip、旧 PG 硬化回归 11 passed、Chromium E2E 9 passed、官方跨轨 E2E 1 passed；小负载性能 P95 均远低于预算（草稿 PUT 14.396ms / 列表 29.334ms / 健康 3.066ms / SSE 推送 7.127ms）。
+
+- **智能体平台改造收口（2026-12-31）**：票 01–10 全部合入 `main`（票 08 PR #53、票 09 PR #52、票 10 PR #54，票 01–07 见各票记录）；L3 方案归档至 `优化点/docs/archive/`，票据索引与模块索引更新；补齐 5 条真实 Postgres+Chromium 平台 E2E 链路、跨模块契约与安全零泄漏复验、小负载性能实测报告（`examples/workflow-platform/benchmarks/agent-platform-perf.json`）与运行手册第 8–12 节。
 
 ## 优先级口径
 
