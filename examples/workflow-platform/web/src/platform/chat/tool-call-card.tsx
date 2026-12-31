@@ -6,10 +6,12 @@ export interface ToolCallCardProps {
 
 export function ToolCallCard({ tool }: ToolCallCardProps) {
   const argsText = JSON.stringify(tool.argsRedacted ?? {}, null, 2);
+  const ownerLabel = tool.agentName && tool.agentName !== 'main' ? tool.agentName : '主管';
   return (
     <details className="pa-tool-card" data-testid={`pa.chat.tool.${tool.toolCallId}`}>
       <summary className="pa-tool-card-summary">
         <span className="pa-tool-name">{tool.name || '工具调用'}</span>
+        <span className="pa-tool-owner">{ownerLabel}</span>
         <span className="pa-tool-status">状态: {tool.status}</span>
         <span className="pa-tool-duration">{tool.durationMs} ms</span>
       </summary>

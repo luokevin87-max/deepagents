@@ -170,6 +170,29 @@ def _issue_message(error: Mapping[str, Any]) -> str:
     return "字段值不符合契约要求, 请检查类型与取值范围"
 
 
+def _member_duplicate_issues(raw_members: object) -> list[SpecIssue]:
+    if not isinstance(raw_members, list):
+        return []
+    seen: set[str] = set()
+    out: list[SpecIssue] = []
+    for idx, item in enumerate(raw_members):
+        if not isinstance(item, Mapping):
+            continue
+        label = item.get("alias_name") or item.get("name") or item.get("ref_agent_id")
+        if not isinstance(label, str) or not label.strip():
+            continue
+        if label in seen:
+            out.append(
+                SpecIssue(
+                    field=f"subagents.{idx}",
+                    message_zh=f"成员名称重复: {label} (同一主管下成员最终运行名称须唯一)",
+                    code="subagent_duplicate_name",
+                )
+            )
+        seen.add(label)
+    return out
+
+
 def check_agent_spec(payload: Mapping[str, Any] | AgentSpec) -> tuple[AgentSpec | None, list[SpecIssue]]:
     """Validate a payload and return `(spec, issues)` without English stack traces."""
     if isinstance(payload, AgentSpec):
@@ -185,6 +208,9 @@ def check_agent_spec(payload: Mapping[str, Any] | AgentSpec) -> tuple[AgentSpec 
             )
             for error in exc.errors()
         ]
+        dup_issues = _member_duplicate_issues(payload.get("subagents"))
+        if dup_issues:
+            issues = [i for i in issues if not (i["field"] == "subagents" and i["code"] == "value_error")] + dup_issues
         return None, issues
 
 

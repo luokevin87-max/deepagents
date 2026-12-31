@@ -410,7 +410,7 @@ async def execute_resume_graph(
         items = reconcile_interrupts(decoder.interrupts_map, ck_items, checkpoint_available=True)
         await _finalize_resume_approvals(relational, resume_decisions, request_id, uid, env_refs)
         if items:
-            await service._enter_interrupted(run_id, thread_id, relational, publisher, items)
+            await service._enter_interrupted(run_id, thread_id, relational, publisher, items, decoder=decoder)
         else:
             await service._complete_success(run_id, thread_id, relational, publisher, decoder, started_mono)
     except asyncio.CancelledError:
@@ -430,7 +430,7 @@ async def execute_resume_graph(
             await relational.release_chat_resume_claim(run_id, request_id, restore_interrupted=True)
         else:
             await _finalize_resume_approvals(relational, resume_decisions, request_id, uid, env_refs, status_override="resolved")
-            await service._handle_run_exception(run_id, relational, publisher, exc)
+            await service._handle_run_exception(run_id, relational, publisher, exc, decoder=decoder)
     finally:
         renew_task.cancel()
         await asyncio.gather(renew_task, return_exceptions=True)

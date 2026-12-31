@@ -337,6 +337,9 @@ describe('外壳 PlatformApp 身份切换与记忆中心 RBAC 联动', () => {
     render(<PlatformApp />);
     fireEvent.click(screen.getByTestId('pa.nav.memory'));
     await screen.findByTestId('pa.mem.node.session.th_local_admin_secret');
+    await waitFor(() =>
+      expect(reqLog.some((r) => r.path === '/api/v1/agent-memory/sessions/th_local_admin_secret')).toBe(true),
+    );
 
     const startViewer = reqLog.length;
     fireEvent.change(screen.getByTestId('wf.identity.preset'), { target: { value: 'viewer' } });
