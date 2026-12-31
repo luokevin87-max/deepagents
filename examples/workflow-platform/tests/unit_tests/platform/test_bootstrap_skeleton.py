@@ -53,7 +53,6 @@ def test_reserved_routes_return_json_501_and_import_time_aggregation() -> None:
         probes = [
             ("GET", "/api/v1/agent-memory/overview", None),
             ("POST", "/api/v1/agent-memory/scenes/s1/consolidate", {}),
-
         ]
         for method, path, body in probes:
             resp = client.request(method, path, json=body)

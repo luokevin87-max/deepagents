@@ -190,6 +190,11 @@ export function ChatWorkbenchPage(props: ChatWorkbenchPageProps) {
   }, [apiBase, authFetch, loadThreads, selectThreadState]);
 
   const terminalStatus = stream.state.status;
+  useEffect(() => {
+    if (terminalStatus === 'succeeded' || terminalStatus === 'failed' || terminalStatus === 'cancelled') {
+      void loadThreads();
+    }
+  }, [terminalStatus, loadThreads]);
 
   const [focusOption, setFocusOption] = useState<SelectOption | null>(null);
 

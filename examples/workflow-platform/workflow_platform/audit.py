@@ -104,6 +104,13 @@ def _actor_for(scope: Scope) -> tuple[str, list[str]]:
         return headers.get("x-user-id") or "unknown", []
 
 
+def _effective_rule_for_response(rule: _RouteRule, resp: dict[str, Any]) -> _RouteRule:
+    """Record ticket-only publish submissions as `agent.publish_requested` rather than a release."""
+    if rule.action == "agent.publish" and resp.get("published") is False:
+        return _RouteRule(rule.method, rule.regex.pattern, "agent.publish_requested", rule.target_type)
+    return rule
+
+
 async def _run_record(scope: Scope, run_id: str) -> dict[str, Any]:
     storage = getattr(scope["app"].state, "storage", None)
     if storage is None:
@@ -131,7 +138,7 @@ def _platform_target_id(rule: _RouteRule, groups: tuple[str, ...], req: dict[str
         spec_raw = req.get("spec")
         spec = spec_raw if isinstance(spec_raw, dict) else {}
         return str(resp.get("agent_id") or req.get("agent_id") or spec.get("agent_id") or "")
-    if rule.action in ("agent.draft.save", "agent.publish", "agent.version.status", "tool.test", "memory.consolidate"):
+    if rule.action in ("agent.draft.save", "agent.publish", "agent.publish_requested", "agent.version.status", "tool.test", "memory.consolidate"):
         return str(groups[0] if groups else "")
     if rule.action in ("memory.revise", "memory.mark_suspect"):
         return f"{groups[0]}:{groups[1]}"
@@ -149,7 +156,7 @@ def _platform_version_detail(
     raw_version = resp.get("version") if resp.get("version") is not None else resp.get("revision")
     version = str(raw_version) if raw_version is not None else None
     detail = _base_detail(req, headers, roles, status_code)
-    for key in ("status", "revision", "version", "target_status", "mode", "expected_revision"):
+    for key in ("status", "revision", "version", "target_status", "mode", "expected_revision", "pending_approval"):
         val = resp.get(key, req.get(key))
         if val is not None:
             detail[key] = val
@@ -305,12 +312,13 @@ class AuditMiddleware:
         actor_id, roles = _actor_for(scope)
         run_record = await _run_record(scope, groups[0]) if rule.action in ("approval.resume", "run.cancel") else {}
         approver_role = await _interrupt_role(scope, groups[1]) if rule.action == "approval.resume" else None
-        version, detail = _version_and_detail(rule, groups, req, resp, status_code, roles, _headers(scope), run_record, approver_role)
+        active_rule = _effective_rule_for_response(rule, resp)
+        version, detail = _version_and_detail(active_rule, groups, req, resp, status_code, roles, _headers(scope), run_record, approver_role)
         await store.record(
             actor_id=actor_id,
-            action=rule.action,
-            target_type=rule.target_type,
-            target_id=_target_id_for(rule, groups, req, resp),
+            action=active_rule.action,
+            target_type=active_rule.target_type,
+            target_id=_target_id_for(active_rule, groups, req, resp),
             version=version,
             detail=detail,
         )
