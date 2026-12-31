@@ -300,6 +300,7 @@ class ChatService:
         uid = default_user_id(user_id)
         interrupted = False
         started_mono = monotonic()
+        decoder: RunStreamDecoder | None = None
         try:
             spec = await resolve_thread_spec(ctx, thread)
             budget = spec.budget_ceiling.non_empty_budget() if spec.budget_ceiling is not None else {}
@@ -330,14 +331,14 @@ class ChatService:
             checkpoint_items = checkpoint_interrupts(snapshot)
             items = reconcile_interrupts(decoder.interrupts_map, checkpoint_items, checkpoint_available=True)
             if items:
-                interrupted = await self._enter_interrupted(run_id, thread_id, relational, publisher, items)
+                interrupted = await self._enter_interrupted(run_id, thread_id, relational, publisher, items, decoder=decoder)
             else:
                 await self._complete_success(run_id, thread_id, relational, publisher, decoder, started_mono)
         except asyncio.CancelledError:
             await self._handle_task_cancelled(run_id, relational, publisher)
             raise
         except Exception as exc:  # noqa: BLE001 - detached task boundary persists safe failure
-            await self._handle_run_exception(run_id, relational, publisher, exc)
+            await self._handle_run_exception(run_id, relational, publisher, exc, decoder=decoder)
         finally:
             if not interrupted:
                 clear_run_budget(ctx.budget_registry, thread_id)
@@ -351,6 +352,7 @@ class ChatService:
         relational: PlatformStore,
         publisher: SeqEventPublisher,
         items: list[dict[str, Any]],
+        decoder: RunStreamDecoder | None = None,
     ) -> bool:
         changed = await relational.update_chat_run_status(run_id, "interrupted", expected_status="running")
         if not changed:
@@ -370,6 +372,9 @@ class ChatService:
                     "status": "pending",
                 }
             )
+        if decoder is not None:
+            for event_type, data in decoder.finish_subagents(interrupted=True):
+                await publisher.publish(run_id, event_type, data, extra_env_refs=decoder.extra_env_refs)
         await publisher.publish(run_id, "run.interrupted", {"interrupts": items})
         return True
 
@@ -428,6 +433,7 @@ class ChatService:
         relational: PlatformStore,
         publisher: SeqEventPublisher,
         exc: Exception,
+        decoder: RunStreamDecoder | None = None,
     ) -> None:
         safe_err = _safe_error_summary(exc)
         row = await relational.get_chat_run(run_id)
@@ -436,6 +442,9 @@ class ChatService:
             return
         changed = await relational.update_chat_run_status(run_id, "failed", error=safe_err, expected_status=expected)
         if changed:
+            if decoder is not None:
+                for event_type, data in decoder.finish_subagents(status="failed"):
+                    await publisher.publish(run_id, event_type, data, extra_env_refs=decoder.extra_env_refs)
             await publisher.publish(run_id, "run.failed", {"error": safe_err, "error_code": "model_or_runtime_error"})
 
     async def wait_task(self, run_id: str, wait_seconds: float = _CANCEL_WAIT_TIMEOUT) -> None:

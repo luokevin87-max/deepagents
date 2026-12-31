@@ -3,6 +3,7 @@ import { DEFAULT_API_BASE } from '../../api/workflow-api';
 import { DynamicWorkflowsPanel } from '../../dynamic-workflows';
 import type { IdentitySelection } from '../../identity';
 import { WorkflowDesignerPanel } from '../../workflow-designer/workflow-designer-panel';
+import { DelegationPage } from './delegation/delegation-page';
 
 type SubTab = 'delegation' | 'flow' | 'dynamic';
 
@@ -20,28 +21,6 @@ const SUBTABS: Array<{ key: SubTab; label: string; testId: string }> = [
   { key: 'flow', label: '流程编排', testId: 'pa.orchestration.tab.flow' },
   { key: 'dynamic', label: '动态脚本编排', testId: 'pa.orchestration.tab.dynamic' },
 ];
-
-function DelegationOverview({ onNavigate }: { onNavigate: (target: string) => void }) {
-  return (
-    <div className="pa-orchestration-delegation">
-      <div className="pa-info-card">
-        <h3>主管与成员委派编排</h3>
-        <p>
-          委派编排将用于把任务路由到主管智能体并由其按规则分派给成员智能体。你可以先在「流程编排」配置固定流程与画布节点，
-          或在「智能体管理」维护各业务智能体的草稿与发布版本。
-        </p>
-        <div className="pa-form-actions">
-          <button type="button" className="wf-btn wf-btn-primary" data-testid="pa.orchestration.goto-flow" onClick={() => onNavigate('/orchestration/flow')}>
-            前往流程编排
-          </button>
-          <button type="button" className="wf-btn" onClick={() => onNavigate('/agents')}>
-            前往智能体管理
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
 
 export function OrchestrationPage({ subTab, demoPresets, identity, authFetch, permissions, onNavigate }: OrchestrationPageProps) {
   const activeSub: SubTab = subTab === 'flow' || subTab === 'dynamic' ? subTab : 'delegation';
@@ -71,7 +50,7 @@ export function OrchestrationPage({ subTab, demoPresets, identity, authFetch, pe
       <div className="pa-orchestration-body">
         {visited.includes('delegation') ? (
           <div className="pa-keepalive-pane" data-pa-subpane="delegation" hidden={activeSub !== 'delegation'}>
-            <DelegationOverview onNavigate={onNavigate} />
+            <DelegationPage identity={identity} authFetch={authFetch} permissions={permissions} onNavigate={onNavigate} />
           </div>
         ) : null}
         {visited.includes('flow') ? (

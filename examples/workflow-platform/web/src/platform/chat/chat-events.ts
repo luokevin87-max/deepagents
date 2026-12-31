@@ -8,6 +8,7 @@ export interface ChatMessageItem {
   text: string;
   agentName: string;
   completed: boolean;
+  subagentId?: string;
 }
 
 export interface ToolCallItem {
@@ -17,6 +18,8 @@ export interface ToolCallItem {
   status: string;
   summaryRedacted: string;
   durationMs: number;
+  agentName?: string;
+  subagentId?: string;
 }
 
 export type ChatRunStatus = 'idle' | 'running' | 'interrupted' | 'succeeded' | 'failed' | 'cancelled';
@@ -78,16 +81,28 @@ function upsertMessage(state: ChatStreamState, item: ChatMessageItem, appendText
   if (idx === -1) return [...state.messages, item];
   const existing = state.messages[idx];
   if (existing.completed && !item.completed) return state.messages;
+  const subagentId = item.subagentId ?? existing.subagentId;
   const merged: ChatMessageItem = item.completed
-    ? { ...existing, ...item, text: item.text, completed: true }
-    : { ...existing, text: appendText ? existing.text + item.text : item.text, agentName: item.agentName || existing.agentName };
+    ? { ...existing, ...item, text: item.text, completed: true, ...(subagentId ? { subagentId } : {}) }
+    : {
+        ...existing,
+        text: appendText ? existing.text + item.text : item.text,
+        agentName: item.agentName || existing.agentName,
+        ...(subagentId ? { subagentId } : {}),
+      };
   return [...state.messages.slice(0, idx), merged, ...state.messages.slice(idx + 1)];
+}
+
+function subagentIdOf(data: Record<string, unknown>): string | undefined {
+  const value = str(data.subagent_id);
+  return value || undefined;
 }
 
 function reduceDelta(state: ChatStreamState, data: Record<string, unknown>): ChatMessageItem[] {
   const messageId = str(data.message_id, `msg-${state.lastSeq || state.messages.length}`);
   const existing = state.messages.find((m) => m.id === messageId);
   if (existing?.completed) return state.messages;
+  const subagentId = subagentIdOf(data);
   return upsertMessage(
     state,
     {
@@ -96,6 +111,7 @@ function reduceDelta(state: ChatStreamState, data: Record<string, unknown>): Cha
       text: str(data.text),
       agentName: str(data.agent_name, 'main'),
       completed: false,
+      ...(subagentId ? { subagentId } : {}),
     },
     true,
   );
@@ -103,6 +119,7 @@ function reduceDelta(state: ChatStreamState, data: Record<string, unknown>): Cha
 
 function reduceCompleted(state: ChatStreamState, data: Record<string, unknown>): ChatMessageItem[] {
   const messageId = str(data.message_id, `msg-${state.lastSeq || state.messages.length}`);
+  const subagentId = subagentIdOf(data);
   return upsertMessage(
     state,
     {
@@ -111,15 +128,26 @@ function reduceCompleted(state: ChatStreamState, data: Record<string, unknown>):
       text: str(data.text),
       agentName: str(data.agent_name, 'main'),
       completed: true,
+      ...(subagentId ? { subagentId } : {}),
     },
     false,
   );
 }
 
-function reduceToolStarted(tools: ToolCallItem[], data: Record<string, unknown>): ToolCallItem[] {
+type SubagentSpans = Record<string, { name: string; status: string; durationMs?: number }>;
+
+function inferToolOwner(subagents?: SubagentSpans): string {
+  const running = Object.values(subagents ?? {}).find((s) => s.status === 'running');
+  return running ? running.name : 'main';
+}
+
+function reduceToolStarted(tools: ToolCallItem[], data: Record<string, unknown>, subagents?: SubagentSpans): ToolCallItem[] {
   const toolCallId = str(data.tool_call_id, str(data.id));
   if (!toolCallId) return tools;
   const existing = tools.find((t) => t.toolCallId === toolCallId);
+  const subagentId = subagentIdOf(data) ?? existing?.subagentId;
+  const spanName = subagentId ? subagents?.[subagentId]?.name : undefined;
+  const explicitOwner = str(data.agent_name) || (spanName && spanName !== 'subagent' ? spanName : '');
   const item: ToolCallItem = {
     toolCallId,
     name: str(data.name, existing?.name ?? ''),
@@ -127,6 +155,9 @@ function reduceToolStarted(tools: ToolCallItem[], data: Record<string, unknown>)
     status: existing?.status === 'running' || !existing ? str(data.status, 'running') : existing.status,
     summaryRedacted: existing?.summaryRedacted ?? '',
     durationMs: existing?.durationMs ?? 0,
+    // Backend tool.started now carries explicit agent_name/subagent_id; keep legacy active-span inference fallback.
+    agentName: explicitOwner || existing?.agentName || inferToolOwner(subagents),
+    ...(subagentId ? { subagentId } : {}),
   };
   return existing ? tools.map((t) => (t.toolCallId === toolCallId ? item : t)) : [...tools, item];
 }
@@ -135,6 +166,7 @@ function reduceToolFinished(tools: ToolCallItem[], data: Record<string, unknown>
   const toolCallId = str(data.tool_call_id, str(data.id));
   if (!toolCallId) return tools;
   const existing = tools.find((t) => t.toolCallId === toolCallId);
+  const subagentId = subagentIdOf(data) ?? existing?.subagentId;
   const item: ToolCallItem = {
     toolCallId,
     name: str(data.name, existing?.name ?? ''),
@@ -142,6 +174,8 @@ function reduceToolFinished(tools: ToolCallItem[], data: Record<string, unknown>
     status: str(data.status, 'success'),
     summaryRedacted: str(data.summary_redacted),
     durationMs: num(data.duration_ms, 0),
+    agentName: str(data.agent_name) || existing?.agentName || 'main',
+    ...(subagentId ? { subagentId } : {}),
   };
   return existing ? tools.map((t) => (t.toolCallId === toolCallId ? item : t)) : [...tools, item];
 }
@@ -163,6 +197,14 @@ function mergeInterrupts(prev: InterruptItem[], raw: unknown): InterruptItem[] {
 
 function closePartialMessages(messages: ChatMessageItem[]): ChatMessageItem[] {
   return messages.map((m) => (m.completed ? m : { ...m, completed: true }));
+}
+
+function closeRunningSubagents(subagents: SubagentSpans, status: string): SubagentSpans {
+  const next: SubagentSpans = {};
+  for (const [id, info] of Object.entries(subagents ?? {})) {
+    next[id] = info.status === 'running' ? { ...info, status } : info;
+  }
+  return next;
 }
 
 function reduceUsage(prev: MemoryUsageData | null, data: Record<string, unknown>): MemoryUsageData {
@@ -202,7 +244,7 @@ export function reduceChatEvent(state: ChatStreamState, event: ReducerStreamEven
     case 'message.completed':
       return { ...base, messages: reduceCompleted(base, d) };
     case 'tool.started':
-      return { ...base, tools: reduceToolStarted(base.tools, d) };
+      return { ...base, tools: reduceToolStarted(base.tools, d, base.subagents) };
     case 'tool.finished':
       return { ...base, tools: reduceToolFinished(base.tools, d) };
     case 'subagent.started':
@@ -224,9 +266,25 @@ export function reduceChatEvent(state: ChatStreamState, event: ReducerStreamEven
     case 'memory.usage':
       return { ...base, usage: reduceUsage(base.usage, d) };
     case 'run.started':
-      return { ...base, runId: str(d.run_id, base.runId ?? '') || base.runId, status: 'running', error: null, outputSummary: null };
+      // New turn: drop previous turn's ephemeral member cards/segments so a same-named
+      // member in the new turn never mixes with prior member paragraphs; keep user/main history.
+      return {
+        ...base,
+        runId: str(d.run_id, base.runId ?? '') || base.runId,
+        status: 'running',
+        error: null,
+        outputSummary: null,
+        subagents: {},
+        tools: [],
+        messages: base.messages.filter((m) => m.role !== 'subagent'),
+      };
     case 'run.interrupted':
-      return { ...base, status: 'interrupted', interrupts: mergeInterrupts(base.interrupts, d.interrupts) };
+      return {
+        ...base,
+        status: 'interrupted',
+        interrupts: mergeInterrupts(base.interrupts, d.interrupts),
+        subagents: closeRunningSubagents(base.subagents, 'interrupted'),
+      };
     case 'run.completed':
       return {
         ...base,
@@ -237,9 +295,21 @@ export function reduceChatEvent(state: ChatStreamState, event: ReducerStreamEven
         usage: reduceUsage(base.usage, d),
       };
     case 'run.failed':
-      return { ...base, status: 'failed', messages: closePartialMessages(base.messages), error: str(d.error, '运行失败') };
+      return {
+        ...base,
+        status: 'failed',
+        messages: closePartialMessages(base.messages),
+        subagents: closeRunningSubagents(base.subagents, 'failed'),
+        error: str(d.error, '运行失败'),
+      };
     case 'run.cancelled':
-      return { ...base, status: 'cancelled', messages: closePartialMessages(base.messages), error: null };
+      return {
+        ...base,
+        status: 'cancelled',
+        messages: closePartialMessages(base.messages),
+        subagents: closeRunningSubagents(base.subagents, 'cancelled'),
+        error: null,
+      };
     default:
       return base;
   }

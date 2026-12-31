@@ -13,6 +13,7 @@ import psycopg
 from fastapi import HTTPException
 from psycopg.types.json import Jsonb
 
+from workflow_platform.platform.delegation import check_subagent_topology
 from workflow_platform.platform.spec import SpecIssue, check_agent_spec
 from workflow_platform.platform.store_base import AgentDraftConflictError, AgentStoreNotFoundError
 from workflow_platform.platform.store_memory import InMemoryPlatformStore
@@ -137,6 +138,7 @@ async def check_asset_references(ctx: AgentPlatformContext, spec: AgentSpec) -> 
     if sub_checks:
         sub_results = await asyncio.gather(*(item[1] for item in sub_checks))
         issues.extend(item[0] for item, found in zip(sub_checks, sub_results, strict=True) if found is None)
+    issues.extend(await check_subagent_topology(ctx, spec))
     return issues
 
 

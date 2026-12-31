@@ -8,10 +8,11 @@ import type { GatewayStatus } from '../api-runtime';
 import type { AgentSummary, ThreadInfo } from '../types';
 import { MemoryInspectorPanel } from './memory-inspector-panel';
 import { MessageList } from './message-list';
+import { SubagentDelegationBlock } from './subagent-delegation-block';
 import { HitlApprovalCard } from './hitl-approval-card';
 import { ToolCallCard } from './tool-call-card';
 import { useChatStream } from './use-chat-stream';
-import type { ChatRunStatus } from './chat-events';
+import type { ChatMessageItem, ChatRunStatus } from './chat-events';
 
 export interface ChatWorkbenchPageProps {
   agentId?: string;
@@ -280,6 +281,27 @@ export function ChatWorkbenchPage(props: ChatWorkbenchPageProps) {
 
   const errorText = stream.state.error ?? stream.connectionError ?? pageError;
   const pinLabel = currentThread ? (currentThread.agent_version === 0 ? '草稿' : `v${currentThread.agent_version}`) : '未锁定';
+  const allMessages = stream.state.messages;
+  const subagentEntries = Object.values(stream.state.subagents);
+  const hasFinishedSubagent = subagentEntries.length > 0 && subagentEntries.some((item) => item.status !== 'running');
+  let preMessages: ChatMessageItem[] = allMessages;
+  let finalMessage: ChatMessageItem | null = null;
+  if (hasFinishedSubagent) {
+    for (let i = allMessages.length - 1; i >= 0; i -= 1) {
+      if (allMessages[i].role === 'main') {
+        finalMessage = allMessages[i];
+        preMessages = [...allMessages.slice(0, i), ...allMessages.slice(i + 1)];
+        break;
+      }
+    }
+  }
+  const toolsBlock = stream.state.tools.length > 0 ? (
+    <div className="pa-chat-tool-list">
+      {stream.state.tools.map((tool) => (
+        <ToolCallCard key={tool.toolCallId} tool={tool} />
+      ))}
+    </div>
+  ) : null;
 
   return (
     <div className="pa-chat-page pa-chat-workbench" data-testid="pa.view.chat">
@@ -394,14 +416,20 @@ export function ChatWorkbenchPage(props: ChatWorkbenchPageProps) {
         ) : null}
 
         <div className="pa-chat-messages" data-testid="pa.chat.messages">
-          <MessageList messages={stream.state.messages} />
-          {stream.state.tools.length > 0 ? (
-            <div className="pa-chat-tool-list">
-              {stream.state.tools.map((tool) => (
-                <ToolCallCard key={tool.toolCallId} tool={tool} />
-              ))}
-            </div>
-          ) : null}
+          {finalMessage ? (
+            <>
+              {preMessages.length > 0 ? <MessageList messages={preMessages} /> : null}
+              <SubagentDelegationBlock subagents={stream.state.subagents} messages={allMessages} />
+              {toolsBlock}
+              <MessageList messages={[finalMessage]} />
+            </>
+          ) : (
+            <>
+              <MessageList messages={allMessages} />
+              <SubagentDelegationBlock subagents={stream.state.subagents} messages={allMessages} />
+              {toolsBlock}
+            </>
+          )}
         </div>
 
         <footer className="pa-chat-composer">
