@@ -9,15 +9,19 @@
 
 from __future__ import annotations
 
+from __future__ import annotations
+
 import asyncio
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Never, cast
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request
 
 from workflow_platform.platform.agent_registry_store import publish_now
+from workflow_platform.platform.chat_service import ChatRunConflictError, ChatService
+from workflow_platform.platform.chat_store import ResumeAdmissionError
 from workflow_platform.platform.publish_runtime import reap_publish_approval_lease
 from workflow_platform.platform.registry_helpers import (
     get_publish_approval_lock,
@@ -26,9 +30,16 @@ from workflow_platform.platform.registry_helpers import (
     read_json_object,
     update_publish_approval_row,
 )
-from workflow_platform.platform.route_common import not_implemented
+from workflow_platform.platform.resume_builder import ResumeValidationError, enrich_approval_row
 from workflow_platform.platform.spec import validate_agent_spec
-from workflow_platform.server.permissions import require_permission, resolve_request_context
+from workflow_platform.platform.store_base import AgentStoreNotFoundError, PlatformStore, ThreadBusyError
+from workflow_platform.registry import ApproverRoleRegistry, default_approver_registry
+from workflow_platform.server.permissions import (
+    RequestContext,
+    can_handle_approver_role,
+    require_permission,
+    resolve_request_context,
+)
 
 if TYPE_CHECKING:
     from workflow_platform.platform.bootstrap import AgentPlatformContext
@@ -36,26 +47,190 @@ if TYPE_CHECKING:
 router = APIRouter(prefix="/api/v1/agent-approvals", tags=["agent-approvals"])
 publish_router = APIRouter(prefix="/api/v1/agent-publish-approvals", tags=["agent-publish-approvals"])
 
+_DEFAULT_APPROVER_ROLE = "dept_manager"
+
 
 @router.get("")
-async def list_agent_approvals(request: Request) -> dict[str, Any]:
-    """Reserved: list agent HITL approvals."""
-    _ = request
-    not_implemented("智能体审批列表")
+async def list_agent_approvals(
+    request: Request,
+    status: str | None = None,
+    approver_role: str | None = None,
+    agent_id: str | None = None,
+    run_id: str | None = None,
+    thread_id: str | None = None,
+) -> dict[str, Any]:
+    """List agent HITL approvals filtered by status/role/agent and caller approver role."""
+    req_ctx = require_permission(request, "approve")
+    relational = _relational(request)
+    status_filter = "pending" if status is None else status.strip()
+    store_status = None if status_filter in ("", "all") else status_filter
+    rows = await relational.list_agent_approvals(
+        status=store_status,
+        agent_id=agent_id,
+        run_id=run_id,
+        thread_id=thread_id,
+        limit=1000,
+    )
+    registry = _registry(request)
+    visible: list[dict[str, Any]] = []
+    for row in rows:
+        role = str(row.get("approver_role") or _DEFAULT_APPROVER_ROLE)
+        if approver_role and role != approver_role:
+            continue
+        if not can_handle_approver_role(req_ctx, role, registry):
+            continue
+        visible.append(enrich_approval_row(row))
+    return {"approvals": visible}
 
 
 @router.get("/{lg_interrupt_id}")
 async def get_agent_approval(request: Request, lg_interrupt_id: str) -> dict[str, Any]:
-    """Reserved: fetch one agent HITL approval."""
-    _ = (request, lg_interrupt_id)
-    not_implemented("查询智能体审批")
+    """Fetch one agent HITL approval detail with masked action summaries."""
+    req_ctx = require_permission(request, "approve")
+    row = await _relational(request).get_agent_approval(lg_interrupt_id)
+    if row is None or not _can_handle_row(req_ctx, row, _registry(request)):
+        msg = f"审批待办不存在或不可处理: {lg_interrupt_id}"
+        raise HTTPException(status_code=404, detail=msg)
+    return enrich_approval_row(row)
 
 
 @router.post("/{lg_interrupt_id}/decision")
 async def decide_agent_approval(request: Request, lg_interrupt_id: str) -> dict[str, Any]:
-    """Reserved: submit an agent HITL approval decision."""
-    _ = (request, lg_interrupt_id)
-    not_implemented("智能体审批决策")
+    """Submit approval decisions through the shared atomic resume service (non-streaming)."""
+    req_ctx = require_permission(request, "approve")
+    body = await _json_object_body(request)
+    relational = _relational(request)
+    row = await relational.get_agent_approval(lg_interrupt_id)
+    registry = _registry(request)
+    if row is None or not _can_handle_row(req_ctx, row, registry):
+        msg = f"审批待办不存在或不可处理: {lg_interrupt_id}"
+        raise HTTPException(status_code=404, detail=msg)
+    try:
+        decisions = _extract_decisions(body)
+        merged: dict[str, list[dict[str, Any]]] = {lg_interrupt_id: decisions}
+        other = body.get("other_decisions")
+        if isinstance(other, Mapping):
+            for key, value in other.items():
+                if isinstance(value, list) and str(key) not in merged:
+                    merged[str(key)] = _coerce_decision_list(value)
+    except ResumeValidationError as exc:
+        _raise_decision_http_error(exc)
+    run_id = str(row["run_id"])
+    pending_rows = await relational.list_agent_approvals(status="pending", run_id=run_id, limit=1000)
+    pending_ids = {str(r["lg_interrupt_id"]) for r in pending_rows}
+    if pending_ids - set(merged):
+        msg = "该运行还有多个待审批中断, 请一次性提交全部中断的决策 (other_decisions)"
+        raise HTTPException(status_code=409, detail=msg)
+    raw_request_id = body.get("request_id")
+    request_id = raw_request_id.strip() if isinstance(raw_request_id, str) and raw_request_id.strip() else f"req_{uuid4().hex}"
+    try:
+        result = await _chat_service(request).resume_run(
+            thread_id=str(row["thread_id"]),
+            resume_decisions=merged,
+            request_id=request_id,
+            user_id=req_ctx.user_id,
+        )
+    except (ResumeValidationError, ResumeAdmissionError, AgentStoreNotFoundError, ChatRunConflictError, ThreadBusyError) as exc:
+        _raise_decision_http_error(exc)
+    fresh_row = await relational.get_agent_approval(lg_interrupt_id) or row
+    run_info = await relational.get_chat_run(str(result["run_id"]))
+    status_text = str(run_info.get("status")) if run_info else str(result.get("status") or "running")
+    return {
+        "run_id": str(result["run_id"]),
+        "lg_interrupt_id": lg_interrupt_id,
+        "status": status_text,
+        "request_id": request_id,
+        "idempotent": bool(result.get("idempotent")),
+        "approval": enrich_approval_row(fresh_row),
+    }
+
+
+def _relational(request: Request) -> PlatformStore:
+    store = request.app.state.agent_platform.relational
+    if store is None:
+        msg = "平台关系存储未初始化"
+        raise RuntimeError(msg)
+    return store
+
+
+def _chat_service(request: Request) -> ChatService:
+    platform_ctx = request.app.state.agent_platform
+    service = getattr(platform_ctx, "chat_service", None)
+    if isinstance(service, ChatService):
+        return service
+    created = ChatService(platform_ctx)
+    platform_ctx.chat_service = created
+    return created
+
+
+def _registry(request: Request) -> ApproverRoleRegistry:
+    existing = getattr(request.app.state, "approver_registry", None)
+    return existing if isinstance(existing, ApproverRoleRegistry) else default_approver_registry()
+
+
+def _can_handle_row(ctx: RequestContext, row: Mapping[str, Any], registry: ApproverRoleRegistry) -> bool:
+    role = str(row.get("approver_role") or _DEFAULT_APPROVER_ROLE)
+    return can_handle_approver_role(ctx, role, registry)
+
+
+async def _json_object_body(request: Request) -> dict[str, Any]:
+    try:
+        body = await request.json()
+    except ValueError as exc:
+        msg = "请求体必须是合法 JSON 对象"
+        raise HTTPException(status_code=400, detail=msg) from exc
+    if not isinstance(body, dict):
+        msg = "请求体必须是 JSON 对象"
+        raise HTTPException(status_code=400, detail=msg)
+    return body
+
+
+def _coerce_decision_list(raw: list[Any]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for entry in raw:
+        if not isinstance(entry, Mapping):
+            msg = "每项审批决策必须是 JSON 对象"
+            raise ResumeValidationError(msg)
+        items.append(dict(entry))
+    return items
+
+
+def _extract_decisions(body: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = body.get("decisions")
+    comment = body.get("comment")
+    comment_text = comment.strip() if isinstance(comment, str) else ""
+    items: list[dict[str, Any]]
+    if isinstance(raw, list):
+        items = _coerce_decision_list(raw)
+    elif raw is None and isinstance(body.get("decision"), str):
+        dtype = str(body["decision"]).strip()
+        single: dict[str, Any] = {"type": dtype}
+        if dtype in ("reject", "respond"):
+            single["message"] = comment_text or str(body.get("message") or "")
+        items = [single]
+    else:
+        msg = "decisions 必须是决策对象列表"
+        raise ResumeValidationError(msg)
+    for item in items:
+        if item.get("type") in ("reject", "respond") and comment_text:
+            existing = item.get("message")
+            if not isinstance(existing, str) or not existing.strip():
+                item["message"] = comment_text
+    return items
+
+
+def _raise_decision_http_error(exc: Exception) -> Never:
+    if isinstance(exc, ResumeAdmissionError):
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if isinstance(exc, ResumeValidationError):
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if isinstance(exc, AgentStoreNotFoundError):
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if isinstance(exc, ThreadBusyError):
+        msg_detail = {"message_zh": str(exc) or "当前会话正忙或已被处理", "code": "thread_busy"}
+        raise HTTPException(status_code=409, detail=msg_detail) from exc
+    msg_detail = {"message_zh": str(exc), "code": "resume_conflict"}
+    raise HTTPException(status_code=409, detail=msg_detail) from exc
 
 
 _APPROVE_LEASE_SECONDS = 60
