@@ -111,6 +111,29 @@ def _args_for_tool(tool_name: str, schema: dict[str, Any], text: str) -> dict[st
     return {str(key): _sample_value(props.get(str(key), {}), str(key)) for key in required if str(key) in props}
 
 
+_TASK_MEMBER_RE = re.compile(r"-\s+([a-z][a-z0-9_-]*)\s*:")
+
+
+def _task_member_names(bound_tools: list[dict[str, Any]]) -> list[str]:
+    """Parse team member routing names listed in the bound `task` tool description."""
+    for item in bound_tools:
+        raw_fn: Any = item.get("function")
+        fn: dict[str, Any] = raw_fn if isinstance(raw_fn, dict) else item
+        if not isinstance(fn, dict) or fn.get("name") != "task":
+            continue
+        desc = fn.get("description")
+        if not isinstance(desc, str):
+            continue
+        names: list[str] = []
+        for match in _TASK_MEMBER_RE.finditer(desc):
+            name = match.group(1)
+            if name != "general-purpose" and name not in names:
+                names.append(name)
+        if names:
+            return names
+    return []
+
+
 def _choose_tool(text: str, names: set[str]) -> str | None:
     mentioned = sorted(name for name in names if name in text and name not in _BUILTIN_TOOL_NAMES)
     if mentioned:
@@ -195,6 +218,18 @@ class OfflineDemoChatModel(BaseChatModel):
         if ("记住" in text or "写入记忆" in text) and "write_file" in names:
             cid = _tool_call_id(messages, "write_file")
             return "正在将这条信息写入你的个人记忆文件。", [{"name": "write_file", "args": _memory_call(text), "id": cid}]
+        if any(word in text for word in ("委派", "派单", "团队任务")):
+            members = _task_member_names(self.bound_tools)
+            if members:
+                calls = [
+                    {
+                        "name": "task",
+                        "args": {"subagent_type": member, "description": text},
+                        "id": _tool_call_id(messages, f"task:{member}"),
+                    }
+                    for member in members
+                ]
+                return f"正在将任务委派给团队成员: {', '.join(members)}。", calls
         if any(word in text for word in ("调用工具", "测试工具", "使用工具")):
             chosen = _choose_tool(text, names)
             if chosen:

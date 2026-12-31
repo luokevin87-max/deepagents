@@ -1,0 +1,100 @@
+{
+  "generated_at": "2026-12-31T04:50:10.316033+00:00",
+  "schema": "agent-platform-perf/v1",
+  "pass": true,
+  "checks": {
+    "pending_approvals_20": true,
+    "chat_runs_20": true,
+    "intentional_409_probe": true,
+    "unexpected_http_errors_zero": true,
+    "agent_draft_put_p95": true,
+    "agent_list_get_p95": true,
+    "health_get_p95": true,
+    "sse_frame_push_p95": true,
+    "min_samples": true
+  },
+  "thresholds_ms": {
+    "agent_draft_put": 500.0,
+    "agent_list_get": 500.0,
+    "health_get": 200.0,
+    "sse_frame_push": 1000.0
+  },
+  "environment": {
+    "machine": "arm64",
+    "processor": "arm",
+    "platform": "macOS-27.3-arm64-arm-64bit",
+    "python": "3.12.13",
+    "cpu_count": 10,
+    "postgres_server_version": "16.16",
+    "postgres_dsn_host": "127.0.0.1:55432",
+    "uvicorn_workers": 1
+  },
+  "config": {
+    "pending_approvals": 20,
+    "concurrent_chat_streams": 20,
+    "warmup_seconds": 1.0,
+    "window_seconds": 6.0,
+    "put_concurrency": 3,
+    "list_concurrency": 3,
+    "health_interval_seconds": 0.05,
+    "elapsed_seconds": 8.65,
+    "http_status_counts": {
+      "200": 2752
+    },
+    "intentional_409_probe_status": 409,
+    "unexpected_http_error_count": 0
+  },
+  "metrics": {
+    "agent_draft_put": {
+      "sample_count": 1835,
+      "error_count": 0,
+      "error_rate": 0.0,
+      "min_ms": 5.005,
+      "mean_ms": 9.788,
+      "p50_ms": 9.273,
+      "p95_ms": 14.396,
+      "p99_ms": 18.091,
+      "max_ms": 57.492
+    },
+    "agent_list_get": {
+      "sample_count": 802,
+      "error_count": 0,
+      "error_rate": 0.0,
+      "min_ms": 13.303,
+      "mean_ms": 22.44,
+      "p50_ms": 21.672,
+      "p95_ms": 29.334,
+      "p99_ms": 37.137,
+      "max_ms": 66.703
+    },
+    "health_get": {
+      "sample_count": 115,
+      "error_count": 0,
+      "error_rate": 0.0,
+      "min_ms": 0.736,
+      "mean_ms": 1.843,
+      "p50_ms": 1.648,
+      "p95_ms": 3.066,
+      "p99_ms": 4.209,
+      "max_ms": 8.221
+    },
+    "sse_frame_push": {
+      "sample_count": 579,
+      "error_count": 0,
+      "error_rate": 0.0,
+      "min_ms": 1.263,
+      "mean_ms": 4.503,
+      "p50_ms": 4.274,
+      "p95_ms": 7.127,
+      "p99_ms": 10.232,
+      "max_ms": 12.613,
+      "event_types": {
+        "message.delta": 519,
+        "message.completed": 20,
+        "memory.usage": 20,
+        "run.completed": 20
+      },
+      "stream_errors": 0
+    }
+  }
+}

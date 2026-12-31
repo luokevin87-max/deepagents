@@ -133,3 +133,28 @@ def test_offline_demo_tool_and_memory_decisions() -> None:
     assert json_calls[0]["args"] == {"contract_no": "HT-9"}
     done_text, done_calls = bound._decide([ToolMessage(content="规则通过", tool_call_id="t1", name="contract_risk_check")])
     assert not done_calls and "规则通过" in done_text
+
+
+def test_offline_demo_delegation_dispatches_task_tool_calls() -> None:
+    task_desc = "可用子代理:\n- researcher: 研究职责\n- b_alias: 引用成员\n- general-purpose: 通用"
+    bound = OfflineDemoChatModel(
+        bound_tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "task",
+                    "description": task_desc,
+                    "parameters": {"type": "object", "properties": {"subagent_type": {"type": "string"}, "description": {"type": "string"}}},
+                },
+            }
+        ]
+    )
+    _text, calls = bound._decide([HumanMessage(content="请委派团队处理合同风险")])
+    assert [c["name"] for c in calls] == ["task", "task"]
+    assert [c["args"]["subagent_type"] for c in calls] == ["researcher", "b_alias"]
+    assert all(c["args"]["description"] == "请委派团队处理合同风险" for c in calls)
+    assert len({c["id"] for c in calls}) == 2
+
+    no_task = OfflineDemoChatModel()
+    reply, no_calls = no_task._decide([HumanMessage(content="请委派团队处理")])
+    assert not no_calls and "内置离线演示模型" in reply
