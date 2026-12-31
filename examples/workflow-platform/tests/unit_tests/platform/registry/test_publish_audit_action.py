@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 from fastapi.testclient import TestClient
 
 from workflow_platform.server.app import create_app
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_publish_audit_separates_requested_from_published(monkeypatch, tmp_path: Path) -> None:
@@ -22,13 +25,18 @@ def test_publish_audit_separates_requested_from_published(monkeypatch, tmp_path:
             "risk_level": "medium",
             "business_owner": "owner_a",
             "tech_owner": "owner_a",
+            "approval_required": False,
         }
         assert client.post("/api/v1/agents", json={"spec": spec}).status_code == 200
 
         blocked = client.post(f"/api/v1/agents/{aid}/publish", json={"target_status": "staging", "approver_comment": ""})
-        assert blocked.status_code == 422 and blocked.json()["detail"]["all_passed"] is False
+        assert blocked.status_code == 422
+        assert blocked.json()["detail"]["all_passed"] is False
 
-        queued = client.post(f"/api/v1/agents/{aid}/publish", json={"target_status": "staging", "change_note": "申请", "approver_comment": "请审"})
+        queued = client.post(
+            f"/api/v1/agents/{aid}/publish",
+            json={"target_status": "production", "change_note": "申请", "approver_comment": "请审"},
+        )
         assert queued.status_code == 200 and queued.json()["pending_approval"] is True
         pa_id = queued.json()["publish_approval_id"]
 
