@@ -51,7 +51,6 @@ def test_reserved_routes_return_json_501_and_import_time_aggregation() -> None:
     assert isinstance(bootstrap.platform_router, type(bootstrap.platform_router))
     with TestClient(create_app()) as client:
         probes = [
-
             ("GET", "/api/v1/agent-publish-approvals", None),
             ("POST", "/api/v1/agent-publish-approvals/pa1/decision", {}),
         ]
