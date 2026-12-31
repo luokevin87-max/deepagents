@@ -18,6 +18,7 @@ AppendEventFn = Callable[[str, int, str, dict[str, Any]], Awaitable[dict[str, An
 ListEventsFn = Callable[[str, int], Awaitable[list[dict[str, Any]]]]
 IsRunActiveFn = Callable[[str], Awaitable[bool]]
 _CLOSE_SENTINEL = object()
+_NUMERIC_TELEMETRY_KEYS = ("total_tokens", "max_total_tokens")
 
 
 class SeqEventPublisher:
@@ -68,9 +69,14 @@ class SeqEventPublisher:
         """Persist redacted data and enqueue the committed envelope before releasing lock."""
         self._ensure_open()
         refs = (*tuple(extra_env_refs), *extract_env_refs(data))
-        masked = mask_sensitive(dict(data))
+        raw_copy = dict(data)
+        masked = mask_sensitive(raw_copy)
         safe_data = redact_secret_values(masked, refs)
         payload = dict(safe_data) if isinstance(safe_data, dict) else {}
+        for key in _NUMERIC_TELEMETRY_KEYS:
+            value = raw_copy.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+                payload[key] = value
         lock = await self._lock_for(run_id)
         async with lock:
             self._ensure_open()

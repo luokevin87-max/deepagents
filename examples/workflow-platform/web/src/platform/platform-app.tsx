@@ -161,6 +161,9 @@ export function PlatformApp({ initialDemoPresets }: PlatformAppProps = {}) {
             <ChatWorkbenchPage
               agentId={route.name === 'chat' ? route.agentId : undefined}
               onNavigate={navigate}
+              identity={identity}
+              authFetch={authFetch}
+              permissions={permissions}
             />
           </div>
         ) : null}

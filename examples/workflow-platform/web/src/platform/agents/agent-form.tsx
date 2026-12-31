@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react';
+import { fetchRuntimeModels } from '../api-runtime';
+import type { RuntimeModelOption } from '../api-runtime';
 import type { AgentDraft, AgentSpec, SkillBinding, SpecIssue, ToolBinding } from '../types';
 import { AgentBindingsEditor } from './agent-bindings-editor';
 
@@ -104,6 +106,21 @@ export function AgentForm(props: AgentFormProps) {
   const [localErrors, setLocalErrors] = useState<Record<string, string>>({});
   const [tools, setTools] = useState<ToolBinding[]>(() => initialSpec.tools ?? []);
   const [skills, setSkills] = useState<SkillBinding[]>(() => initialSpec.skills ?? []);
+  const [modelOptions, setModelOptions] = useState<RuntimeModelOption[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchRuntimeModels(undefined, props.authFetch)
+      .then((res) => {
+        if (!cancelled && Array.isArray(res.models)) setModelOptions(res.models);
+      })
+      .catch(() => {
+        if (!cancelled) setModelOptions([{ id: 'offline-demo', label: '内置离线演示模型 (offline-demo)' }]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [props.authFetch]);
 
   const baseFingerprint = JSON.stringify(fieldsFromSpec(initialSpec));
   useEffect(() => {
@@ -269,7 +286,26 @@ export function AgentForm(props: AgentFormProps) {
 
       <section className="pa-form-section">
         <h3 className="pa-form-section-title">模型与系统提示词</h3>
-        {renderInput({ key: 'model', label: '模型', testId: 'pa.agent.field.model', hint: '未接入模型网关时可使用内置离线演示模型标识 offline-demo', placeholder: 'offline-demo' })}
+        <div className="pa-model-field-wrap">
+          {renderInput({ key: 'model', label: '模型', testId: 'pa.agent.field.model', hint: '未接入模型网关时可使用内置离线演示模型标识 offline-demo', placeholder: 'offline-demo' })}
+          <label className="pa-field-hint" htmlFor="pa-agent-model-select">从模型列表快捷选择</label>
+          <select
+            id="pa-agent-model-select"
+            className="pa-input pa-model-select"
+            data-testid="pa.agent.model.select"
+            aria-label="选择模型"
+            disabled={readonly}
+            value={modelOptions.some((opt) => opt.id === fields.model.trim()) ? fields.model.trim() : ''}
+            onChange={(event) => {
+              if (event.target.value) update('model', event.target.value);
+            }}
+          >
+            <option value="">手动输入模型 ID 或从列表选择</option>
+            {modelOptions.map((opt) => (
+              <option key={opt.id} value={opt.id}>{opt.label}</option>
+            ))}
+          </select>
+        </div>
         <div className="pa-form-field">
           <label className="pa-field-label" htmlFor="pa-field-prompt">系统提示词</label>
           <textarea
