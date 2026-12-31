@@ -238,7 +238,8 @@ SSE 长连接路由不进入 `AuditMiddleware._RULES`，既不做响应缓冲审
   - 网关地址 `base_url`：`PLATFORM_OPENAI_BASE_URL` 或 `OPENAI_BASE_URL`（OpenAI 兼容 `/v1` 端点）。
   - 网关密钥 `api_key`：`PLATFORM_OPENAI_API_KEY` 或 `OPENAI_API_KEY`。
   - 默认模型 ID：`PLATFORM_MODEL_ID` 或 `OPENAI_MODEL`（可选；未填时网关模型项使用请求中的模型 ID）。
-- **接入方式**：`langchain-openai` 的 `ChatOpenAI(model=..., base_url=..., api_key=SecretStr(...), temperature=0, max_retries=1, timeout=60)` 在运行时解析（`workflow_platform/platform/model_resolver.py`）；密钥仅以 `SecretStr` 存在于进程内存，**不写入 Postgres、草稿/版本快照、审计、SSE 或接口响应**。工具凭据另由 `credential_ref="env:VAR_NAME"` 在调用时解析并在所有出口脱敏。
+- **前端配置（管理员）**：平台侧边栏「模型网关」页（`#/model-gateway`，需 `admin` 角色或本地默认全权限身份）可填写网关地址、API Key、默认模型 ID 与其他模型 ID（逗号分隔），支持「保存配置」「测试连接」「清除页面配置」；页面配置持久化到 Store 命名空间 `("agent_platform", "settings")` 的 `model_gateway` 键，保存或清除后立即生效并清空图编译缓存；页面配置优先于环境变量，清除后回退到环境变量或离线模型。配置接口为 `GET/PUT/DELETE /api/v1/agent-runtime/model-gateway/config` 与 `POST /api/v1/agent-runtime/model-gateway/test`（写操作需管理员，接口只返回 `****` + 末 4 位掩码，不返回密钥明文；审计仅记录 `model_gateway.configure` / `model_gateway.reset` 的操作者、HTTP 状态与请求号，不含密钥）。
+- **接入方式**：`langchain-openai` 的 `ChatOpenAI(model=..., base_url=..., api_key=SecretStr(...), temperature=0, max_retries=1, timeout=60)` 在运行时解析（`workflow_platform/platform/model_resolver.py`）；环境变量方式的密钥仅以 `SecretStr` 存在于进程内存，不进入草稿/版本快照、审计、SSE 或接口响应；前端配置页保存的密钥持久化于平台 Store 的 `model_gateway` 配置项（仅管理员可改、接口只回掩码、不进入上述其他出口）。工具凭据另由 `credential_ref="env:VAR_NAME"` 在调用时解析并在所有出口脱敏。
 - **离线兜底**：`base_url` 与 `api_key` 未同时配置时，`offline-demo` 内置离线演示模型始终可用（确定性流式、工具调用、记忆写入与委派触发），不会发起任何外网请求；配置网关后选择对应模型 ID（或 `openai:<model>`）即切换真实网关调用。未配置密钥的本地/CI 自动化测试全程只使用 `offline-demo`，0 外网调用。
 - **状态自检**：`GET /api/v1/agent-runtime/model-gateway/status` 返回 `{configured, mode, label, default_model}`（只含是否配置、模式与模型名，绝不含密钥）；`GET /api/v1/agent-runtime/models` 返回下拉模型列表与 `gateway_configured` 标记；对话工作台顶部徽标展示「模型网关：已连接网关 / 内置离线演示模型」。自检示例:
   - `curl -s "$API_BASE/api/v1/agent-runtime/model-gateway/status"`

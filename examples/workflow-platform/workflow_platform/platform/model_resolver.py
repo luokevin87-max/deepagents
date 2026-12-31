@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -41,12 +42,64 @@ class ModelResolutionError(ValueError):
     """Raised with a Chinese configuration guide when model gateway settings are incomplete."""
 
 
-def _gateway_config(env: Mapping[str, str] | None) -> tuple[str, str, str]:
+@dataclass(frozen=True)
+class RuntimeGatewayConfig:
+    """Store-backed model gateway settings configured from the frontend."""
+
+    base_url: str
+    api_key: str
+    default_model: str = ""
+    models: tuple[str, ...] = ()
+    updated_at: str | None = None
+    updated_by: str | None = None
+
+
+class _RuntimeGatewayHolder:
+    config: RuntimeGatewayConfig | None = None
+
+
+_RUNTIME_GATEWAY = _RuntimeGatewayHolder()
+
+
+def get_runtime_gateway_config() -> RuntimeGatewayConfig | None:
+    """Return the active Store-backed gateway config, if any."""
+    return _RUNTIME_GATEWAY.config
+
+
+def set_runtime_gateway_config(config: RuntimeGatewayConfig | None) -> None:
+    """Apply Store-backed gateway config; `None` falls back to environment variables and offline demo."""
+    _RUNTIME_GATEWAY.config = config
+
+
+def env_gateway_config(env: Mapping[str, str] | None = None) -> tuple[str, str, str]:
+    """Read gateway base URL, API key, and default model strictly from environment variables."""
     source = os.environ if env is None else env
     base_url = (source.get("PLATFORM_OPENAI_BASE_URL") or source.get("OPENAI_BASE_URL") or "").strip()
     api_key = (source.get("PLATFORM_OPENAI_API_KEY") or source.get("OPENAI_API_KEY") or "").strip()
     default_model = (source.get("PLATFORM_MODEL_ID") or source.get("OPENAI_MODEL") or "").strip()
     return base_url, api_key, default_model
+
+
+def _gateway_config(env: Mapping[str, str] | None) -> tuple[str, str, str]:
+    if env is None and _RUNTIME_GATEWAY.config is not None:
+        runtime = _RUNTIME_GATEWAY.config
+        if runtime.base_url and runtime.api_key:
+            return runtime.base_url, runtime.api_key, runtime.default_model
+    return env_gateway_config(env)
+
+
+def _gateway_model_ids(env: Mapping[str, str] | None, default_model: str) -> list[str]:
+    candidates: list[str] = [default_model]
+    if env is None and _RUNTIME_GATEWAY.config is not None:
+        candidates.extend(_RUNTIME_GATEWAY.config.models)
+    cleaned = [item.strip().removeprefix("openai:").strip() for item in candidates if item and item.strip()]
+    if not cleaned:
+        cleaned = [_DEFAULT_GATEWAY_MODEL]
+    ids: list[str] = []
+    for model_id in cleaned:
+        if model_id and model_id != OFFLINE_DEMO_MODEL_ID and model_id not in ids:
+            ids.append(model_id)
+    return ids
 
 
 def _content_text(content: object) -> str:
@@ -339,15 +392,15 @@ def model_options_payload(env: Mapping[str, str] | None = None) -> dict[str, Any
             "badge": OFFLINE_DEMO_MODEL_LABEL,
         }
     ]
-    gateway_id = default_model or _DEFAULT_GATEWAY_MODEL
-    if configured and gateway_id != OFFLINE_DEMO_MODEL_ID:
-        models.append(
+    if configured:
+        models.extend(
             {
-                "id": gateway_id,
-                "label": f"{gateway_id}（{GATEWAY_CONNECTED_LABEL}）",  # noqa: RUF001 - exact UI label
+                "id": model_id,
+                "label": f"{model_id}（{GATEWAY_CONNECTED_LABEL}）",  # noqa: RUF001 - exact UI label
                 "kind": "gateway",
                 "badge": GATEWAY_CONNECTED_LABEL,
             }
+            for model_id in _gateway_model_ids(env, default_model)
         )
     return {
         "models": models,

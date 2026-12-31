@@ -3,6 +3,7 @@ import '../styles/platform-shell.css';
 import '../styles/platform-forms.css';
 import '../styles/platform-chat.css';
 import '../styles/platform-memory.css';
+import '../styles/platform-gateway.css';
 import { useEffect, useState } from 'react';
 import { IDENTITY_PRESETS, registerSharedIdentityHeaders } from '../identity';
 import { useIdentityState } from '../workflow-designer/use-identity-state';
@@ -12,6 +13,7 @@ import { ChatWorkbenchPage } from './chat/chat-workbench-page';
 import { GovernancePage } from './governance/governance-page';
 import { MemoryCenterPage } from './memory/memory-center-page';
 import { OrchestrationPage } from './orchestration/orchestration-page';
+import { ModelGatewayPage } from './settings/model-gateway-page';
 import { ToolsSkillsPage } from './tools-skills/tools-skills-page';
 import { resolveSearchDemoPresets, useHashRoute } from './use-hash-route';
 import type { RouteName } from './use-hash-route';
@@ -20,7 +22,7 @@ export interface PlatformAppProps {
   initialDemoPresets?: boolean;
 }
 
-type TopKey = 'agents' | 'chat' | 'orchestration' | 'tools-skills' | 'memory' | 'governance';
+type TopKey = 'agents' | 'chat' | 'orchestration' | 'tools-skills' | 'memory' | 'governance' | 'model-gateway';
 
 const NAV_ITEMS: Array<{ key: TopKey; label: string; testId: string; path: string }> = [
   { key: 'agents', label: '智能体管理', testId: 'pa.nav.agents', path: '/agents' },
@@ -29,6 +31,7 @@ const NAV_ITEMS: Array<{ key: TopKey; label: string; testId: string; path: strin
   { key: 'tools-skills', label: '工具与技能中心', testId: 'pa.nav.tools-skills', path: '/tools-skills' },
   { key: 'memory', label: '记忆中心', testId: 'pa.nav.memory', path: '/memory' },
   { key: 'governance', label: '治理与运行中心', testId: 'pa.nav.governance', path: '/governance' },
+  { key: 'model-gateway', label: '模型网关', testId: 'pa.nav.model-gateway', path: '/model-gateway' },
 ];
 
 function topKeyOf(routeName: RouteName): TopKey {
@@ -197,6 +200,11 @@ export function PlatformApp({ initialDemoPresets }: PlatformAppProps = {}) {
         {visited.includes('governance') ? (
           <div className="pa-keepalive-pane" data-pa-pane="governance" hidden={topKey !== 'governance'}>
             <GovernancePage authFetch={authFetch} permissions={permissions} />
+          </div>
+        ) : null}
+        {visited.includes('model-gateway') ? (
+          <div className="pa-keepalive-pane" data-pa-pane="model-gateway" hidden={topKey !== 'model-gateway'}>
+            <ModelGatewayPage authFetch={authFetch} />
           </div>
         ) : null}
       </main>

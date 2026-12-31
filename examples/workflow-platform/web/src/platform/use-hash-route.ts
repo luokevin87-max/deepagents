@@ -7,7 +7,8 @@ export type RouteName =
   | 'orchestration'
   | 'tools-skills'
   | 'memory'
-  | 'governance';
+  | 'governance'
+  | 'model-gateway';
 
 export interface ParsedHashRoute {
   name: RouteName;
@@ -69,6 +70,9 @@ export function parseHashRoute(hash: string): ParsedHashRoute {
   }
   if (parts.length === 1 && parts[0] === 'governance') {
     return { name: 'governance', canonicalPath: '#/governance' };
+  }
+  if (parts.length === 1 && parts[0] === 'model-gateway') {
+    return { name: 'model-gateway', canonicalPath: '#/model-gateway' };
   }
   return fallbackAgents();
 }
