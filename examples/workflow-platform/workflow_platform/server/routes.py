@@ -25,6 +25,7 @@ from workflow_platform.ir.validate import (
     compute_ir_sha256,
     validate_workflow,
 )
+from workflow_platform.platform.canvas_agent_bridge import collect_agent_pin_issues, merge_pin_issues
 from workflow_platform.redact import MASK_PLACEHOLDER
 from workflow_platform.server.permissions import (
     can_handle_approver_role,
@@ -112,7 +113,11 @@ def _storage(request: Request) -> PlatformStorage:
 
 
 def _runner(request: Request) -> WorkflowRunManager:
-    return cast("WorkflowRunManager", request.app.state.runner)
+    manager = cast("WorkflowRunManager", request.app.state.runner)
+    platform_ctx = getattr(request.app.state, "agent_platform", None)
+    if platform_ctx is not None:
+        manager.platform_context = platform_ctx
+    return manager
 
 
 def _approver_registry(request: Request) -> ApproverRoleRegistry:
@@ -281,6 +286,8 @@ async def _validate_with_subgraphs(
         tool_registry=request.app.state.tool_registry,
         subgraph_versions=subgraph_versions,
     )
+    relational = getattr(getattr(request.app.state, "agent_platform", None), "relational", None)
+    report = merge_pin_issues(report, await collect_agent_pin_issues(ir, relational))
     return report, subgraph_versions
 
 
@@ -353,6 +360,7 @@ def _run_error_response(exc: WorkflowIRValidationError | RunInputValidationError
             content={
                 "detail": "工作流定义校验未通过, 请根据 validation_report 修改画布或输入映射",
                 "validation_report": exc.report.model_dump(mode="json"),
+                "issues": [item.model_dump(mode="json") for item in exc.report.issues],
             },
         )
     return JSONResponse(status_code=422, content={"detail": str(exc)})

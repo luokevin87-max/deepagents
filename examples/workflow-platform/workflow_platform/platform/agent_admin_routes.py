@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, cast
 from fastapi import APIRouter, HTTPException, Request
 
 from workflow_platform.platform.agent_registry_store import evaluate_and_publish, get_agent_registry_store
+from workflow_platform.platform.agent_version_status import ALLOWED_STATUS_TARGETS, apply_version_status_change
 from workflow_platform.platform.registry_bootstrap import resolve_internal_eval_token
 from workflow_platform.platform.registry_helpers import (
     build_agent_detail,
@@ -22,7 +23,6 @@ from workflow_platform.platform.registry_helpers import (
     validate_for_agent_id,
     validate_spec_or_422,
 )
-from workflow_platform.platform.route_common import not_implemented
 from workflow_platform.platform.spec import check_agent_spec
 from workflow_platform.platform.store_base import AgentDraftConflictError, AgentStoreNotFoundError
 from workflow_platform.server.permissions import require_permission, resolve_request_context
@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from workflow_platform.platform.bootstrap import AgentPlatformContext
 
 _BEARER_PARTS = 2
+_ALLOWED_VERSION_STATUSES = ALLOWED_STATUS_TARGETS
 
 router = APIRouter(prefix="/api/v1/agents", tags=["agent-admin"])
 
@@ -186,9 +187,29 @@ async def get_agent_version(request: Request, agent_id: str, version: int) -> di
 
 @router.post("/{agent_id}/versions/{version}/status")
 async def update_agent_version_status(request: Request, agent_id: str, version: int) -> dict[str, Any]:
-    """Reserved: switch version lifecycle status (ticket 09)."""
-    _ = (request, agent_id, version)
-    not_implemented("智能体版本上下线")
+    """Switch an immutable version lifecycle status without mutating frozen spec (requires `publish`)."""
+    req_ctx = require_permission(request, "publish")
+    body = await read_json_object(request)
+    raw_status = body.get("status")
+    if not isinstance(raw_status, str) or raw_status.strip() not in _ALLOWED_VERSION_STATUSES:
+        if isinstance(raw_status, str) and raw_status.strip() == "production":
+            msg = "进入生产环境必须通过发布六闸门与发布审批, 禁止通过状态接口直接设为 production"
+        elif isinstance(raw_status, str) and raw_status.strip() == "deprecated":
+            msg = "废弃 (deprecated) 不可通过本接口设置或恢复, 请重新发布新版本"
+        else:
+            msg = "版本状态 status 仅支持 offline (下线) 或 staging (从下线恢复为非生产环境)"
+        raise HTTPException(status_code=422, detail=msg)
+    store = _platform_ctx(request).relational
+    if store is None:
+        msg = "智能体平台存储尚未初始化"
+        raise HTTPException(status_code=503, detail=msg)
+    return await apply_version_status_change(
+        store,
+        agent_id=agent_id,
+        version=version,
+        target_status=raw_status.strip(),
+        req_ctx=req_ctx,
+    )
 
 
 def _extract_internal_token(request: Request) -> str:

@@ -102,8 +102,13 @@ export function buildIdentitySelection(
   };
 }
 
-/** Build a `fetch` wrapper injecting the current identity headers into every request. */
-export function createAuthFetch(getHeaders: () => Record<string, string>): typeof fetch {
+type HeadersGetter = () => Record<string, string>;
+
+let latestOuterGetter: HeadersGetter | null = null;
+let platformIdentityHeaders: Record<string, string> | null = null;
+let sharedAuthFetchSingleton: typeof fetch | null = null;
+
+function buildAuthFetch(getHeaders: HeadersGetter): typeof fetch {
   return (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const extra = getHeaders();
     const hasExtra = Object.keys(extra).length > 0;
@@ -129,4 +134,30 @@ export function createAuthFetch(getHeaders: () => Record<string, string>): typeo
     }
     return fetch(input, { ...init, headers });
   };
+}
+
+/** Build a `fetch` wrapper injecting the current identity headers into every request. */
+export function createAuthFetch(getHeaders: HeadersGetter): typeof fetch {
+  latestOuterGetter = getHeaders;
+  return buildAuthFetch(getHeaders);
+}
+
+/** Register the platform shell's currently selected identity headers for shared consumers. */
+export function registerSharedIdentityHeaders(headers: Record<string, string> | null): void {
+  platformIdentityHeaders = headers;
+}
+
+function sharedHeaders(): Record<string, string> {
+  if (platformIdentityHeaders) {
+    return platformIdentityHeaders;
+  }
+  return latestOuterGetter ? latestOuterGetter() : {};
+}
+
+/** Return a stable shared `fetch` using platform shell or latest outer designer identity headers. */
+export function getSharedAuthFetch(): typeof fetch {
+  if (!sharedAuthFetchSingleton) {
+    sharedAuthFetchSingleton = buildAuthFetch(sharedHeaders);
+  }
+  return sharedAuthFetchSingleton;
 }

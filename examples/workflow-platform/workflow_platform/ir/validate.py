@@ -51,6 +51,7 @@ from workflow_platform.ir.values import (
     template_placeholders,
 )
 from workflow_platform.limits import DEFAULT_LIMITS, validate_agent_node_config, validate_workflow_limits
+from workflow_platform.platform.canvas_agent_bridge import agent_pin_shape_issues, is_agent_pin_node, pin_output_schema
 from workflow_platform.registry import (
     AgentRegistry,
     ApproverRoleRegistry,
@@ -230,6 +231,8 @@ class _IRValidator:
                 )
 
     def _output_schema_of(self, node: IRNode) -> dict[str, Any] | None:
+        if is_agent_pin_node(node):
+            return pin_output_schema()
         if node.type == "subgraph":
             schema = subgraph_output_schema(
                 node,
@@ -244,10 +247,8 @@ class _IRValidator:
         if node.type == "agent":
             tpl = self.agents.get(str(node.config.get("agent_ref") or ""))
             return tpl.output_schema if tpl else None
-        if node.type == "tool":
-            tool = self.tools.get(str(node.config.get("tool_id") or ""))
-            return tool.output_schema if tool else None
-        return None
+        tool = self.tools.get(str(node.config.get("tool_id") or "")) if node.type == "tool" else None
+        return tool.output_schema if tool else None
 
     def _check_node_configs(self) -> None:
         for node in self.ir.nodes:
@@ -280,6 +281,14 @@ class _IRValidator:
                     self._check_bindings(node, outputs, "outputs")
 
     def _check_agent_node(self, node: IRNode) -> None:
+        if is_agent_pin_node(node):
+            for item in agent_pin_shape_issues(node):
+                self.add(item["code"], item["message_zh"], node_id=node.id, field_path=item["field_path"])
+            inputs = node.config.get("inputs")
+            if isinstance(inputs, Mapping):
+                self._check_bindings(node, inputs, "inputs")
+            validate_agent_node_config(node.id, node.display_name(), node.config, add_issue=self.add)
+            return
         ref = str(node.config.get("agent_ref") or "")
         tpl = self.agents.get(ref)
         if tpl is None:
@@ -416,6 +425,19 @@ class _IRValidator:
             )
             return
         self._check_ref_scope(node, target_id, field_path)
+        if is_agent_pin_node(target_node):
+            raw_props = pin_output_schema().get("properties")
+            pin_props = raw_props if isinstance(raw_props, dict) else {}
+            field_name = content[1]
+            if isinstance(field_name, str) and field_name not in pin_props:
+                self.add(
+                    "ref_unknown_field",
+                    f"节点「{node.display_name()}」引用的字段「{content[1]}」在 pin 节点「{target_node.display_name()}」输出中不存在"
+                    "(仅支持 text、response)",
+                    node_id=node.id,
+                    field_path=field_path,
+                )
+                return
         actual_type = self._lookup_field_type(target_node, content[1:])
         if actual_type and expected_types and not (set(actual_type) & set().union(*[TYPE_COMPAT.get(t, {t}) for t in expected_types])):
             self.add(

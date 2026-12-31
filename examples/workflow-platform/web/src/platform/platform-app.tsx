@@ -4,7 +4,7 @@ import '../styles/platform-forms.css';
 import '../styles/platform-chat.css';
 import '../styles/platform-memory.css';
 import { useEffect, useState } from 'react';
-import { IDENTITY_PRESETS } from '../identity';
+import { IDENTITY_PRESETS, registerSharedIdentityHeaders } from '../identity';
 import { useIdentityState } from '../workflow-designer/use-identity-state';
 import { AgentDetailPage } from './agents/agent-detail-page';
 import { AgentListPage } from './agents/agent-list-page';
@@ -54,6 +54,11 @@ export function PlatformApp({ initialDemoPresets }: PlatformAppProps = {}) {
   useEffect(() => {
     setVisited((prev) => (prev.includes(topKey) ? prev : [...prev, topKey]));
   }, [topKey]);
+
+  useEffect(() => {
+    registerSharedIdentityHeaders(identity.headers);
+    return () => registerSharedIdentityHeaders(null);
+  }, [identity.headers]);
 
   return (
     <div className="pa-shell">

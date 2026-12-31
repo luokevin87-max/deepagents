@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from workflow_platform.registry import AgentRegistry, ApproverRoleRegistry, ToolRegistry
 
 NodeEventCallback = Callable[[dict[str, Any]], Awaitable[None]]
+AgentPinRunner = Callable[..., Awaitable[dict[str, Any]]]
 _DEFAULT_NODE_TIMEOUT = 60.0
 logger = logging.getLogger(__name__)
 
@@ -86,7 +87,16 @@ async def _run_agent_node(
     start_id: str,
     agents: AgentRegistry,
     playbook_context: str = "",
+    agent_pin_runner: AgentPinRunner | None = None,
+    run_id: str | None = None,
 ) -> dict[str, Any]:
+    if node.config.get("agent_source") == "agent_pin":
+        if agent_pin_runner is None:
+            msg = f"AI 助手节点「{node.display_name()}」绑定了智能体版本 pin, 但 pin 执行器未初始化, 拒绝回退执行内置模板"
+            raise RuntimeError(msg)
+        pin_mapping = node.config.get("inputs")
+        resolved_pin = _resolve_mapping(pin_mapping if isinstance(pin_mapping, Mapping) else {}, state, start_id)
+        return await agent_pin_runner(node=node, resolved_inputs=resolved_pin, state=state, run_id=run_id)
     tpl = agents.get(str(node.config.get("agent_ref") or ""))
     if tpl is None:
         msg = f"未注册的 AI 助手模板: {node.config.get('agent_ref')}"
@@ -188,11 +198,13 @@ async def _compute_node(
     approval_mapping: Mapping[str, list[str]] | None = None,
     subgraph_context: Mapping[str, Any] | None = None,
     playbook_context: str = "",
+    agent_pin_runner: AgentPinRunner | None = None,
+    run_id: str | None = None,
 ) -> dict[str, Any]:
     if node.type == "start":
         return dict(state.get("inputs") or {})
     if node.type == "agent":
-        return await _run_agent_node(node, state, start_id, agents, playbook_context)
+        return await _run_agent_node(node, state, start_id, agents, playbook_context, agent_pin_runner=agent_pin_runner, run_id=run_id)
     if node.type == "tool":
         return await _run_tool_node(node, state, start_id, tools)
     if node.type in ("condition", "parallel_fork", "parallel_join"):
@@ -276,6 +288,7 @@ def _wrap_node(
     node_hooks: NodeLifecycleHooks | None = None,
     run_id: str | None = None,
     workflow_id: str = "",
+    agent_pin_runner: AgentPinRunner | None = None,
 ) -> Callable[[WorkflowState], Awaitable[dict[str, Any]]]:
     timeout = _node_timeout(node, agents, tools)
     emitted_start = False
@@ -320,6 +333,8 @@ def _wrap_node(
                 node_hooks=node_hooks,
                 on_event=on_event,
                 started=started,
+                agent_pin_runner=agent_pin_runner,
+                run_id=run_id,
             )
         finally:
             _cleanup_hooks(node_hooks, hook_ctx)
@@ -342,13 +357,26 @@ async def _execute_wrapped_node(
     node_hooks: NodeLifecycleHooks | None,
     on_event: NodeEventCallback | None,
     started: float,
+    agent_pin_runner: AgentPinRunner | None = None,
+    run_id: str | None = None,
 ) -> dict[str, Any]:
     """Compute one node body, emit failure/completion hooks and events, then return state update."""
     receipt_enabled = _wants_node_receipt(node)
     injected = _agent_playbook_injected(node, agents, playbook_context)
     try:
         raw = await asyncio.wait_for(
-            _compute_node(node, state, start_id, agents, tools, approval_mapping, subgraph_context, playbook_context),
+            _compute_node(
+                node,
+                state,
+                start_id,
+                agents,
+                tools,
+                approval_mapping,
+                subgraph_context,
+                playbook_context,
+                agent_pin_runner=agent_pin_runner,
+                run_id=run_id,
+            ),
             timeout=node_timeout_seconds,
         )
     except GraphBubbleUp:
@@ -629,6 +657,7 @@ def _compile_subgraph_mount(
     check_deprecated: bool,
     node_hooks: NodeLifecycleHooks | None = None,
     run_id: str | None = None,
+    agent_pin_runner: AgentPinRunner | None = None,
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
     """Compile target pin IR and return child compiled with inherited checkpointer."""
     target_wf_id = str(node.config.get("target_workflow_id") or "").strip()
@@ -662,6 +691,7 @@ def _compile_subgraph_mount(
         check_deprecated=check_deprecated,
         node_hooks=node_hooks,
         run_id=run_id,
+        agent_pin_runner=agent_pin_runner,
         _subgraph_context={**context, "child_input_schema": child_ir.input_schema},
     )
 
@@ -724,6 +754,7 @@ def compile_workflow(
     check_deprecated: bool = True,
     node_hooks: NodeLifecycleHooks | None = None,
     run_id: str | None = None,
+    agent_pin_runner: AgentPinRunner | None = None,
     _subgraph_context: Mapping[str, Any] | None = None,
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
     """Validate and compile Workflow IR into a checkpointer-backed StateGraph.
@@ -745,6 +776,7 @@ def compile_workflow(
             injects scene playbook into model agent nodes; `after_node` writes
             scene receipts and event extras). Defaults to None (disabled).
         run_id: Optional platform run ID passed to `node_hooks` for receipt keys.
+        agent_pin_runner: Optional callback executing `agent_pin` source nodes.
 
     Returns:
         Compiled LangGraph `StateGraph` ready for `ainvoke`/`astream`.
@@ -806,6 +838,7 @@ def compile_workflow(
                 check_deprecated=check_deprecated,
                 node_hooks=node_hooks,
                 run_id=run_id,
+                agent_pin_runner=agent_pin_runner,
             )
             builder.add_node(node.id, child_graph)
             continue
@@ -821,6 +854,7 @@ def compile_workflow(
             node_hooks=node_hooks,
             run_id=run_id,
             workflow_id=ir.workflow_id,
+            agent_pin_runner=agent_pin_runner,
         )
         builder.add_node(node.id, runner)
     if _subgraph_context is not None:
